@@ -1473,7 +1473,18 @@ class ComandosHandler:
             logging.warning("No hay caso, probe de reconectar pero no se pudo")
 
     def _getActualConfig(self, password):
+        """Devuelve el config.ini completo, solo con la contraseña del equipo
+        ([SERVIDOR] sio_password).
+
+        Sin contraseña configurada no se muestra nada: la clave vacía (el valor
+        de fábrica) dejaría el servidor, el uuid y las impresoras a la vista de
+        cualquiera que pueda mandarle un comando al equipo.
+        """
+        import hmac
+
         rta = {"action": "getActualConfig", "rta": "Contraseña incorrecta"}
-        if password == configberry.configberry.get("SERVIDOR", 'sio_password', fallback="password"):
+        configurada = str(configberry.get("SERVIDOR", "sio_password", fallback="") or "")
+        if configurada and isinstance(password, str) and hmac.compare_digest(
+                password.encode("utf-8"), configurada.encode("utf-8")):
             rta['rta'] = configberry.get_actual_config()
         return rta
