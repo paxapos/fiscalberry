@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""
+p4a hook de la variante Google Play (buildozer.play.android.spec).
+
+Hace lo mismo que manifest_hook.py (target API real del dist y
+foregroundServiceType del servicio) y además deja el AndroidManifest.xml como lo
+necesita una app publicada en Play con target API 36:
+
+1. Receptor de arranque (BootReceiver): levanta el servicio de impresión al
+   prender el equipo y después de cada actualización. La plantilla de p4a no
+   tiene dónde declarar un <receiver>, así que se inserta acá.
+
+2. android:enableOnBackInvokedCallback="false": con target 36, Android 16 deja
+   de entregarle a la app el botón/gesto "atrás" salvo que la app use la API
+   nueva (OnBackInvokedCallback). SDL2 —sobre el que corre Kivy— no la usa: sin
+   este atributo "atrás" cerraría la pantalla desde cualquier lado en vez de
+   volver a la pantalla anterior.
+
+3. Control final: si el manifest no quedó como se espera, o trae un permiso que
+   Play no acepta para esta app, el build SE ABORTA. Un APK que compila pero no
+   arranca solo, o que Play rechaza, no tiene que llegar a publicarse.
+
+Las funciones que tocan el XML son puras (texto → texto) para poder probarlas
+sin compilar nada: ver tests/test_play_manifest_hook.py.
+"""
+
+import importlib.util
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+A = "{%s}" % ANDROID_NS
+
+BOOT_RECEIVER = "com.paxapos.fiscalberry.BootReceiver"
+ACCIONES_ARRANQUE = (
+    "android.intent.action.BOOT_COMPLETED",
+    "android.intent.action.MY_PACKAGE_REPLACED",
+)
+TIPO_SERVICIO = "connectedDevice"
+
+# Permisos que NO pueden estar en el build de Play, con el motivo.
+PERMISOS_PROHIBIDOS = {
+    "android.permission.REQUEST_INSTALL_PACKAGES":
+        "una app de Play no puede instalarse actualizaciones a sí misma",
+    "android.permission.USE_EXACT_ALARM":
+        "reservado a apps de alarma o calendario",
+    "android.permission.SCHEDULE_EXACT_ALARM":
+        "no se usa y Play pide justificarlo",
+    "android.permission.READ_EXTERNAL_STORAGE":
+        "la app guarda todo en su almacenamiento privado",
+    "android.permission.WRITE_EXTERNAL_STORAGE":
+        "la app guarda todo en su almacenamiento privado",
+    "android.permission.MANAGE_EXTERNAL_STORAGE":
+        "la app guarda todo en su almacenamiento privado",
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC":
+        "el servicio es connectedDevice; dataSync se corta a las 6 h (Android 15)",
+    "android.permission.ACCESS_BACKGROUND_LOCATION":
+        "un servidor de impresión no necesita ubicación en segundo plano",
+    "android.permission.QUERY_ALL_PACKAGES":
+        "permiso restringido por política de Play",
+}
+
+# Permisos sin los cuales la app no funciona.
+PERMISOS_NECESARIOS = (
+    "android.permission.INTERNET",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.WAKE_LOCK",
+    # Requisito de un servicio connectedDevice: alguno de estos dos (son
+    # permisos normales, se conceden al instalar).
+    "android.permission.CHANGE_NETWORK_STATE",
+    "android.permission.CHANGE_WIFI_STATE",
+)
+
+RECEIVER_XML = """
+        <!-- Levanta el servicio de impresión al prender el equipo y después
+             de una actualización (p4a_hooks/play_manifest_hook.py). -->
+        <receiver android:name="%s"
+                  android:enabled="true"
+                  android:exported="false">
+            <intent-filter>
+%s
+            </intent-filter>
+        </receiver>
+""" % (
+    BOOT_RECEIVER,
+    "\n".join('                <action android:name="%s" />' % a for a in ACCIONES_ARRANQUE),
+)
+
+
+# ---------------------------------------------------------------------------
+# Texto → texto
+# ---------------------------------------------------------------------------
+
+def parchear_manifest_play(contenido):
+    """Devuelve el manifest con el receptor de arranque y el opt-out de "atrás".
+
+    Idempotente: aplicarlo dos veces da lo mismo que aplicarlo una.
+    """
+    if "android:enableOnBackInvokedCallback" not in contenido:
+        contenido, n = re.subn(
+            r"<application\b",
+            '<application android:enableOnBackInvokedCallback="false"',
+            contenido,
+            count=1,
+        )
+        if not n:
+            raise ValueError("el manifest no tiene <application>")
+
+    if BOOT_RECEIVER not in contenido:
+        pos = contenido.rfind("</application>")
+        if pos < 0:
+            raise ValueError("el manifest no tiene </application>")
+        contenido = contenido[:pos] + RECEIVER_XML.lstrip("\n") + "    " + contenido[pos:]
+
+    return contenido
+
+
+# En el manifest ya compilado (el de adentro del APK) el tipo no es texto sino
+# la suma de estos valores (android.content.pm.ServiceInfo).
+_TIPOS_DE_SERVICIO = {
+    0x1: "dataSync", 0x2: "mediaPlayback", 0x4: "phoneCall", 0x8: "location",
+    0x10: "connectedDevice", 0x20: "mediaProjection", 0x40: "camera",
+    0x80: "microphone", 0x100: "health", 0x200: "remoteMessaging",
+    0x400: "systemExempted", 0x800: "shortService", 0x2000: "mediaProcessing",
+    0x40000000: "specialUse",
+}
+
+
+def _tipo_de_servicio(valor):
+    """'connectedDevice' tanto si viene como texto como si viene compilado ('0x10')."""
+    if not valor:
+        return valor
+    try:
+        numero = int(valor, 0)
+    except ValueError:
+        return valor
+    nombres = [nombre for bit, nombre in sorted(_TIPOS_DE_SERVICIO.items()) if numero & bit]
+    return "|".join(nombres) or valor
+
+
+def problemas_del_manifest(contenido):
+    """Lista de problemas (texto) del manifest para Play. Vacía si está bien."""
+    try:
+        raiz = ET.fromstring(contenido)
+    except ET.ParseError as e:
+        return ["el manifest no es XML válido: %s" % e]
+
+    problemas = []
+    app = raiz.find("application")
+    if app is None:
+        return ["el manifest no tiene <application>"]
+
+    # --- permisos ---------------------------------------------------------
+    permisos = {p.get(A + "name") for p in raiz.findall("uses-permission")}
+    for permiso, motivo in PERMISOS_PROHIBIDOS.items():
+        if permiso in permisos:
+            problemas.append("declara %s (%s)" % (permiso.split(".")[-1], motivo))
+    for permiso in PERMISOS_NECESARIOS:
+        if permiso not in permisos:
+            problemas.append("falta el permiso %s" % permiso.split(".")[-1])
+
+    # --- "atrás" ------------------------------------------------------------
+    if app.get(A + "enableOnBackInvokedCallback") != "false":
+        problemas.append('<application> sin android:enableOnBackInvokedCallback="false"')
+
+    # --- servicio -----------------------------------------------------------
+    servicios = [s for s in app.findall("service")
+                 if "servicefiscalberry" in (s.get(A + "name") or "").lower()]
+    if not servicios:
+        problemas.append("no está el <service> de Fiscalberry")
+    for servicio in servicios:
+        tipo = _tipo_de_servicio(servicio.get(A + "foregroundServiceType"))
+        if tipo != TIPO_SERVICIO:
+            problemas.append(
+                "el servicio %s tiene foregroundServiceType=%r y debe ser %r"
+                % (servicio.get(A + "name"), tipo, TIPO_SERVICIO))
+
+    # --- receptor de arranque ------------------------------------------------
+    receptores = [r for r in app.findall("receiver") if r.get(A + "name") == BOOT_RECEIVER]
+    if len(receptores) != 1:
+        problemas.append("tiene que haber exactamente un <receiver> %s (hay %d)"
+                         % (BOOT_RECEIVER, len(receptores)))
+    for receptor in receptores:
+        if receptor.get(A + "exported") not in ("true", "false"):
+            problemas.append("el <receiver> necesita android:exported explícito (API 31+)")
+        acciones = {a.get(A + "name") for a in receptor.iter("action")}
+        for accion in ACCIONES_ARRANQUE:
+            if accion not in acciones:
+                problemas.append("el <receiver> no escucha %s" % accion.split(".")[-1])
+
+    return problemas
+
+
+# ---------------------------------------------------------------------------
+# Hooks de p4a
+# ---------------------------------------------------------------------------
+
+def _hook_base():
+    """manifest_hook.py (mismo directorio): target API y foregroundServiceType."""
+    ruta = Path(__file__).resolve().with_name("manifest_hook.py")
+    spec = importlib.util.spec_from_file_location("fiscalberry_manifest_hook", ruta)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def before_apk_build(toolchain):
+    _hook_base().before_apk_build(toolchain)
+
+
+def after_apk_build(toolchain):
+    base = _hook_base()
+    base.after_apk_build(toolchain)
+
+    manifests = base._candidate_manifests(toolchain)
+    if not manifests:
+        raise RuntimeError("[play_hook] No se encontró ningún AndroidManifest.xml "
+                           "(cwd=%s)" % Path.cwd())
+
+    for manifest in manifests:
+        original = manifest.read_text(encoding="utf-8")
+        nuevo = parchear_manifest_play(original)
+        if nuevo != original:
+            manifest.write_text(nuevo, encoding="utf-8")
+            print("[play_hook] ✓ manifest adaptado para Play: %s" % manifest)
+        else:
+            print("[play_hook] manifest ya adaptado: %s" % manifest)
+
+        problemas = problemas_del_manifest(nuevo)
+        if problemas:
+            raise RuntimeError(
+                "[play_hook] El manifest no sirve para publicar en Play (%s):\n  - %s"
+                % (manifest, "\n  - ".join(problemas)))
+
+
+def before_apk_assemble(toolchain):
+    """Segunda pasada, idempotente (igual que manifest_hook.py)."""
+    after_apk_build(toolchain)

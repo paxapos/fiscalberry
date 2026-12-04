@@ -1,0 +1,325 @@
+# coding=utf-8
+"""
+El manifest del build para Google Play (p4a_hooks/play_manifest_hook.py).
+
+El hook corre en medio de un build de Android de 40 minutos que acá no se puede
+ejecutar. Lo que sí se puede probar es lo que le hace al AndroidManifest.xml:
+son funciones de texto a texto.
+
+El manifest de ejemplo es el que genera la plantilla de python-for-android
+v2026.05.09 con los datos de buildozer.play.android.spec.
+"""
+
+import importlib.util
+import os
+import xml.etree.ElementTree as ET
+
+import pytest
+
+RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+A = "{http://schemas.android.com/apk/res/android}"
+
+MANIFEST_P4A = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+      android:versionCode="1023700"
+      android:versionName="3.7.0"
+      android:installLocation="auto">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
+    <uses-feature android:glEsVersion="0x00020000" />
+
+        <uses-permission android:name="android.permission.INTERNET" />
+        <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+        <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+        <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+        <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+        <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+        <uses-permission android:name="android.permission.WAKE_LOCK" />
+        <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+        <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+        <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+
+    <!-- Create a Java class extending SDLActivity and place it in a
+         directory under src matching the package -->
+    <application android:label="@string/app_name"
+                 android:icon="@mipmap/icon"
+                 android:allowBackup="true"
+                 android:theme="@android:style/Theme.NoTitleBar"
+                 android:hardwareAccelerated="true"
+                 android:extractNativeLibs="true" >
+
+        <meta-data android:name="wakelock" android:value="0"/>
+
+        <activity android:name="org.kivy.android.PythonActivity"
+                  android:label="@string/app_name"
+                  android:screenOrientation="portrait"
+                  android:exported="true"
+                  >
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter></activity>
+
+        <service android:name="com.paxapos.fiscalberry.ServiceFiscalberryservice"
+                 android:foregroundServiceType="connectedDevice"
+                 android:process=":service_fiscalberryservice" />
+    </application>
+
+</manifest>
+"""
+
+
+@pytest.fixture(scope="module")
+def hook():
+    ruta = os.path.join(RAIZ, "p4a_hooks", "play_manifest_hook.py")
+    spec = importlib.util.spec_from_file_location("play_manifest_hook", ruta)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def _application(xml):
+    return ET.fromstring(xml).find("application")
+
+
+def test_el_manifest_de_p4a_queda_listo_para_play(hook):
+    resultado = hook.parchear_manifest_play(MANIFEST_P4A)
+
+    assert hook.problemas_del_manifest(resultado) == []
+
+
+def test_se_agrega_el_receptor_de_arranque(hook):
+    """Sin él, tras reiniciar la tablet nadie imprime hasta que abran la app."""
+    app = _application(hook.parchear_manifest_play(MANIFEST_P4A))
+
+    receptores = app.findall("receiver")
+    assert len(receptores) == 1
+    receptor = receptores[0]
+    assert receptor.get(A + "name") == "com.paxapos.fiscalberry.BootReceiver"
+    # Solo el sistema puede dispararlo: otra app no puede arrancarnos el servicio.
+    assert receptor.get(A + "exported") == "false"
+    acciones = {a.get(A + "name") for a in receptor.iter("action")}
+    assert acciones == {
+        "android.intent.action.BOOT_COMPLETED",
+        # Google Play actualiza de madrugada y Android no reinicia la app.
+        "android.intent.action.MY_PACKAGE_REPLACED",
+    }
+
+
+def test_el_boton_atras_le_sigue_llegando_a_la_app(hook):
+    """Con target 36, sin este atributo Android 16 no le avisa "atrás" a SDL/Kivy."""
+    app = _application(hook.parchear_manifest_play(MANIFEST_P4A))
+
+    assert app.get(A + "enableOnBackInvokedCallback") == "false"
+
+
+def test_no_se_toca_nada_de_lo_que_ya_estaba(hook):
+    antes = ET.fromstring(MANIFEST_P4A)
+    despues = ET.fromstring(hook.parchear_manifest_play(MANIFEST_P4A))
+
+    def resumen(raiz):
+        app = raiz.find("application")
+        return (
+            sorted(p.get(A + "name") for p in raiz.findall("uses-permission")),
+            [(e.tag, e.get(A + "name")) for e in app if e.tag != "receiver"],
+            {k: v for k, v in app.attrib.items() if not k.endswith("enableOnBackInvokedCallback")},
+            raiz.find("uses-sdk").attrib,
+        )
+
+    assert resumen(despues) == resumen(antes)
+
+
+def test_aplicarlo_dos_veces_no_duplica_nada(hook):
+    """p4a llama al hook en after_apk_build y otra vez en before_apk_assemble."""
+    una = hook.parchear_manifest_play(MANIFEST_P4A)
+    dos = hook.parchear_manifest_play(una)
+
+    assert dos == una
+
+
+def test_el_manifest_sin_adaptar_no_pasa_el_control(hook):
+    problemas = hook.problemas_del_manifest(MANIFEST_P4A)
+
+    assert any("BootReceiver" in p for p in problemas)
+    assert any("enableOnBackInvokedCallback" in p for p in problemas)
+
+
+@pytest.mark.parametrize("permiso", [
+    "REQUEST_INSTALL_PACKAGES",        # auto-instalarse: prohibido en Play
+    "USE_EXACT_ALARM",
+    "SCHEDULE_EXACT_ALARM",
+    "WRITE_EXTERNAL_STORAGE",
+    "READ_EXTERNAL_STORAGE",
+    "FOREGROUND_SERVICE_DATA_SYNC",    # dataSync se corta a las 6 h en Android 15
+    "ACCESS_BACKGROUND_LOCATION",
+])
+def test_un_permiso_que_play_no_acepta_frena_el_build(hook, permiso):
+    con_permiso = MANIFEST_P4A.replace(
+        "<uses-feature",
+        '<uses-permission android:name="android.permission.%s" />\n    <uses-feature' % permiso)
+
+    problemas = hook.problemas_del_manifest(hook.parchear_manifest_play(con_permiso))
+
+    assert len(problemas) == 1 and permiso in problemas[0]
+
+
+@pytest.mark.parametrize("permiso", [
+    "FOREGROUND_SERVICE_CONNECTED_DEVICE",  # sin él startForeground() revienta (API 34+)
+    "RECEIVE_BOOT_COMPLETED",               # sin él el receptor nunca recibe nada
+    "POST_NOTIFICATIONS",
+    "INTERNET",
+])
+def test_si_falta_un_permiso_necesario_se_frena_el_build(hook, permiso):
+    linea = '        <uses-permission android:name="android.permission.%s" />\n' % permiso
+    assert linea in MANIFEST_P4A
+    sin_permiso = MANIFEST_P4A.replace(linea, "")
+
+    problemas = hook.problemas_del_manifest(hook.parchear_manifest_play(sin_permiso))
+
+    assert problemas == ["falta el permiso %s" % permiso]
+
+
+def test_un_servicio_datasync_frena_el_build(hook):
+    """dataSync tiene tope de 6 horas por día en Android 15: el servicio moriría solo."""
+    mal = MANIFEST_P4A.replace('foregroundServiceType="connectedDevice"',
+                               'foregroundServiceType="dataSync"')
+
+    problemas = hook.problemas_del_manifest(hook.parchear_manifest_play(mal))
+
+    assert len(problemas) == 1 and "connectedDevice" in problemas[0]
+
+
+@pytest.mark.parametrize("compilado, sirve", [
+    ("0x00000010", True),    # connectedDevice
+    ("16", True),
+    ("0x00000001", False),   # dataSync
+    ("0x00000011", False),   # dataSync|connectedDevice: también tiene el tope de 6 h
+])
+def test_el_tipo_de_servicio_tambien_se_entiende_compilado(hook, compilado, sirve):
+    """En el manifest de adentro del APK el tipo es un número, no un nombre."""
+    manifest = hook.parchear_manifest_play(MANIFEST_P4A).replace(
+        'foregroundServiceType="connectedDevice"', 'foregroundServiceType="%s"' % compilado)
+
+    problemas = hook.problemas_del_manifest(manifest)
+
+    assert (problemas == []) is sirve
+
+
+def test_un_servicio_sin_tipo_frena_el_build(hook):
+    mal = MANIFEST_P4A.replace('android:foregroundServiceType="connectedDevice"\n', "")
+
+    problemas = hook.problemas_del_manifest(hook.parchear_manifest_play(mal))
+
+    assert len(problemas) == 1 and "foregroundServiceType" in problemas[0]
+
+
+# ---------------------------------------------------------------------------
+# El hook entero, sobre un dist de mentira
+# ---------------------------------------------------------------------------
+
+class _Ctx:
+    android_api = 36
+
+
+class _Toolchain:
+    ctx = _Ctx()
+
+
+@pytest.fixture
+def dist(tmp_path, monkeypatch):
+    """Un dist de p4a mínimo: durante el hook, p4a hace chdir a esta carpeta."""
+    (tmp_path / "src" / "main").mkdir(parents=True)
+    manifest = tmp_path / "src" / "main" / "AndroidManifest.xml"
+    manifest.write_text(MANIFEST_P4A, encoding="utf-8")
+    (tmp_path / "project.properties").write_text("target=android-35\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    return tmp_path, manifest
+
+
+def test_el_hook_deja_el_manifest_del_dist_listo(hook, dist):
+    carpeta, manifest = dist
+
+    hook.before_apk_build(_Toolchain())
+    hook.after_apk_build(_Toolchain())
+    hook.before_apk_assemble(_Toolchain())   # segunda pasada: no rompe ni duplica
+
+    assert hook.problemas_del_manifest(manifest.read_text(encoding="utf-8")) == []
+    assert manifest.read_text(encoding="utf-8").count("BootReceiver") == 1
+    # Lo que ya hacía manifest_hook.py: el target real del dist.
+    assert (carpeta / "project.properties").read_text(encoding="utf-8").strip() == "target=android-36"
+
+
+def test_el_hook_aborta_si_el_manifest_no_sirve_para_play(hook, dist):
+    _, manifest = dist
+    manifest.write_text(
+        MANIFEST_P4A.replace(
+            "<uses-feature",
+            '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n'
+            "    <uses-feature"),
+        encoding="utf-8")
+
+    with pytest.raises(RuntimeError) as error:
+        hook.after_apk_build(_Toolchain())
+
+    assert "REQUEST_INSTALL_PACKAGES" in str(error.value)
+
+
+# ---------------------------------------------------------------------------
+# El spec y el código Java que el hook da por sentados
+# ---------------------------------------------------------------------------
+
+def _spec_play():
+    import configparser
+
+    spec = configparser.ConfigParser(interpolation=None)
+    spec.read(os.path.join(RAIZ, "buildozer.play.android.spec"), encoding="utf-8")
+    return spec["app"]
+
+
+def test_el_spec_de_play_usa_este_hook_y_las_clases_java(hook):
+    app = _spec_play()
+
+    assert app["p4a.hook"] == "p4a_hooks/play_manifest_hook.py"
+    carpeta_java = os.path.join(RAIZ, app["android.add_src"])
+    paquete = hook.BOOT_RECEIVER.rsplit(".", 1)[0].replace(".", os.sep)
+    assert os.path.isfile(os.path.join(carpeta_java, paquete, "BootReceiver.java"))
+
+    clase_servicio = app["android.service_class_name"]
+    assert os.path.isfile(os.path.join(carpeta_java, clase_servicio.replace(".", os.sep) + ".java"))
+    # El receptor arranca el servicio con la clase que p4a genera a partir de
+    # `services =`: Service + nombre capitalizado.
+    nombre_servicio = app["services"].split(":")[0]
+    fuente = open(os.path.join(carpeta_java, paquete, "BootReceiver.java"), encoding="utf-8").read()
+    assert "Service" + nombre_servicio.capitalize() + ".getDefaultIntent(" in fuente
+
+
+def test_el_spec_de_play_declara_el_tipo_de_servicio_que_exige_el_hook(hook):
+    opciones = _spec_play()["services"].split(":")
+
+    assert "foreground" in opciones and "sticky" in opciones
+    assert "foregroundServiceType=" + hook.TIPO_SERVICIO in opciones
+
+
+def test_los_permisos_del_spec_de_play_pasan_el_control_del_hook(hook):
+    """Que el build no aborte a los 40 minutos por algo que se ve en el spec."""
+    declarados = set()
+    for permiso in _spec_play()["android.permissions"].split(","):
+        permiso = permiso.strip()
+        if permiso.startswith("("):
+            campos = dict(c.split("=", 1) for c in permiso[1:-1].split(";"))
+            permiso = campos["name"]
+        declarados.add(permiso if "." in permiso else "android.permission." + permiso)
+
+    assert not declarados & set(hook.PERMISOS_PROHIBIDOS)
+    assert set(hook.PERMISOS_NECESARIOS) <= declarados
+
+
+def test_el_spec_de_play_cumple_los_requisitos_de_google_play():
+    app = _spec_play()
+
+    assert int(app["android.api"]) >= 36, "Play exige target API 36 desde el 31/08/2026"
+    assert app["android.release_artifact"] == "aab", "Play solo acepta App Bundles"
+    assert {"arm64-v8a", "armeabi-v7a"} <= {a.strip() for a in app["android.archs"].split(",")}
+    assert app["android.minapi"] == app["android.ndk_api"]
+    # La identidad de la app no puede cambiar: es la misma app que ya está instalada.
+    assert (app["package.domain"], app["package.name"]) == ("com.paxapos", "fiscalberry")
