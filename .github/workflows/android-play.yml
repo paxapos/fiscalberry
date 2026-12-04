@@ -22,6 +22,7 @@ on:
       - "android_src/**"
       - "build_tools/verificar_android_play.py"
       - "build_tools/probar_en_emulador.sh"
+      - "build_tools/p4a_pip_constraints.txt"
       - ".github/workflows/android-play.yml"
 
 concurrency:
@@ -43,6 +44,8 @@ jobs:
       BUILD_TOOLS: "36.0.0"
       PLATAFORMA: "android-36"
       APP_ANDROID_SKIP_UPDATE: "True"
+    outputs:
+      apk: ${{ steps.subir-apk.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -57,9 +60,11 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      # SDK, NDK y fuentes de las recetas: lo caro de bajar.
+      # SDK, NDK y fuentes de las recetas: lo caro de bajar. Acá solo se
+      # restaura; se guarda apenas termina de compilar (ver más abajo).
       - name: Cache Buildozer global directory
-        uses: actions/cache@v4
+        id: cache-global
+        uses: actions/cache/restore@v4
         with:
           path: ~/.buildozer
           key: play-buildozer-global-${{ hashFiles('buildozer.play.android.spec') }}
@@ -70,7 +75,8 @@ jobs:
       # entrada por versión del spec: el caché del repositorio (10 GB) se
       # comparte con build-release.yml y no hay que desalojarle el suyo.
       - name: Cache Buildozer project directory
-        uses: actions/cache@v4
+        id: cache-proyecto
+        uses: actions/cache/restore@v4
         with:
           path: .buildozer
           key: play-buildozer-project-${{ hashFiles('buildozer.play.android.spec', 'p4a_hooks/**', 'android_src/**') }}
@@ -92,7 +98,8 @@ jobs:
       - name: Tests del manifest y del verificador
         run: |
           pip install pytest
-          python -m pytest tests/test_play_manifest_hook.py tests/test_verificar_android_play.py -q
+          python -m pytest tests/test_play_manifest_hook.py tests/test_verificar_android_play.py \
+            tests/test_desempaquetado_de_a_uno.py -q
 
       # buildozer 1.6.0 instala "las build-tools más nuevas" que lista
       # sdkmanager, y cuando la más nueva es una release candidate (hoy
@@ -124,6 +131,8 @@ jobs:
         run: |
           set -o pipefail
           cp buildozer.play.android.spec buildozer.spec
+          # pip fijo dentro del entorno de p4a: ver el archivo.
+          export PIP_CONSTRAINT="$GITHUB_WORKSPACE/build_tools/p4a_pip_constraints.txt"
           # El log completo son decenas de miles de líneas: va entero al
           # artefacto "logs-build" y acá queda solo el final.
           buildozer -v android debug 2>&1 | tee build-debug.log | tail -n 2500
@@ -140,17 +149,35 @@ jobs:
             tail -n 300 "$log"
           done
 
-      - name: Controlar el APK
-        run: |
-          python build_tools/verificar_android_play.py bin/*.apk \
-            --arch arm64-v8a --arch armeabi-v7a --arch x86_64
+      # Compilar desde cero lleva más de media hora. El caché se guarda acá, y
+      # no al final del job, para que una falla en lo que sigue (los controles,
+      # el App Bundle) no obligue a recompilar todo en el intento siguiente.
+      - name: Guardar caché global
+        if: steps.cache-global.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.buildozer
+          key: ${{ steps.cache-global.outputs.cache-primary-key }}
+
+      - name: Guardar caché del proyecto
+        if: steps.cache-proyecto.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .buildozer
+          key: ${{ steps.cache-proyecto.outputs.cache-primary-key }}
 
       - name: Upload APK de prueba
+        id: subir-apk
         uses: actions/upload-artifact@v4
         with:
           name: fiscalberry-play-debug-apk
           path: bin/*.apk
           retention-days: 14
+
+      - name: Controlar el APK
+        run: |
+          python build_tools/verificar_android_play.py bin/*.apk \
+            --arch arm64-v8a --arch armeabi-v7a --arch x86_64
 
       # La clave de firma es la misma del APK de GitHub Releases (ver
       # build-release.yml). Solo se usa cuando alguien lo pide a mano.
@@ -183,6 +210,7 @@ jobs:
           else
             echo "App Bundle SIN FIRMAR: sirve para controlar el build, no para subir a Play."
           fi
+          export PIP_CONSTRAINT="$GITHUB_WORKSPACE/build_tools/p4a_pip_constraints.txt"
           buildozer -v android release 2>&1 | tee build-release.log | tail -n 1000
           ls -la bin/
 
@@ -210,6 +238,9 @@ jobs:
   emulador:
     name: Emulador Android API ${{ matrix.api }}
     needs: build
+    # Con que haya APK alcanza: si falló un control posterior del build, lo que
+    # pase en el emulador es información que conviene tener en la misma corrida.
+    if: ${{ !cancelled() && needs.build.outputs.apk == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:

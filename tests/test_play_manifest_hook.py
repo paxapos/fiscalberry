@@ -401,3 +401,37 @@ def test_la_ci_puede_fijar_las_versiones_del_sdk():
     assert build["env"]["BUILD_TOOLS"].split(".")[0] >= app["android.api"]
     pasos = [paso.get("name") for paso in build["steps"]]
     assert pasos.index("Preparar el SDK de Android") < pasos.index("Build APK de prueba (debug)")
+
+
+def test_el_build_no_actualiza_el_pip_del_entorno_de_p4a():
+    """python-for-android arma un entorno virtual, le actualiza pip y lo vuelve a
+    crear encima para cada arquitectura. Su Python trae un ensurepip modificado
+    que, al recrearlo, copia el pip original SOBRE el actualizado sin
+    desinstalarlo: quedan archivos de las dos versiones mezclados. Con pip 26.3
+    eso dejó de andar (ImportError: capture_logging) y el build se cortaba en la
+    segunda arquitectura, después de media hora de compilar.
+
+    Con pip fijo en la versión que trae ese Python no hay actualización ni mezcla.
+    """
+    import yaml
+
+    with open(os.path.join(RAIZ, ".github", "workflows", "android-play.yml"),
+              encoding="utf-8") as archivo:
+        workflow = yaml.safe_load(archivo)
+    restricciones = os.path.join(RAIZ, "build_tools", "p4a_pip_constraints.txt")
+    with open(restricciones, encoding="utf-8") as archivo:
+        lineas = [linea.strip() for linea in archivo
+                  if linea.strip() and not linea.startswith("#")]
+
+    # Una versión exacta: con un rango, pip se actualizaría igual dentro del rango.
+    assert len(lineas) == 1 and lineas[0].startswith("pip==")
+
+    compilan = [paso for paso in workflow["jobs"]["build"]["steps"]
+                if "buildozer -v android" in paso.get("run", "")]
+    assert len(compilan) == 2, "el APK de prueba y el App Bundle"
+    for paso in compilan:
+        assert ('PIP_CONSTRAINT="$GITHUB_WORKSPACE/build_tools/p4a_pip_constraints.txt"'
+                in paso["run"]), paso["name"]
+    # Cambiar la versión fijada tiene que volver a probar el build.
+    # (PyYAML lee la clave `on:` del workflow como el booleano True.)
+    assert "build_tools/p4a_pip_constraints.txt" in workflow[True]["push"]["paths"]
