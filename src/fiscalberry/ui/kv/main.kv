@@ -3,10 +3,16 @@
 # pantallas se instancian dos veces.
 
 <AdoptScreen>:
-    BoxLayout:
-        orientation: 'vertical'
-        padding: [dp(20), dp(20) + app.inset_top, dp(20), dp(20) + app.inset_bottom]
-        spacing: dp(20)
+    # Teléfono: todo en una columna. Tablet: el botón y el QR lado a lado.
+    # Con dos columnas, en un teléfono de 360 dp el texto del botón no entra en
+    # media pantalla y los títulos terminaban unos encima de otros.
+    angosta: self.width < dp(600)
+
+    # Deslizable: en un teléfono chico (o con un aviso largo) no entra todo, y
+    # lo que no entra tiene que seguir siendo alcanzable.
+    ScrollView:
+        do_scroll_x: False
+        bar_width: dp(4)
         canvas.before:
             Color:
                 rgba: 0.95, 0.95, 1, 1  # Fondo celeste claro
@@ -14,202 +20,208 @@
                 pos: self.pos
                 size: self.size
 
-        # Logo y título
         BoxLayout:
             orientation: 'vertical'
             size_hint_y: None
-            height: dp(120)
-            spacing: dp(10)
-            
-            
-            # Logo (string vacío - no se mostrará)
-            Image:
-                source: app.logo_image
-                size_hint_y: None
-                height: dp(60)
-                fit_mode: 'contain'
-                
-            Label:
-                text: "Vincula tu dispositivo con Paxapos"
-                font_size: '18sp'
-                bold: True
-                color: 0.1, 0.2, 0.5, 1
-                size_hint_y: None
-                height: dp(40)
-                halign: 'center'
-        
-        # Contenido principal
-        BoxLayout:
-            orientation: 'horizontal'
-            spacing: dp(40)
-            size_hint_y: None
-            height: dp(280)
-            
-            # Lado izquierdo - Botón
+            height: max(self.minimum_height, root.height)
+            padding: [dp(20), dp(20) + app.inset_top, dp(20), dp(20) + app.inset_bottom]
+            spacing: dp(16) if root.angosta else dp(20)
+
+            # Logo y título
             BoxLayout:
                 orientation: 'vertical'
-                size_hint_x: 0.5
-                spacing: dp(15)
-                
+                size_hint_y: None
+                height: self.minimum_height
+
+                # Solo si hay logo: una imagen sin archivo se dibuja como un
+                # rectángulo blanco.
+                Image:
+                    source: app.logo_image
+                    size_hint_y: None
+                    height: dp(70) if app.logo_image else 0
+                    opacity: 1 if app.logo_image else 0
+                    fit_mode: 'contain'
+
                 Label:
-                    text: "Usar navegador"
-                    font_size: '16sp'
+                    text: "Vincula tu dispositivo con Paxapos"
+                    font_size: '18sp'
                     bold: True
-                    color: 0.2, 0.2, 0.2, 1
-                    size_hint_y: None
-                    height: dp(30)
-                    halign: 'center'
-                
-                Button:
-                    text: "Registrando dispositivo..." if root.registrando else "Abrir vinculación"
-                    disabled: root.registrando
-                    size_hint_y: None
-                    height: dp(60)
-                    background_color: 0.2, 0.4, 0.8, 1
-                    color: 1, 1, 1, 1
-                    font_size: '15sp'
-                    on_press: root.open_adoption_link()
-                
-                Label:
-                    text: "Se abrirá la página\nde vinculación"
-                    font_size: '12sp'
-                    color: 0.5, 0.5, 0.5, 1
-                    size_hint_y: None
-                    height: dp(40)
-                    halign: 'center'
-                    text_size: self.width, None
-
-                # Solo aparece si la vinculación no se pudo preparar. Antes, sin
-                # uuid, el botón de arriba se veía normal pero llevaba a un error
-                # 500 del servidor, sin ninguna explicación para el usuario.
-                Label:
-                    text: root.linkError
-                    opacity: 1 if root.linkError else 0
-                    size_hint_y: None
-                    height: self.texture_size[1] if root.linkError else 0
-                    font_size: '13sp'
-                    color: 0.8, 0.1, 0.1, 1
-                    halign: 'center'
-                    text_size: self.width, None
-
-                # Los logs solo se podían ver DESPUÉS de vincular, que es justo
-                # cuando ya no hacen falta: si la vinculación falla, no había
-                # forma de ver por qué desde el dispositivo.
-                Button:
-                    text: "Ver registro"
-                    size_hint_y: None
-                    height: dp(40)
-                    font_size: '13sp'
-                    background_normal: ''
-                    background_color: 0.85, 0.85, 0.9, 1
                     color: 0.1, 0.2, 0.5, 1
-                    on_press: root.ir_a_logs()
+                    size_hint_y: None
+                    height: self.texture_size[1] + dp(8)
+                    halign: 'center'
+                    text_size: self.width, None
 
-                Widget:
-            
-            # Lado derecho - QR
+            # Contenido principal
+            GridLayout:
+                cols: 1 if root.angosta else 2
+                spacing: dp(24) if root.angosta else dp(40)
+                size_hint_y: None
+                height: self.minimum_height
+
+                # Botón (a la izquierda en una tablet)
+                BoxLayout:
+                    id: columna_boton
+                    orientation: 'vertical'
+                    spacing: dp(12)
+                    size_hint_y: None
+                    # En dos columnas las dos miden lo mismo (la más alta) y el
+                    # relleno del final deja el contenido arriba.
+                    height: self.minimum_height if root.angosta else max(self.minimum_height, columna_qr.minimum_height)
+
+                    Label:
+                        text: "Usar navegador"
+                        font_size: '16sp'
+                        bold: True
+                        color: 0.2, 0.2, 0.2, 1
+                        size_hint_y: None
+                        height: dp(30)
+                        halign: 'center'
+
+                    Button:
+                        text: "Registrando dispositivo..." if root.registrando else "Abrir vinculación"
+                        disabled: root.registrando
+                        size_hint_y: None
+                        height: dp(60)
+                        background_color: 0.2, 0.4, 0.8, 1
+                        color: 1, 1, 1, 1
+                        font_size: '15sp'
+                        on_press: root.open_adoption_link()
+
+                    Label:
+                        text: "Se abrirá la página de vinculación"
+                        font_size: '12sp'
+                        color: 0.5, 0.5, 0.5, 1
+                        size_hint_y: None
+                        height: self.texture_size[1]
+                        halign: 'center'
+                        text_size: self.width, None
+
+                    # Solo aparece si la vinculación no se pudo preparar. Antes, sin
+                    # uuid, el botón de arriba se veía normal pero llevaba a un error
+                    # 500 del servidor, sin ninguna explicación para el usuario.
+                    Label:
+                        text: root.linkError
+                        opacity: 1 if root.linkError else 0
+                        size_hint_y: None
+                        height: self.texture_size[1] if root.linkError else 0
+                        font_size: '13sp'
+                        color: 0.8, 0.1, 0.1, 1
+                        halign: 'center'
+                        text_size: self.width, None
+
+                    # Los logs solo se podían ver DESPUÉS de vincular, que es justo
+                    # cuando ya no hacen falta: si la vinculación falla, no había
+                    # forma de ver por qué desde el dispositivo.
+                    Button:
+                        text: "Ver registro"
+                        size_hint_y: None
+                        height: dp(40)
+                        font_size: '13sp'
+                        background_normal: ''
+                        background_color: 0.85, 0.85, 0.9, 1
+                        color: 0.1, 0.2, 0.5, 1
+                        on_press: root.ir_a_logs()
+
+                    Widget:
+
+                # QR (a la derecha en una tablet)
+                BoxLayout:
+                    id: columna_qr
+                    orientation: 'vertical'
+                    spacing: dp(12)
+                    size_hint_y: None
+                    height: self.minimum_height if root.angosta else max(self.minimum_height, columna_boton.minimum_height)
+
+                    Label:
+                        text: "Escanear QR"
+                        font_size: '16sp'
+                        bold: True
+                        color: 0.2, 0.2, 0.2, 1
+                        size_hint_y: None
+                        height: dp(30)
+                        halign: 'center'
+
+                    # Contenedor del QR sin fondo. En un teléfono, mientras no
+                    # hay QR (el dispositivo todavía no quedó registrado) no se
+                    # reserva el lugar: era media pantalla en blanco que mandaba
+                    # el botón de verificar abajo de todo.
+                    AnchorLayout:
+                        size_hint_y: None
+                        height: dp(170) if (root.qrCodeLink or not root.angosta) else 0
+
+                        AsyncImage:
+                            source: root.qrCodeLink
+                            opacity: 1 if root.qrCodeLink else 0
+                            size_hint: None, None
+                            size: dp(160), dp(160)
+                            fit_mode: 'contain'
+
+                    Label:
+                        text: "Escanea con tu celular" if root.qrCodeLink else "El código aparece cuando el dispositivo queda registrado"
+                        font_size: '12sp'
+                        color: 0.5, 0.5, 0.5, 1
+                        size_hint_y: None
+                        height: self.texture_size[1]
+                        halign: 'center'
+                        text_size: self.width, None
+
+                    Widget:
+
+            # Botón de verificación manual
             BoxLayout:
                 orientation: 'vertical'
-                size_hint_x: 0.5
-                spacing: dp(15)
-                
-                Label:
-                    text: "Escanear QR"
-                    font_size: '16sp'
-                    bold: True
-                    color: 0.2, 0.2, 0.2, 1
+                size_hint_y: None
+                height: self.minimum_height
+                padding: [0 if root.angosta else dp(40), 0]
+                spacing: dp(10)
+
+                Button:
+                    text: "Ya completé la vinculación - Verificar"
                     size_hint_y: None
-                    height: dp(30)
-                    halign: 'center'
-                
-                # Contenedor del QR sin fondo
-                BoxLayout:
-                    orientation: 'vertical'
-                    size_hint_y: None
-                    height: dp(180)
-                    
-                    AsyncImage:
-                        source: root.qrCodeLink
-                        opacity: 1 if root.qrCodeLink else 0
-                        size_hint: None, None
-                        size: dp(160), dp(160)
-                        pos_hint: {'center_x': 0.5, 'center_y': 0.5}
-                        fit_mode: 'contain'
-                        
-                    # Loading fallback
-                    Label:
-                        text: "📱 Cargando QR..."
-                        font_size: '14sp'
-                        color: 0.6, 0.6, 0.6, 1
-                        halign: 'center'
-                        pos_hint: {'center_x': 0.5, 'center_y': 0.5}
-                        opacity: 0
-                
+                    height: dp(50)
+                    background_color: 0.3, 0.7, 0.3, 1
+                    color: 1, 1, 1, 1
+                    font_size: '14sp'
+                    on_press: root.manual_check_adoption()
+
+                # Indicador de monitoreo
                 Label:
-                    text: "Escanea con tu celular"
-                    font_size: '12sp'
-                    color: 0.5, 0.5, 0.5, 1
+                    text: "Monitoreando vinculación automáticamente..." if root.is_monitoring else ""
+                    font_size: '11sp'
                     size_hint_y: None
                     height: dp(20)
+                    color: 0.5, 0.5, 0.5, 1
                     halign: 'center'
-                
-                Widget:
-        
-        # Botón de verificación manual
-        BoxLayout:
-            orientation: 'vertical'
-            size_hint_y: None
-            height: dp(70)
-            padding: [dp(40), 0]
-            spacing: dp(10)
-            
-            Button:
-                text: "Ya completé la vinculación - Verificar"
+
+            # Texto explicativo
+            BoxLayout:
+                orientation: 'vertical'
                 size_hint_y: None
-                height: dp(50)
-                background_color: 0.3, 0.7, 0.3, 1
-                color: 1, 1, 1, 1
-                font_size: '14sp'
-                on_press: root.manual_check_adoption()
-            
-            # Indicador de monitoreo
-            Label:
-                text: "Monitoreando vinculación automáticamente..." if root.is_monitoring else ""
-                font_size: '11sp'
-                size_hint_y: None
-                height: dp(20)
-                color: 0.5, 0.5, 0.5, 1
-                halign: 'center'
-        
-        # Texto explicativo
-        BoxLayout:
-            orientation: 'vertical'
-            size_hint_y: None
-            height: dp(90)
-            spacing: dp(10)
-            padding: [dp(20), 0]
-            
-            Label:
-                text: "¿Qué es esto?"
-                font_size: '14sp'
-                bold: True
-                color: 0.2, 0.2, 0.2, 1
-                size_hint_y: None
-                height: dp(25)
-                halign: 'center'
-            
-            Label:
-                text: "Esta vinculación conecta y habilita el servicio de impresión (Paxaprinter)\ncon tu comercio, permitiendo imprimir tickets y facturas automáticamente\ndesde el sistema Paxapos."
-                font_size: '12sp'
-                color: 0.4, 0.4, 0.4, 1
-                size_hint_y: None
-                height: dp(55)
-                halign: 'center'
-                text_size: self.width - dp(40), None
-                valign: 'middle'
-        
-        # Espaciador flexible
-        Widget:
+                height: self.minimum_height
+                spacing: dp(6)
+                padding: [0 if root.angosta else dp(40), 0]
+
+                Label:
+                    text: "¿Qué es esto?"
+                    font_size: '14sp'
+                    bold: True
+                    color: 0.2, 0.2, 0.2, 1
+                    size_hint_y: None
+                    height: dp(25)
+                    halign: 'center'
+
+                Label:
+                    text: "Esta vinculación conecta y habilita el servicio de impresión (Paxaprinter) con tu comercio, permitiendo imprimir tickets y facturas automáticamente desde el sistema Paxapos."
+                    font_size: '12sp'
+                    color: 0.4, 0.4, 0.4, 1
+                    size_hint_y: None
+                    height: self.texture_size[1]
+                    halign: 'center'
+                    text_size: self.width, None
+
+            # Espaciador flexible
+            Widget:
 
 <LoginScreen>:
     BoxLayout:
@@ -411,16 +423,19 @@
                 text_size: self.width, None
 
         # Sub-chips de canales (Socket.IO + RabbitMQ)
+        # En un teléfono el nombre y el estado no entran en un renglón por
+        # canal (se recortaba el nombre y quedaba "desconectado  desconectado"):
+        # ahí van en dos renglones.
         BoxLayout:
             orientation: 'horizontal'
             size_hint_y: None
-            height: dp(26)
-            spacing: dp(24)
-            padding: [dp(30), 0]
+            height: dp(26) if root.width >= dp(600) else dp(42)
+            spacing: dp(24) if root.width >= dp(600) else dp(8)
+            padding: [dp(30) if root.width >= dp(600) else 0, 0]
 
             Label:
                 markup: True
-                text: "[b]Socket.IO[/b]   " + ("conectado" if app.sioConnected else "desconectado")
+                text: "[b]Socket.IO[/b]" + ("   " if root.width >= dp(600) else "\n") + ("conectado" if app.sioConnected else "desconectado")
                 font_size: '14sp'
                 color: (0.16, 0.55, 0.3, 1) if app.sioConnected else (0.6, 0.2, 0.2, 1)
                 halign: 'center'
@@ -429,7 +444,7 @@
 
             Label:
                 markup: True
-                text: "[b]RabbitMQ[/b]   " + ("conectado" if app.rabbitMqConnected else "desconectado")
+                text: "[b]RabbitMQ[/b]" + ("   " if root.width >= dp(600) else "\n") + ("conectado" if app.rabbitMqConnected else "desconectado")
                 font_size: '14sp'
                 color: (0.16, 0.55, 0.3, 1) if app.rabbitMqConnected else (0.6, 0.2, 0.2, 1)
                 halign: 'center'
