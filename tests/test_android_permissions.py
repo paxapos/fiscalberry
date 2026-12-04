@@ -35,19 +35,16 @@ def test_android_15_pide_notificaciones_y_bluetooth(monkeypatch):
     assert "android.permission.BLUETOOTH_SCAN" in permisos
 
 
-def test_sin_ubicacion_desde_api_31(monkeypatch):
-    """Desde Android 12 el escaneo BT no necesita ubicación: no asustar al usuario."""
-    permisos = _permisos_para(monkeypatch, 35)
+@pytest.mark.parametrize("api_level", [23, 24, 28, 29, 30, 31, 33, 35, 36])
+def test_no_se_pide_ubicacion_en_ninguna_version(monkeypatch, api_level):
+    """Antes de Android 12 la ubicación hacía falta para DESCUBRIR equipos
+    Bluetooth, y Fiscalberry solo usa impresoras ya emparejadas (ver
+    test_bluetooth_sin_descubrimiento.py). En un servicio de impresión, pedirla
+    asusta al usuario sin motivo."""
+    permisos = _permisos_para(monkeypatch, api_level)
 
     assert "android.permission.ACCESS_FINE_LOCATION" not in permisos
     assert "android.permission.ACCESS_COARSE_LOCATION" not in permisos
-
-
-def test_con_ubicacion_antes_de_api_31(monkeypatch):
-    """En Android 10/11 el escaneo BT sí la necesita."""
-    permisos = _permisos_para(monkeypatch, 30)
-
-    assert "android.permission.ACCESS_COARSE_LOCATION" in permisos
 
 
 def test_no_se_pide_schedule_exact_alarm(monkeypatch):

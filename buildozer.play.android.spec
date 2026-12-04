@@ -67,10 +67,12 @@ android.add_src = android_src
 #   USE_EXACT_ALARM, SCHEDULE_EXACT_ALARM   (no se usan)
 #   READ/WRITE_EXTERNAL_STORAGE         (todo va al almacenamiento privado)
 #   FOREGROUND_SERVICE_DATA_SYNC        (el servicio es connectedDevice)
-# Bluetooth clásico y ubicación solo hasta Android 11 (maxSdkVersion=30): desde
-# Android 12 se usan BLUETOOTH_CONNECT/SCAN y no hace falta ubicación.
+#   ACCESS_COARSE/FINE_LOCATION         (solo se usan impresoras Bluetooth ya
+#                                        emparejadas: no se descubre nada)
+# Bluetooth clásico solo hasta Android 11 (maxSdkVersion=30): desde Android 12
+# se usan BLUETOOTH_CONNECT/SCAN.
 # play_manifest_hook.py aborta el build si reaparece alguno de los prohibidos.
-android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,CHANGE_WIFI_STATE,CHANGE_NETWORK_STATE,WAKE_LOCK,FOREGROUND_SERVICE,FOREGROUND_SERVICE_CONNECTED_DEVICE,POST_NOTIFICATIONS,RECEIVE_BOOT_COMPLETED,REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,BLUETOOTH_CONNECT,(name=android.permission.BLUETOOTH_SCAN;usesPermissionFlags=neverForLocation),(name=android.permission.BLUETOOTH;maxSdkVersion=30),(name=android.permission.BLUETOOTH_ADMIN;maxSdkVersion=30),(name=android.permission.ACCESS_COARSE_LOCATION;maxSdkVersion=30),(name=android.permission.ACCESS_FINE_LOCATION;maxSdkVersion=30)
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,CHANGE_WIFI_STATE,CHANGE_NETWORK_STATE,WAKE_LOCK,FOREGROUND_SERVICE,FOREGROUND_SERVICE_CONNECTED_DEVICE,POST_NOTIFICATIONS,RECEIVE_BOOT_COMPLETED,REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,BLUETOOTH_CONNECT,(name=android.permission.BLUETOOTH_SCAN;usesPermissionFlags=neverForLocation),(name=android.permission.BLUETOOTH;maxSdkVersion=30),(name=android.permission.BLUETOOTH_ADMIN;maxSdkVersion=30)
 
 android.api = 36
 android.minapi = 24
@@ -88,7 +90,12 @@ android.skip_update = False
 # arquitectura, así que no agranda la descarga.
 android.archs = arm64-v8a, armeabi-v7a, x86_64
 
-android.allow_backup = True
+# Sin copia de seguridad de Google: config.ini guarda la identidad del equipo
+# (uuid) y las credenciales del comercio. Restaurada en OTRO equipo (tablet
+# nueva configurada "copiando" la anterior, misma cuenta de Google) dejaría dos
+# Fiscalberry con el mismo uuid peleándose por los mismos trabajos de impresión.
+# Un equipo nuevo se vincula escaneando el QR, como siempre.
+android.allow_backup = False
 android.private_storage = True
 
 # Publicación: App Bundle. Pruebas: APK.

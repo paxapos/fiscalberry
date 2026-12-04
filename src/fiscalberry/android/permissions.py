@@ -6,6 +6,7 @@ Helper para gestionar permisos de Android en runtime
 Sistema mejorado con callbacks para manejar respuestas del usuario
 """
 
+from fiscalberry.common.android_context import get_declared_permissions
 from fiscalberry.common.fiscalberry_logger import getLogger
 import time
 from typing import Callable, Optional, List, Dict
@@ -48,12 +49,11 @@ FISCALBERRY_PERMISSIONS_BASE = [
 ]
 
 # Permisos adicionales según versión de API
-# Ubicación: SOLO se pide antes de API 31. Desde Android 12 el escaneo Bluetooth
-# usa BLUETOOTH_SCAN y no necesita ubicación; pedirla en un servicio de
-# impresión asusta al usuario sin motivo.
-FISCALBERRY_PERMISSIONS_API_23_PLUS = [
-    'android.permission.ACCESS_COARSE_LOCATION',  # Requerido para Bluetooth ANTES de API 31
-]
+# Ubicación: NO se pide en ninguna versión. Antes de Android 12 hacía falta
+# para DESCUBRIR equipos Bluetooth nuevos, y Fiscalberry no descubre nada: solo
+# usa impresoras ya emparejadas desde los ajustes del equipo (ver
+# bluetooth_printer.scan_bluetooth_printers). Pedirla en un servicio de
+# impresión asusta al usuario sin motivo y obliga a justificarla en Google Play.
 
 FISCALBERRY_PERMISSIONS_API_28_PLUS = [
     'android.permission.FOREGROUND_SERVICE',  # Requerido desde API 28
@@ -109,10 +109,6 @@ def get_required_permissions():
     else:
         logger.debug(f"Android {ANDROID_API_LEVEL} >= 33: permisos de almacenamiento no necesarios")
 
-    # Ubicación: solo hasta API 30. Desde API 31 el escaneo BT no la necesita.
-    if 23 <= ANDROID_API_LEVEL < 31:
-        permissions.extend(FISCALBERRY_PERMISSIONS_API_23_PLUS)
-
     if ANDROID_API_LEVEL >= 28:  # Android 9.0+
         permissions.extend(FISCALBERRY_PERMISSIONS_API_28_PLUS)
 
@@ -123,6 +119,19 @@ def get_required_permissions():
         permissions.extend(FISCALBERRY_PERMISSIONS_API_33_PLUS)
         logger.debug(f"Android {ANDROID_API_LEVEL} >= 33: agregando POST_NOTIFICATIONS")
     
+    # Solo lo que ESTE APK declara. La lista de arriba es la misma para todas
+    # las variantes y la de Google Play declara menos (sin almacenamiento, y el
+    # Bluetooth viejo solo hasta Android 11). Pedir un permiso no declarado no
+    # abre ningún diálogo: Android lo rechaza al instante y quedaría "faltante"
+    # para siempre, re-pidiéndose en cada arranque. Si no se pudo leer el
+    # paquete (None) no se filtra nada.
+    declarados = get_declared_permissions()
+    if declarados is not None:
+        no_declarados = [p for p in permissions if p not in declarados]
+        if no_declarados:
+            logger.debug(f"No se piden (este APK no los declara): {no_declarados}")
+        permissions = [p for p in permissions if p in declarados]
+
     logger.debug(f"Permisos requeridos para API {ANDROID_API_LEVEL}: {permissions}")
     return permissions
 
@@ -149,7 +158,6 @@ def is_permission_supported(permission):
         'android.permission.FOREGROUND_SERVICE': 28,
         'android.permission.BLUETOOTH_CONNECT': 31,
         'android.permission.BLUETOOTH_SCAN': 31,
-        'android.permission.ACCESS_COARSE_LOCATION': 23,
     }
     
     required_api = api_requirements.get(permission, 1)  # API 1 por defecto

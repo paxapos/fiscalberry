@@ -152,6 +152,8 @@ def test_el_manifest_sin_adaptar_no_pasa_el_control(hook):
     "READ_EXTERNAL_STORAGE",
     "FOREGROUND_SERVICE_DATA_SYNC",    # dataSync se corta a las 6 h en Android 15
     "ACCESS_BACKGROUND_LOCATION",
+    "ACCESS_FINE_LOCATION",            # no se descubren equipos Bluetooth
+    "ACCESS_COARSE_LOCATION",
 ])
 def test_un_permiso_que_play_no_acepta_frena_el_build(hook, permiso):
     con_permiso = MANIFEST_P4A.replace(
@@ -323,6 +325,8 @@ def test_el_spec_de_play_cumple_los_requisitos_de_google_play():
     assert app["android.minapi"] == app["android.ndk_api"]
     # La identidad de la app no puede cambiar: es la misma app que ya está instalada.
     assert (app["package.domain"], app["package.name"]) == ("com.paxapos", "fiscalberry")
+    # config.ini lleva el uuid del equipo: restaurado en otro, habría dos iguales.
+    assert app["android.allow_backup"] == "False"
 
 
 def test_la_ci_puede_fijar_las_versiones_del_sdk():

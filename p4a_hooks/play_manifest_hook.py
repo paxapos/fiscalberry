@@ -57,6 +57,12 @@ PERMISOS_PROHIBIDOS = {
         "el servicio es connectedDevice; dataSync se corta a las 6 h (Android 15)",
     "android.permission.ACCESS_BACKGROUND_LOCATION":
         "un servidor de impresión no necesita ubicación en segundo plano",
+    "android.permission.ACCESS_FINE_LOCATION":
+        "solo se usan impresoras Bluetooth ya emparejadas; la ubicación hay que "
+        "justificarla en Play",
+    "android.permission.ACCESS_COARSE_LOCATION":
+        "solo se usan impresoras Bluetooth ya emparejadas; la ubicación hay que "
+        "justificarla en Play",
     "android.permission.QUERY_ALL_PACKAGES":
         "permiso restringido por política de Play",
 }

@@ -76,15 +76,9 @@ def is_android():
 def _android_permisos_declarados():
     """Permisos que declara el APK instalado, o None si no se pudieron leer."""
     try:
-        from fiscalberry.common.android_context import get_android_context
+        from fiscalberry.common import android_context
 
-        contexto = get_android_context()
-        if contexto is None:
-            return None
-        GET_PERMISSIONS = 4096
-        info = contexto.getPackageManager().getPackageInfo(
-            contexto.getPackageName(), GET_PERMISSIONS)
-        return [str(p) for p in (info.requestedPermissions or [])]
+        return android_context.get_declared_permissions()
     except Exception:
         return None
 
