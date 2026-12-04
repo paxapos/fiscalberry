@@ -17,8 +17,9 @@ import android.util.Log;
  *
  * Android no entrega estos avisos a una app que nunca se abrió o que el usuario
  * forzó a detener, así que esto no arranca nada que el usuario no haya usado.
- * Si el equipo todavía no está vinculado a un comercio, el servicio queda
- * esperando la vinculación (ver fiscalberry/android/app/service.py).
+ * Si el equipo todavía no está vinculado a un comercio, el servicio se detiene
+ * solo apenas lo comprueba (ver fiscalberry/android/app/service.py): para eso
+ * se le avisa, con INICIADO_POR_EL_SISTEMA, que no lo inició la app.
  *
  * Desde Android 8 un servicio no se puede iniciar en segundo plano con
  * startService(): hay que usar startForegroundService(), y el servicio debe
@@ -30,6 +31,9 @@ public class BootReceiver extends BroadcastReceiver {
 
     private static final String TAG = "FiscalberryBoot";
 
+    /** El mismo texto que INICIADO_POR_EL_SISTEMA en android/app/service.py. */
+    private static final String INICIADO_POR_EL_SISTEMA = "arranque-del-sistema";
+
     @Override
     public void onReceive(Context context, Intent intent) {
         String action = intent != null ? intent.getAction() : null;
@@ -40,9 +44,10 @@ public class BootReceiver extends BroadcastReceiver {
 
         try {
             // El mismo intent que arma ServiceFiscalberryservice.start(), que es
-            // lo que usa la app al abrirse.
+            // lo que usa la app al abrirse, más el aviso de quién lo inicia.
             Intent servicio = ServiceFiscalberryservice.getDefaultIntent(
-                    context, "", "Fiscalberry", "Fiscalberryservice", "");
+                    context, "", "Fiscalberry", "Fiscalberryservice",
+                    INICIADO_POR_EL_SISTEMA);
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(servicio);
             } else {
