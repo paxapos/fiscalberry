@@ -1,0 +1,222 @@
+name: Android (variante Google Play)
+
+# Compila la variante de Fiscalberry para Google Play
+# (buildozer.play.android.spec), controla que lo compilado cumpla lo que exige
+# Play y lo prueba en emuladores de Android.
+#
+# NO publica nada: deja el APK de prueba y el App Bundle como artefactos de la
+# corrida. El release de siempre (APK en GitHub Releases) sigue saliendo de
+# build-release.yml y no se toca.
+
+on:
+  workflow_dispatch:
+    inputs:
+      firmar:
+        description: "Firmar el App Bundle con la clave de release (para subirlo a Play Console)"
+        type: boolean
+        default: false
+  push:
+    paths:
+      - "buildozer.play.android.spec"
+      - "p4a_hooks/**"
+      - "android_src/**"
+      - "build_tools/verificar_android_play.py"
+      - "build_tools/probar_en_emulador.sh"
+      - ".github/workflows/android-play.yml"
+
+concurrency:
+  group: android-play-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compilar y controlar
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      # SDK, NDK y fuentes de las recetas: lo caro de bajar.
+      - name: Cache Buildozer global directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.buildozer
+          key: play-buildozer-global-${{ hashFiles('buildozer.play.android.spec') }}
+          restore-keys: |
+            play-buildozer-global-
+
+      # Lo ya compilado (Python, SDL2, Kivy... por arquitectura). Una sola
+      # entrada por versión del spec: el caché del repositorio (10 GB) se
+      # comparte con build-release.yml y no hay que desalojarle el suyo.
+      - name: Cache Buildozer project directory
+        uses: actions/cache@v4
+        with:
+          path: .buildozer
+          key: play-buildozer-project-${{ hashFiles('buildozer.play.android.spec', 'p4a_hooks/**', 'android_src/**') }}
+
+      # Las mismas dependencias del Dockerfile de python-for-android v2026.05.09.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ant autoconf automake autopoint build-essential ccache cmake git \
+            lbzip2 libffi-dev libltdl-dev libssl-dev libtool patch pkg-config \
+            unzip wget zip zlib1g-dev
+
+      - name: Install Buildozer
+        run: |
+          python -m pip install --upgrade pip
+          pip install "buildozer==1.6.0" "cython<3.1" virtualenv androguard
+
+      - name: Tests del manifest y del verificador
+        run: |
+          pip install pytest
+          python -m pytest tests/test_play_manifest_hook.py tests/test_verificar_android_play.py -q
+
+      - name: Build APK de prueba (debug)
+        run: |
+          set -o pipefail
+          cp buildozer.play.android.spec buildozer.spec
+          # El log completo son decenas de miles de líneas: va entero al
+          # artefacto "logs-build" y acá queda solo el final.
+          buildozer -v android debug 2>&1 | tee build-debug.log | tail -n 2500
+          ls -la bin/
+
+      - name: Fin del log del build (si falló)
+        if: failure()
+        run: |
+          for log in build-debug.log build-release.log; do
+            [ -f "$log" ] || continue
+            echo "=================== $log: errores ==================="
+            grep -n -i -E "error|failed|exception|traceback|not found|undefined" "$log" | tail -n 150 || true
+            echo "=================== $log: últimas 300 líneas ==================="
+            tail -n 300 "$log"
+          done
+
+      - name: Controlar el APK
+        run: |
+          python build_tools/verificar_android_play.py bin/*.apk \
+            --arch arm64-v8a --arch armeabi-v7a --arch x86_64
+
+      - name: Upload APK de prueba
+        uses: actions/upload-artifact@v4
+        with:
+          name: fiscalberry-play-debug-apk
+          path: bin/*.apk
+          retention-days: 14
+
+      # La clave de firma es la misma del APK de GitHub Releases (ver
+      # build-release.yml). Solo se usa cuando alguien lo pide a mano.
+      - name: Preparar keystore de firma
+        id: keystore
+        if: github.event_name == 'workflow_dispatch' && inputs.firmar
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Se pidió firmar pero no está el secret ANDROID_KEYSTORE_BASE64"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/fiscalberry.keystore"
+          echo "disponible=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build App Bundle (release)
+        env:
+          HAY_KEYSTORE: ${{ steps.keystore.outputs.disponible }}
+          KEYSTORE_PASSWD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -o pipefail
+          if [ "$HAY_KEYSTORE" = "true" ]; then
+            # buildozer firma solo si están estas cuatro variables.
+            export P4A_RELEASE_KEYSTORE="$RUNNER_TEMP/fiscalberry.keystore"
+            export P4A_RELEASE_KEYALIAS=fiscalberry
+            export P4A_RELEASE_KEYSTORE_PASSWD="$KEYSTORE_PASSWD"
+            export P4A_RELEASE_KEYALIAS_PASSWD="$KEYSTORE_PASSWD"
+            echo "App Bundle FIRMADO con la clave de release."
+          else
+            echo "App Bundle SIN FIRMAR: sirve para controlar el build, no para subir a Play."
+          fi
+          buildozer -v android release 2>&1 | tee build-release.log | tail -n 1000
+          ls -la bin/
+
+      - name: Controlar el App Bundle
+        run: |
+          python build_tools/verificar_android_play.py bin/*.aab --release \
+            --arch arm64-v8a --arch armeabi-v7a --arch x86_64
+
+      - name: Upload App Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: fiscalberry-play-aab${{ steps.keystore.outputs.disponible == 'true' && '-firmado' || '-sin-firmar' }}
+          path: bin/*.aab
+          retention-days: 14
+
+      - name: Upload logs del build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-build
+          path: build-*.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  emulador:
+    name: Emulador Android API ${{ matrix.api }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # 24 = Android 7.0, el mínimo de esta variante. 36 = Android 16, el target.
+        api: [24, 30, 36]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download APK de prueba
+        uses: actions/download-artifact@v4
+        with:
+          name: fiscalberry-play-debug-apk
+          path: apk
+
+      - name: Habilitar KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Probar en el emulador
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          ram-size: 3072M
+          disk-size: 4096M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: bash build_tools/probar_en_emulador.sh apk/*.apk resultado-emulador
+
+      - name: Upload resultado del emulador
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulador-api-${{ matrix.api }}
+          path: resultado-emulador
+          retention-days: 14
+          if-no-files-found: ignore
