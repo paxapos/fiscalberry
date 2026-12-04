@@ -36,6 +36,13 @@ jobs:
     name: Compilar y controlar
     runs-on: ubuntu-22.04
     timeout-minutes: 150
+    env:
+      # Versiones del SDK con las que se compila. Las instala el step
+      # "Preparar el SDK de Android"; con SKIP_UPDATE buildozer no lo toca
+      # (pisa `android.skip_update` del spec).
+      BUILD_TOOLS: "36.0.0"
+      PLATAFORMA: "android-36"
+      APP_ANDROID_SKIP_UPDATE: "True"
     steps:
       - uses: actions/checkout@v4
 
@@ -86,6 +93,32 @@ jobs:
         run: |
           pip install pytest
           python -m pytest tests/test_play_manifest_hook.py tests/test_verificar_android_play.py -q
+
+      # buildozer 1.6.0 instala "las build-tools más nuevas" que lista
+      # sdkmanager, y cuando la más nueva es una release candidate (hoy
+      # 38.0.0-rc1) arma mal el nombre del paquete ("38.0.0rc1"): no instala
+      # ninguna y el build aborta con "Aidl not found". Acá se instalan
+      # versiones fijas y estables, en el mismo lugar donde buildozer pone su
+      # SDK, así el build no cambia solo cuando Google publica una versión.
+      - name: Preparar el SDK de Android
+        run: |
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          SDKMANAGER="$SDK/tools/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            mkdir -p "$SDK"
+            # El mismo paquete que baja buildozer (DEFAULT_SDK_TAG).
+            wget -q -O "$RUNNER_TEMP/commandlinetools.zip" \
+              https://dl.google.com/android/repository/commandlinetools-linux-6514223_latest.zip
+            unzip -q "$RUNNER_TEMP/commandlinetools.zip" -d "$SDK"
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null || true
+          # La barra de progreso de sdkmanager son cientos de líneas.
+          "$SDKMANAGER" --sdk_root="$SDK" \
+            "platform-tools" "build-tools;$BUILD_TOOLS" "platforms;$PLATAFORMA" \
+            | tr '\r' '\n' | grep -v -E '^\[|^[[:space:]]*$' || true
+          test -x "$SDK/build-tools/$BUILD_TOOLS/aidl"
+          test -d "$SDK/platforms/$PLATAFORMA"
+          ls "$SDK" "$SDK/build-tools" "$SDK/platforms"
 
       - name: Build APK de prueba (debug)
         run: |

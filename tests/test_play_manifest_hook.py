@@ -323,3 +323,23 @@ def test_el_spec_de_play_cumple_los_requisitos_de_google_play():
     assert app["android.minapi"] == app["android.ndk_api"]
     # La identidad de la app no puede cambiar: es la misma app que ya está instalada.
     assert (app["package.domain"], app["package.name"]) == ("com.paxapos", "fiscalberry")
+
+
+def test_la_ci_puede_fijar_las_versiones_del_sdk():
+    """buildozer baja "las build-tools más nuevas" y se rompe cuando la más nueva
+    es una release candidate. La CI instala versiones fijas y lo desactiva con
+    una variable de entorno, que solo pisa opciones que YA están en el spec."""
+    import yaml
+
+    app = _spec_play()
+    with open(os.path.join(RAIZ, ".github", "workflows", "android-play.yml"),
+              encoding="utf-8") as archivo:
+        build = yaml.safe_load(archivo)["jobs"]["build"]
+
+    assert "android.skip_update" in app
+    assert build["env"]["APP_ANDROID_SKIP_UPDATE"] == "True"
+    # La plataforma que se instala es la del target del spec.
+    assert build["env"]["PLATAFORMA"] == "android-" + app["android.api"]
+    assert build["env"]["BUILD_TOOLS"].split(".")[0] >= app["android.api"]
+    pasos = [paso.get("name") for paso in build["steps"]]
+    assert pasos.index("Preparar el SDK de Android") < pasos.index("Build APK de prueba (debug)")

@@ -77,6 +77,11 @@ android.minapi = 24
 android.ndk_api = 24
 android.ndk = 28c
 android.accept_sdk_license = True
+# buildozer actualiza el SDK y baja "las build-tools más nuevas" en cada build.
+# La CI instala versiones fijas y lo desactiva con APP_ANDROID_SKIP_UPDATE=True
+# (ver .github/workflows/android-play.yml); una variable de entorno solo pisa
+# opciones que ya están en el spec, por eso esta línea tiene que existir.
+android.skip_update = False
 
 # x86_64 además de ARM: Chromebooks y tablets Intel, y el emulador con el que
 # la CI prueba que la app arranca. En un App Bundle cada equipo baja solo su
