@@ -7,7 +7,6 @@ Compatible con impresoras SmartPOS Payway y similares
 """
 
 import os
-import time
 from threading import Lock
 
 from escpos.escpos import Escpos
@@ -101,9 +100,15 @@ class BluetoothConnection:
                 # Fallback a socket inseguro (algunos dispositivos lo requieren)
                 self.socket = device.createInsecureRfcommSocketToServiceRecord(spp_uuid)
             
-            # Cancelar discovery para mejorar performance
-            if adapter.isDiscovering():
-                adapter.cancelDiscovery()
+            # Cancelar discovery para mejorar performance. Es solo eso, una
+            # mejora: desde Android 12 consultarlo exige el permiso de escaneo
+            # y, si falta, no puede impedir imprimir en una impresora que ya
+            # está emparejada.
+            try:
+                if adapter.isDiscovering():
+                    adapter.cancelDiscovery()
+            except Exception as e:
+                logger.debug(f"No se pudo consultar/cancelar el discovery: {e}")
             
             # Conectar socket
             logger.debug("Conectando socket Bluetooth...")
@@ -316,10 +321,10 @@ class BluetoothPrinter(Escpos):
 
 def scan_bluetooth_printers(timeout=10):
     """
-    Escanea impresoras Bluetooth disponibles.
+    Lista las impresoras Bluetooth ya emparejadas con el equipo.
     
     Args:
-        timeout (int): Tiempo de escaneo en segundos
+        timeout (int): Sin efecto; queda por compatibilidad con quien lo pasa.
         
     Returns:
         list: Lista de diccionarios con información de impresoras encontradas
@@ -380,12 +385,12 @@ def scan_bluetooth_printers(timeout=10):
                     printers.append(printer_info)
                     logger.debug(f"Impresora encontrada: {device_name} ({mac_address})")
         
-        # 2. Descubrir nuevos dispositivos (opcional)
-        if adapter.startDiscovery():
-            logger.debug(f"Descubriendo nuevos dispositivos Bluetooth ({timeout}s)...")
-            time.sleep(timeout)
-            adapter.cancelDiscovery()
-        
+        # No se descubren equipos nuevos: nadie leía el resultado (no hay
+        # receptor de ACTION_FOUND), así que eran `timeout` segundos de espera
+        # para nada, y es lo único que exigía el permiso de ubicación en
+        # Android 7 a 11. La impresora se empareja desde los ajustes de
+        # Bluetooth del equipo y acá aparece como emparejada.
+
         logger.debug(f"Escaneo completo: {len(printers)} impresoras encontradas")
         return printers
         
