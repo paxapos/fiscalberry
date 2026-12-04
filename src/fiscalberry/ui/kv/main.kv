@@ -451,12 +451,18 @@
             text_size: self.width, None
 
         # ── Botonera ──────────────────────────────────────────────────
+        # Los botones que no corresponden a la plataforma se ocultan (ancho 0).
+        # La separación va en espaciadores propios y no en `spacing`: así un
+        # botón oculto no deja un hueco y la fila queda alineada a los bordes.
         BoxLayout:
             orientation: 'horizontal'
             size_hint_y: None
             height: dp(54)
-            spacing: dp(14)
+            spacing: 0
 
+            # Iniciar/detener: solo en escritorio. En Android la impresión
+            # corre en el servicio en primer plano (otro proceso) y este botón
+            # no lo detiene.
             Button:
                 text: "Detener servicio" if app.serviceRunning else "Iniciar servicio"
                 font_size: '15sp'
@@ -464,6 +470,10 @@
                 background_normal: ''
                 background_color: 0, 0, 0, 0
                 color: 1, 1, 1, 1
+                size_hint_x: 1 if app.service_toggle_available else None
+                width: 0
+                opacity: 1 if app.service_toggle_available else 0
+                disabled: not app.service_toggle_available
                 on_press: root.toggle_service()
                 canvas.before:
                     Color:
@@ -472,6 +482,10 @@
                         pos: self.pos
                         size: self.size
                         radius: [dp(10)]
+
+            Widget:
+                size_hint_x: None
+                width: dp(14) if app.service_toggle_available else 0
 
             Button:
                 text: "Ver Logs"
@@ -490,6 +504,10 @@
                         pos: self.pos
                         size: self.size
                         radius: [dp(10)]
+
+            Widget:
+                size_hint_x: None
+                width: dp(14) if app.printer_wizard_available else 0
 
             # Asistente de impresoras (#173): solo donde existe (Windows).
             Button:
