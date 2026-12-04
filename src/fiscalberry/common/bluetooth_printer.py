@@ -9,6 +9,10 @@ Compatible con impresoras SmartPOS Payway y similares
 import os
 import time
 from threading import Lock
+
+from escpos.escpos import Escpos
+from escpos.exceptions import DeviceNotFoundError
+
 from fiscalberry.common.fiscalberry_logger import getLogger
 
 logger = getLogger("BluetoothPrinter")
@@ -219,54 +223,91 @@ class BluetoothConnection:
         self.close()
 
 
-class BluetoothPrinter:
+class BluetoothPrinter(Escpos):
     """
-    Impresora Bluetooth compatible con python-escpos.
-    Implementa la interfaz necesaria para funcionar con escpos.printer.
+    Impresora Bluetooth: un driver más de python-escpos.
+
+    Hereda de `Escpos`, igual que `Network` o `Usb`: el traductor le pide a la
+    impresora `set`, `text`, `cut`, `qr`, `image`... y todo eso lo arma la
+    clase base, que termina llamando a `_raw()` con los bytes ESC/POS. Antes
+    esta clase solo tenía `_raw()`: cualquier ticket fallaba con "object has no
+    attribute 'set'" y por Bluetooth no salía nada.
     """
-    
+
+    @staticmethod
+    def is_usable() -> bool:
+        """El Bluetooth de este driver es el de Android (pyjnius)."""
+        return ANDROID
+
     def __init__(self, mac_address, timeout=10, *args, **kwargs):
         """
-        Inicializa impresora Bluetooth.
-        
         Args:
             mac_address (str): Dirección MAC de la impresora
-            timeout (int): Timeout de conexión
+            timeout (int | float): Timeout de conexión, en segundos
         """
+        Escpos.__init__(self, *args, **kwargs)
         self.mac_address = mac_address
         self.timeout = timeout
-        self.connection = None
         self.device_name = f"BT Printer {mac_address}"
-        
+        # Convención de python-escpos: False = sin abrir, None = no se pudo
+        # abrir. La propiedad `device` abre sola la primera vez que se usa.
+        self._device = False
+
         logger.debug(f"BluetoothPrinter inicializada: {mac_address}")
-    
-    def open(self):
-        """Abre conexión a la impresora."""
-        if self.connection is None or not self.connection.connected:
-            self.connection = BluetoothConnection(self.mac_address, self.timeout)
-            self.connection.connect()
-    
-    def _raw(self, data):
+
+    @property
+    def connection(self):
+        """La conexión abierta, o None (nombre anterior de `device`)."""
+        return self._device or None
+
+    def open(self, raise_not_found=True):
+        """Conecta con la impresora.
+
+        Si no se puede (apagada, fuera de alcance, Bluetooth desactivado) lanza
+        DeviceNotFoundError, el mismo error que una impresora de red caída: así
+        el spooler reintenta y la pantalla lo informa igual que el resto.
         """
-        Envía datos raw a la impresora (compatible con python-escpos).
-        
-        Args:
-            data (bytes): Datos a enviar
-        """
-        if self.connection is None or not self.connection.connected:
+        if self._device:
+            self.close()
+
+        try:
+            conexion = BluetoothConnection(self.mac_address, self.timeout)
+            conexion.connect()
+        except Exception as e:
+            self._device = None
+            if raise_not_found:
+                raise DeviceNotFoundError(
+                    f"Could not open Bluetooth printer {self.mac_address}:\n{e}")
+            logger.error(f"Impresora Bluetooth {self.mac_address} no encontrada: {e}")
+            return
+        self._device = conexion
+
+    def _raw(self, msg):
+        """Manda bytes ESC/POS a la impresora."""
+        conexion = self.device
+        if conexion is None:
+            # Quedó sin abrir por un intento anterior fallido: se reintenta.
             self.open()
-        
-        self.connection.write(data)
-    
+            conexion = self._device
+        conexion.write(msg)
+
+    def _read(self):
+        """Lee la respuesta de la impresora (si contesta algo)."""
+        conexion = self.device
+        return conexion.read(16) if conexion else b""
+
     def close(self):
-        """Cierra conexión a la impresora."""
-        if self.connection:
-            self.connection.close()
-            self.connection = None
-    
+        """Cierra la conexión. Llamarlo de más no es un error."""
+        conexion, self._device = self._device, False
+        if conexion:
+            conexion.close()
+
     def __del__(self):
         """Destructor - asegura que se cierre la conexión."""
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # =============================================================================

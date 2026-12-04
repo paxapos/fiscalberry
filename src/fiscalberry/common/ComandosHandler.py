@@ -399,7 +399,10 @@ def build_driver(driver_config):
         # Normalizar nombre de parámetro
         if 'macAddress' in driverOps:
             driverOps['mac_address'] = driverOps.pop('macAddress')
-        
+        # Igual que en Network: del config.ini todo llega como texto.
+        if 'timeout' in driverOps:
+            driverOps['timeout'] = float(driverOps['timeout'])
+
         # Importar driver Bluetooth custom
         from fiscalberry.common.bluetooth_printer import BluetoothPrinter
         driver_class = BluetoothPrinter
