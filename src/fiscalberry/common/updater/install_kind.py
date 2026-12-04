@@ -25,7 +25,14 @@ WINDOWS_GUI = "windows-gui"
 WINDOWS_INSTALLER = "windows-installer"
 WINDOWS_CLI = "windows-cli"
 ANDROID = "android"
+# Instalada o actualizada por Google Play: la actualiza la tienda, no nosotros
+# (política de Play, y la variante de Play ni siquiera declara el permiso para
+# instalar paquetes). A propósito NO tiene asset: no hay nada que bajar.
+ANDROID_PLAY = "android-play"
 SOURCE = "source"
+
+PERMISO_INSTALAR_PAQUETES = "android.permission.REQUEST_INSTALL_PACKAGES"
+TIENDA_GOOGLE_PLAY = "com.android.vending"
 
 ASSET_BY_KIND = {
     LINUX_GUI: "fiscalberry-linux-gui.tar.gz",
@@ -66,6 +73,57 @@ def is_android():
     return bool(os.environ.get("ANDROID_ARGUMENT") or os.environ.get("ANDROID_APP_PATH"))
 
 
+def _android_permisos_declarados():
+    """Permisos que declara el APK instalado, o None si no se pudieron leer."""
+    try:
+        from fiscalberry.common.android_context import get_android_context
+
+        contexto = get_android_context()
+        if contexto is None:
+            return None
+        GET_PERMISSIONS = 4096
+        info = contexto.getPackageManager().getPackageInfo(
+            contexto.getPackageName(), GET_PERMISSIONS)
+        return [str(p) for p in (info.requestedPermissions or [])]
+    except Exception:
+        return None
+
+
+def _android_instalador():
+    """Paquete que instaló la app ("com.android.vending" es Google Play), o None."""
+    try:
+        from fiscalberry.common.android_context import get_android_context
+
+        contexto = get_android_context()
+        if contexto is None:
+            return None
+        pm = contexto.getPackageManager()
+        paquete = contexto.getPackageName()
+        try:
+            # Android 11+ (getInstallerPackageName está deprecado desde ahí).
+            instalador = pm.getInstallSourceInfo(paquete).getInstallingPackageName()
+        except Exception:
+            instalador = pm.getInstallerPackageName(paquete)
+        return str(instalador) if instalador else None
+    except Exception:
+        return None
+
+
+def android_la_actualiza_la_tienda():
+    """
+    True si esta instalación de Android NO debe actualizarse a sí misma.
+
+    Dos señales, cualquiera alcanza: la instaló Google Play, o el APK no declara
+    el permiso para instalar paquetes (la variante de Play). Si no se pudo leer
+    ninguna de las dos se devuelve False —el comportamiento de siempre— para no
+    dejar sin actualizaciones a los equipos con el APK de GitHub Releases.
+    """
+    if _android_instalador() == TIENDA_GOOGLE_PLAY:
+        return True
+    permisos = _android_permisos_declarados()
+    return permisos is not None and PERMISO_INSTALAR_PAQUETES not in permisos
+
+
 def is_frozen():
     """True si corre como binario de PyInstaller (no desde el código fuente)."""
     return getattr(sys, "frozen", False)
@@ -86,13 +144,18 @@ def is_gui():
 def detect():
     """Devuelve la variante de instalación de este proceso."""
     if is_android():
-        return ANDROID
+        return ANDROID_PLAY if android_la_actualiza_la_tienda() else ANDROID
     if not is_frozen():
         # Instalado desde código: Raspberry, o un dev corriendo `pip install -e .`
         return SOURCE
     if sys.platform.startswith("win"):
         return WINDOWS_INSTALLER if is_gui() else WINDOWS_CLI
     return LINUX_GUI if is_gui() else LINUX_CLI
+
+
+def updates_itself(kind):
+    """False si a esta variante la actualiza otro (hoy: Google Play)."""
+    return kind != ANDROID_PLAY
 
 
 def asset_name(kind):
