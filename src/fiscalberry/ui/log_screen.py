@@ -12,6 +12,9 @@ logger = getLogger("GUI.LogScreen")
 
 TITULO_AL_COMPARTIR = "Logs de Fiscalberry"
 
+# Escape en la PC; el botón o el gesto de "Atrás" en Android.
+TECLA_ATRAS = 27
+
 
 def _equipo_android():
     """Marca, modelo y versión de Android: lo primero que pregunta soporte."""
@@ -60,6 +63,39 @@ class LogScreen(Screen):
     def on_kv_post(self, base_widget):
         # Se garantiza que los ids están disponibles
         Clock.schedule_interval(self.update_logs, 1)  # Actualizar cada segundo
+
+    # -- "Atrás" ----------------------------------------------------------------
+    # En Android el botón o el gesto de "Atrás" llega como la tecla 27 (Escape),
+    # y Kivy por su cuenta manda la app a segundo plano. Desde los logs lo que se
+    # espera es volver a la pantalla anterior, así que mientras esta pantalla
+    # está a la vista la tecla se atiende acá.
+
+    def on_pre_enter(self, *args):
+        self._escuchar_teclado(True)
+
+    def on_leave(self, *args):
+        self._escuchar_teclado(False)
+
+    def _escuchar_teclado(self, activo):
+        try:
+            from kivy.core.window import Window
+        except Exception:
+            return
+        # unbind primero: bind dos veces dejaría la tecla atendida dos veces.
+        Window.unbind(on_keyboard=self._tecla)
+        if activo:
+            Window.bind(on_keyboard=self._tecla)
+
+    def _tecla(self, _ventana, tecla, *_args):
+        if tecla != TECLA_ATRAS:
+            return False
+        self.volver()
+        return True
+
+    def volver(self):
+        """A la pantalla desde la que se entró a los logs."""
+        if self.manager is not None:
+            self.manager.current = self.volver_a
 
 
     def compartir_logs(self):
