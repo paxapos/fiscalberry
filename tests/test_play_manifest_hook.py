@@ -227,12 +227,31 @@ class _Toolchain:
     ctx = _Ctx()
 
 
+# La parte de PythonActivity.java (p4a v2026.05.09) que desempaqueta el código.
+PYTHON_ACTIVITY_P4A = """\
+        protected String doInBackground(String... params) {
+            File app_root_file = new File(params[0]);
+            Log.v(TAG, "Ready to unpack");
+            PythonUtil.unpackAsset(mActivity, "private", app_root_file, true);
+            PythonUtil.unpackPyBundle(
+                    mActivity,
+                    getApplicationInfo().nativeLibraryDir + "/" + "libpybundle",
+                    app_root_file,
+                    false);
+            return null;
+        }
+"""
+
+
 @pytest.fixture
 def dist(tmp_path, monkeypatch):
     """Un dist de p4a mínimo: durante el hook, p4a hace chdir a esta carpeta."""
     (tmp_path / "src" / "main").mkdir(parents=True)
     manifest = tmp_path / "src" / "main" / "AndroidManifest.xml"
     manifest.write_text(MANIFEST_P4A, encoding="utf-8")
+    pantalla = tmp_path / "src" / "main" / "java" / "org" / "kivy" / "android" / "PythonActivity.java"
+    pantalla.parent.mkdir(parents=True)
+    pantalla.write_text(PYTHON_ACTIVITY_P4A, encoding="utf-8")
     (tmp_path / "project.properties").write_text("target=android-35\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     return tmp_path, manifest
@@ -249,6 +268,41 @@ def test_el_hook_deja_el_manifest_del_dist_listo(hook, dist):
     assert manifest.read_text(encoding="utf-8").count("BootReceiver") == 1
     # Lo que ya hacía manifest_hook.py: el target real del dist.
     assert (carpeta / "project.properties").read_text(encoding="utf-8").strip() == "target=android-36"
+
+
+def test_el_hook_hace_que_la_pantalla_desempaquete_con_el_candado(hook, dist):
+    """Ver tests/test_desempaquetado_de_a_uno.py."""
+    carpeta, _ = dist
+    pantalla = carpeta / "src" / "main" / "java" / "org" / "kivy" / "android" / "PythonActivity.java"
+
+    hook.after_apk_build(_Toolchain())
+    hook.before_apk_assemble(_Toolchain())
+
+    java = pantalla.read_text(encoding="utf-8")
+    assert java.count("Desempaquetado.desempaquetar(mActivity);") == 1
+    assert "PythonUtil.unpack" not in java
+
+
+def test_el_hook_aborta_si_la_pantalla_no_es_la_que_espera(hook, dist):
+    """Otra versión de python-for-android: que no se publique sin revisarla."""
+    carpeta, _ = dist
+    pantalla = carpeta / "src" / "main" / "java" / "org" / "kivy" / "android" / "PythonActivity.java"
+    pantalla.write_text("public class PythonActivity { /* otra cosa */ }", encoding="utf-8")
+
+    with pytest.raises(RuntimeError) as error:
+        hook.after_apk_build(_Toolchain())
+
+    assert "PythonActivity.java" in str(error.value)
+
+
+def test_el_hook_aborta_si_no_encuentra_la_pantalla(hook, dist):
+    carpeta, _ = dist
+    (carpeta / "src" / "main" / "java" / "org" / "kivy" / "android" / "PythonActivity.java").unlink()
+
+    with pytest.raises(RuntimeError) as error:
+        hook.after_apk_build(_Toolchain())
+
+    assert "PythonActivity.java" in str(error.value)
 
 
 def test_el_hook_aborta_si_el_manifest_no_sirve_para_play(hook, dist):

@@ -15,7 +15,9 @@
 #      qué cargar con una notificación fija y la CPU retenida);
 #   3. que en un equipo VINCULADO el servicio arranca solo después de REINICIAR
 #      el equipo (BOOT_COMPLETED → BootReceiver), sin que nadie abra la app;
-#   4. y que vuelve solo después de una ACTUALIZACIÓN (MY_PACKAGE_REPLACED).
+#   4. que vuelve solo después de una ACTUALIZACIÓN (MY_PACKAGE_REPLACED);
+#   5. y que si justo después de actualizar alguien abre la app, la pantalla y
+#      el servicio no desempaquetan el código Python los dos a la vez.
 #
 # El emulador queda SIN red a propósito: la app no vinculada intentaría
 # registrarse contra el servidor de PaxaPos en cada corrida. De paso se prueba
@@ -85,6 +87,14 @@ captura() { adb exec-out screencap -p > "$SALIDA/$1.png" 2>/dev/null || true; }
 
 arranque_completo() { [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; }
 
+# Pantalla prendida y sin el bloqueo: detrás del bloqueo la app no llega a
+# dibujar nada y las capturas no dicen nada.
+desbloquear() {
+    adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+    adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+    adb shell input keyevent KEYCODE_MENU >/dev/null 2>&1 || true
+}
+
 # ---------------------------------------------------------------------------
 paso "Equipo"
 adb wait-for-device
@@ -95,6 +105,7 @@ adb root >/dev/null 2>&1 || true
 sleep 3
 adb wait-for-device
 agrandar_logcat
+desbloquear
 
 # Sin red: ver el comentario de arriba.
 adb shell svc wifi disable >/dev/null 2>&1 || true
@@ -209,6 +220,7 @@ else
     sleep 3
     adb wait-for-device
     agrandar_logcat
+    desbloquear
     if esperar 300 servicio_arranco_vinculado; then
         bien "el servicio de impresión arrancó solo tras el reinicio"
     else
@@ -234,12 +246,56 @@ sleep 20
 proceso_vivo "$PROCESO_SERVICIO" || falla "el servicio se cayó después de arrancar (actualización)"
 guardar_logcat actualizacion
 
+# ---------------------------------------------------------------------------
+paso "Actualización con código nuevo, abriendo la app enseguida"
+# Reinstalar el mismo APK no cambia la versión del código empaquetado: hasta acá
+# nadie volvió a desempaquetarlo. Sin la marca de versión, la app cree que lo que
+# hay en disco es de una versión anterior y hace lo que hace en una actualización
+# de verdad: borrar todo el código y extraerlo de nuevo. Y se abre la pantalla
+# sin esperar, como quien toca "Abrir" en Google Play: la pantalla y el servicio
+# quieren desempaquetar al mismo tiempo (android_src/.../Desempaquetado.java).
+MARCA="/data/data/$PKG/files/app/private.version"
+if adb shell "[ -f '$MARCA' ] && rm -f '$MARCA' && echo borrada" 2>/dev/null | grep -q borrada; then
+    adb logcat -c || true
+    # Solo lo del desempaquetado, directo a un archivo: python-for-android
+    # registra una línea por cada archivo extraído y son miles.
+    adb logcat -s pythonutil:V FiscalberryUnpack:V > "$SALIDA/desempaquetado.txt" 2>/dev/null &
+    SEGUIDOR=$!
+    antes="$(veces "$ARRANQUE")"
+    adb install -r -g "$APK" >/dev/null 2>&1 || falla "no se pudo reinstalar el APK"
+    adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
+
+    if esperar 400 servicio_arranco_vinculado; then
+        bien "el servicio arrancó con el código recién desempaquetado"
+    else
+        falla "con el código recién desempaquetado el servicio no arrancó"
+    fi
+    esperar 240 en_logcat "Start application main loop" \
+        || echo "  aviso: no apareció 'Start application main loop' en logcat"
+    sleep 20
+    proceso_vivo "$PROCESO_SERVICIO" || falla "el servicio se cayó (abrir al actualizar)"
+    proceso_vivo "$PROCESO_UI" || falla "la pantalla se cayó (abrir al actualizar)"
+    captura abrir-al-actualizar
+    guardar_logcat abrir-al-actualizar
+
+    kill "$SEGUIDOR" 2>/dev/null || true
+    extracciones="$(grep -c "Extracting private assets" "$SALIDA/desempaquetado.txt" || true)"
+    if [ "${extracciones:-0}" -eq 1 ]; then
+        bien "el código se desempaquetó una sola vez"
+    else
+        cat "$SALIDA/desempaquetado.txt" | head -n 40
+        falla "el código se desempaquetó ${extracciones:-0} veces (tenía que ser una: pantalla y servicio de a uno)"
+    fi
+else
+    falla "no está la marca de versión del código desempaquetado ($MARCA)"
+fi
+
 # El log de la app, entero: es lo primero que hay que mirar si algo falló.
 [ -n "$LOG_DE_LA_APP" ] && adb shell "cat '$LOG_DE_LA_APP' 2>/dev/null" > "$SALIDA/fiscalberry.log" 2>/dev/null
 
 # ---------------------------------------------------------------------------
 paso "Errores en el registro"
-for etapa in pantalla sin-vincular reinicio actualizacion; do
+for etapa in pantalla sin-vincular reinicio actualizacion abrir-al-actualizar; do
     archivo="$SALIDA/logcat-$etapa.txt"
     [ -f "$archivo" ] || continue
     if grep -A3 "FATAL EXCEPTION" "$archivo" | grep -q "$PKG"; then

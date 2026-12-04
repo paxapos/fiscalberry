@@ -20,8 +20,15 @@ necesita una app publicada en Play con target API 36:
    Play no acepta para esta app, el build SE ABORTA. Un APK que compila pero no
    arranca solo, o que Play rechaza, no tiene que llegar a publicarse.
 
-Las funciones que tocan el XML son puras (texto → texto) para poder probarlas
-sin compilar nada: ver tests/test_play_manifest_hook.py.
+4. La pantalla desempaqueta el código Python por el mismo lugar que el servicio
+   (android_src/.../Desempaquetado.java), que lo hace de a un proceso por vez.
+   La pantalla es código de python-for-android (PythonActivity.java): se le
+   cambia esa llamada en la copia del dist. Si p4a cambia y la llamada ya no
+   está donde se espera, el build también SE ABORTA.
+
+Las funciones que tocan el XML y el Java son puras (texto → texto) para poder
+probarlas sin compilar nada: ver tests/test_play_manifest_hook.py y
+tests/test_desempaquetado_de_a_uno.py.
 """
 
 import importlib.util
@@ -122,6 +129,32 @@ def parchear_manifest_play(contenido):
             raise ValueError("el manifest no tiene </application>")
         contenido = contenido[:pos] + RECEIVER_XML.lstrip("\n") + "    " + contenido[pos:]
 
+    return contenido
+
+
+PYTHON_ACTIVITY = "src/main/java/org/kivy/android/PythonActivity.java"
+DESEMPAQUETAR = "com.paxapos.fiscalberry.Desempaquetado.desempaquetar(mActivity);"
+# Las dos llamadas con las que la pantalla de p4a desempaqueta el código.
+_DESEMPAQUETADO_DE_P4A = re.compile(
+    r"PythonUtil\.unpackAsset\(\s*mActivity\b.*?\);\s*"
+    r"PythonUtil\.unpackPyBundle\(\s*mActivity\b.*?\);",
+    re.DOTALL,
+)
+
+
+def parchear_python_activity(contenido):
+    """Devuelve PythonActivity.java desempaquetando por Desempaquetado.java.
+
+    Idempotente. ValueError si el fuente no desempaqueta como el de la versión
+    de p4a que fija el spec: hay que revisarlo a mano antes de publicar.
+    """
+    if DESEMPAQUETAR in contenido:
+        return contenido
+    contenido, n = _DESEMPAQUETADO_DE_P4A.subn(lambda _: DESEMPAQUETAR, contenido)
+    if n != 1 or "PythonUtil.unpack" in contenido:
+        raise ValueError(
+            "PythonActivity.java no desempaqueta el código como se esperaba "
+            "(¿cambió la versión de python-for-android?)")
     return contenido
 
 
@@ -241,6 +274,29 @@ def after_apk_build(toolchain):
             raise RuntimeError(
                 "[play_hook] El manifest no sirve para publicar en Play (%s):\n  - %s"
                 % (manifest, "\n  - ".join(problemas)))
+
+    _parchear_pantalla()
+
+
+def _parchear_pantalla():
+    """La pantalla de p4a desempaqueta con el candado (durante el hook el cwd
+    es el dist_dir, igual que para los manifests)."""
+    fuentes = [f for f in (Path.cwd() / PYTHON_ACTIVITY, *Path.cwd().glob("*/" + PYTHON_ACTIVITY))
+               if f.is_file()]
+    if not fuentes:
+        raise RuntimeError("[play_hook] No se encontró %s (cwd=%s)"
+                           % (PYTHON_ACTIVITY, Path.cwd()))
+    for fuente in fuentes:
+        original = fuente.read_text(encoding="utf-8")
+        try:
+            nuevo = parchear_python_activity(original)
+        except ValueError as e:
+            raise RuntimeError("[play_hook] %s: %s" % (fuente, e))
+        if nuevo != original:
+            fuente.write_text(nuevo, encoding="utf-8")
+            print("[play_hook] ✓ la pantalla desempaqueta con el candado: %s" % fuente)
+        else:
+            print("[play_hook] la pantalla ya desempaqueta con el candado: %s" % fuente)
 
 
 def before_apk_assemble(toolchain):
