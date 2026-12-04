@@ -270,7 +270,10 @@ def test_stop_con_un_trabajo_que_no_termina_avisa_y_no_cierra_la_base(db_path, c
                if r.levelno >= logging.WARNING)
 
     soltar.set()
-    assert _wait_until(lambda: not sp._worker.is_alive(), timeout=2.0)
+    # El trabajo se imprime en el hilo del carril de su impresora, no en el
+    # despachador (sp._worker), que ya terminó con el stop().
+    assert _wait_until(lambda: sp.printing_count() == 0, timeout=2.0)
+    assert not sp._worker.is_alive()
     con = sqlite3.connect(db_path)
     try:
         assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
