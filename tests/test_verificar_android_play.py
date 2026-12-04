@@ -9,8 +9,10 @@ forma de un APK o de un AAB.
 """
 
 import importlib.util
+import io
 import os
 import struct
+import tarfile
 import zipfile
 
 import pytest
@@ -27,12 +29,23 @@ def verificador():
     return modulo
 
 
-def elf(alineaciones, bits=64):
+ARM64, ARM, X86_64 = 183, 40, 62      # e_machine
+
+
+def elf(alineaciones, bits=64, maquina=None, extra=b""):
     """Un ELF mínimo con un segmento PT_LOAD por cada alineación pedida.
 
     Antes de los PT_LOAD va un segmento de otro tipo (PT_NOTE) alineado a 4
     bytes, como en una librería real: no tiene que contar.
     """
+    if maquina is None:
+        maquina = ARM64 if bits == 64 else ARM
+    binario = _elf(alineaciones, bits)
+    struct.pack_into("<H", binario, 0x12, maquina)
+    return bytes(binario) + extra
+
+
+def _elf(alineaciones, bits):
     segmentos = [(4, 4)] + [(1, a) for a in alineaciones]   # (p_type, p_align)
     if bits == 64:
         cabecera = bytearray(0x40)
@@ -57,7 +70,21 @@ def elf(alineaciones, bits=64):
             struct.pack_into("<I", ph, 0x1C, p_align)
             cuerpo += bytes(ph)
         cuerpo += b"\0" * 0x20   # un ELF de 32 bits real nunca es tan corto
-    return bytes(cabecera) + cuerpo
+    return bytearray(bytes(cabecera) + cuerpo)
+
+
+def paquete_python(modulos):
+    """libpybundle.so: el tar.gz con el código Python y sus módulos nativos."""
+    destino = io.BytesIO()
+    with tarfile.open(fileobj=destino, mode="w:gz") as tar:
+        archivos = {"_python_bundle/stdlib.zip": b"PK\x05\x06" + b"\0" * 18,
+                    "_python_bundle/site-packages/kivy/__init__.pyc": b"\0" * 16}
+        archivos.update(modulos)
+        for nombre, datos in archivos.items():
+            miembro = tarfile.TarInfo(nombre)
+            miembro.size = len(datos)
+            tar.addfile(miembro, io.BytesIO(datos))
+    return destino.getvalue()
 
 
 def armar_paquete(ruta, libs, prefijo="lib", clases=True):
@@ -65,7 +92,8 @@ def armar_paquete(ruta, libs, prefijo="lib", clases=True):
     dex = b"dex\n035\0"
     if clases:
         dex += (b"Lcom/paxapos/fiscalberry/BootReceiver;\0"
-                b"Lcom/paxapos/fiscalberry/FiscalberryService;\0")
+                b"Lcom/paxapos/fiscalberry/FiscalberryService;\0"
+                b"Lcom/paxapos/fiscalberry/Desempaquetado;\0")
     with zipfile.ZipFile(ruta, "w") as z:
         z.writestr("classes.dex" if prefijo == "lib" else "base/dex/classes.dex", dex)
         for abi, archivos in libs.items():
@@ -74,17 +102,23 @@ def armar_paquete(ruta, libs, prefijo="lib", clases=True):
     return str(ruta)
 
 
-def libs_de_una_app(alineacion_64=16384):
-    return {
-        abi: {
-            "libpython3.14.so": elf([alineacion, alineacion], bits),
-            "libSDL2.so": elf([alineacion], bits),
-            "libpybundle.so": b"\x1f\x8b\x08 esto es un tar.gz, no un ELF",
+def libs_de_una_app(alineacion_64=16384, modulos=None):
+    """`modulos`: {arquitectura: {ruta dentro del paquete de Python: binario}}."""
+    libs = {}
+    for abi, bits, maquina, alineacion in (("arm64-v8a", 64, ARM64, alineacion_64),
+                                           ("armeabi-v7a", 32, ARM, 4096),
+                                           ("x86_64", 64, X86_64, alineacion_64)):
+        del_paquete = {"_python_bundle/site-packages/kivy/_clock.so":
+                       elf([16384 if bits == 64 else 4096], bits, maquina),
+                       "_python_bundle/modules/_ssl.cpython-314.so":
+                       elf([16384 if bits == 64 else 4096], bits, maquina)}
+        del_paquete.update((modulos or {}).get(abi, {}))
+        libs[abi] = {
+            "libpython3.14.so": elf([alineacion, alineacion], bits, maquina),
+            "libSDL2.so": elf([alineacion], bits, maquina),
+            "libpybundle.so": paquete_python(del_paquete),
         }
-        for abi, bits, alineacion in (("arm64-v8a", 64, alineacion_64),
-                                      ("armeabi-v7a", 32, 4096),
-                                      ("x86_64", 64, alineacion_64))
-    }
+    return libs
 
 
 # ---------------------------------------------------------------------------
@@ -174,8 +208,97 @@ def test_sin_las_clases_java_el_servicio_no_arrancaria_solo(verificador, tmp_pat
 
     assert sorted(problemas) == [
         "falta la clase Java com.paxapos.fiscalberry.BootReceiver",
+        "falta la clase Java com.paxapos.fiscalberry.Desempaquetado",
         "falta la clase Java com.paxapos.fiscalberry.FiscalberryService",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Los módulos nativos que van DENTRO del paquete de Python
+# ---------------------------------------------------------------------------
+#
+# Play solo mira las librerías de lib/<arquitectura>/. Pero los módulos
+# compilados de Python (los de Kivy, _ssl, pyjnius...) viajan adentro de
+# libpybundle.so, que es un tar.gz, y Android los carga igual que a las demás:
+# en un equipo con páginas de 16 KB, uno alineado a 4 KB cierra la app al
+# importarlo. Nadie más lo controla.
+
+def test_un_modulo_de_python_de_64_bits_a_4_kb_no_pasa(verificador, tmp_path):
+    libs = libs_de_una_app(modulos={
+        "arm64-v8a": {"_python_bundle/site-packages/jnius/jnius.so": elf([4096, 16384])}})
+
+    problemas, _ = verificador.verificar(
+        armar_paquete(tmp_path / "app.aab", libs, prefijo="base/lib"))
+
+    assert problemas == [
+        "arm64-v8a: el módulo de Python site-packages/jnius/jnius.so está alineado a "
+        "4096 bytes: en un equipo con páginas de 16 KB no carga"]
+
+
+def test_los_modulos_de_python_de_32_bits_pueden_seguir_a_4_kb(verificador, tmp_path):
+    libs = libs_de_una_app(modulos={
+        "armeabi-v7a": {"_python_bundle/site-packages/jnius/jnius.so": elf([4096], 32)}})
+
+    problemas, _ = verificador.verificar(
+        armar_paquete(tmp_path / "app.aab", libs, prefijo="base/lib"))
+
+    assert problemas == []
+
+
+def test_el_informe_cuenta_los_modulos_de_python(verificador, tmp_path):
+    _, informe = verificador.verificar(
+        armar_paquete(tmp_path / "app.aab", libs_de_una_app(), prefijo="base/lib"))
+
+    assert any("arm64-v8a" in linea and "2 módulos de Python" in linea for linea in informe)
+
+
+@pytest.mark.parametrize("abi, binario_de_pc", [
+    # En ARM se nota por la arquitectura del binario...
+    ("arm64-v8a", elf([4096], 64, X86_64)),
+    ("armeabi-v7a", elf([4096], 64, X86_64)),
+    # ...y en x86_64 (emuladores, Chromebooks) porque está enlazado contra la
+    # libc de Linux de escritorio, que Android no tiene.
+    ("x86_64", elf([4096], 64, X86_64, extra=b"\0libc.so.6\0GLIBC_2.17\0")),
+])
+def test_un_binario_de_pc_en_el_paquete_se_avisa_pero_no_frena(verificador, tmp_path,
+                                                             abi, binario_de_pc):
+    """python-for-android instala con pip lo que no tiene receta, y pip elige el
+    paquete compilado para la máquina que compila. En Android ese binario no
+    carga: si el paquete tiene una alternativa en Python puro (PyYAML) no pasa
+    nada; si no, falla al importarlo. Se informa para que alguien lo mire."""
+    libs = libs_de_una_app(modulos={
+        abi: {"_python_bundle/site-packages/yaml/_yaml.so": binario_de_pc}})
+
+    problemas, informe = verificador.verificar(
+        armar_paquete(tmp_path / "app.aab", libs, prefijo="base/lib"))
+
+    assert problemas == []
+    avisos = [linea for linea in informe if "aviso" in linea and abi in linea]
+    assert len(avisos) == 1 and "site-packages/yaml/_yaml.so" in avisos[0]
+
+
+def test_un_paquete_de_python_ilegible_no_pasa(verificador, tmp_path):
+    libs = libs_de_una_app()
+    libs["arm64-v8a"]["libpybundle.so"] = b"esto no es un tar.gz"
+
+    problemas, _ = verificador.verificar(
+        armar_paquete(tmp_path / "app.aab", libs, prefijo="base/lib"))
+
+    assert problemas == ["arm64-v8a: libpybundle.so no se puede leer (tiene que ser un tar.gz)"]
+
+
+def test_el_spec_no_trae_dependencias_compiladas_para_la_pc():
+    """chardet 7 se distribuye compilado y pip instala esa variante: adentro del
+    APK van 17 binarios de PC que en el teléfono hacen fallar `import chardet`.
+    La 5.2.0 es la última en Python puro (y requests la acepta)."""
+    import configparser
+
+    spec = configparser.ConfigParser(interpolation=None)
+    spec.read(os.path.join(RAIZ, "buildozer.play.android.spec"), encoding="utf-8")
+    requisitos = [r.strip() for r in spec["app"]["requirements"].split(",")]
+
+    assert "chardet==5.2.0" in requisitos
+    assert "chardet" not in requisitos
 
 
 # ---------------------------------------------------------------------------

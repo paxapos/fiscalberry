@@ -16,7 +16,13 @@ perfecto y recién falla al subirlo a Play Console (o peor, en el equipo).
     que p4a_hooks/play_manifest_hook.py, leídas del manifest COMPILADO)
   - todas las arquitecturas esperadas, con Python y el código adentro
   - librerías nativas de 64 bits alineadas a 16 KB
-  - las clases Java propias (BootReceiver, FiscalberryService) en el dex
+  - lo mismo para los módulos compilados que van DENTRO del paquete de Python
+    (libpybundle.so es un tar.gz): Play no los mira, pero Android los carga
+    igual y en un equipo con páginas de 16 KB uno mal alineado cierra la app
+  - las clases Java propias (BootReceiver, FiscalberryService...) en el dex
+
+Además avisa, sin frenar, si en el paquete de Python quedaron binarios
+compilados para la PC que hizo el build: en Android no cargan.
 
 Sale con código 1 si algo no cumple. Para leer el manifest de un APK hace
 falta `pip install androguard`; el resto usa solo la biblioteca estándar.
@@ -24,10 +30,13 @@ falta `pip install androguard`; el resto usa solo la biblioteca estándar.
 
 import argparse
 import importlib.util
+import io
 import os
 import struct
 import sys
+import tarfile
 import zipfile
+import zlib
 
 TARGET_MINIMO = 36          # exigido por Play desde el 31/08/2026
 PAQUETE = "com.paxapos.fiscalberry"
@@ -38,7 +47,10 @@ VERSION_CODE_MAXIMO = 2100000000   # tope de Google Play
 CLASES_JAVA = (
     "Lcom/paxapos/fiscalberry/BootReceiver;",
     "Lcom/paxapos/fiscalberry/FiscalberryService;",
+    "Lcom/paxapos/fiscalberry/Desempaquetado;",
 )
+# e_machine del ELF que corresponde a cada arquitectura de Android.
+MAQUINAS = {"arm64-v8a": 183, "armeabi-v7a": 40, "x86_64": 62, "x86": 3}
 
 PT_LOAD = 1
 
@@ -78,6 +90,70 @@ def alineacion_elf(datos):
             p_align, = struct.unpack_from(orden + "I", datos, base + 0x1C)
         alineaciones.append(p_align)
     return min(alineaciones) if alineaciones else None
+
+
+def maquina_elf(datos):
+    """e_machine de un ELF (183 = ARM de 64 bits, 62 = x86_64...) o None."""
+    if len(datos) < 0x14 or datos[:4] != b"\x7fELF":
+        return None
+    orden = "<" if datos[5] == 1 else ">"
+    return struct.unpack_from(orden + "H", datos, 0x12)[0]
+
+
+def es_binario_de_pc(datos, abi):
+    """Compilado para la máquina que hizo el build y no para Android: es de
+    otra arquitectura o está enlazado contra la libc de Linux de escritorio."""
+    return maquina_elf(datos) != MAQUINAS.get(abi) or b"GLIBC_" in datos
+
+
+def modulos_del_paquete_python(datos):
+    """{ruta: binario} de los módulos compilados que van dentro de
+    libpybundle.so (un tar.gz). None si no se puede leer."""
+    modulos = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(datos), mode="r:gz") as tar:
+            for miembro in tar:
+                if not miembro.isfile() or not miembro.name.endswith(".so"):
+                    continue
+                binario = tar.extractfile(miembro).read()
+                if binario[:4] != b"\x7fELF":
+                    continue
+                nombre = miembro.name
+                if nombre.startswith("./"):
+                    nombre = nombre[2:]
+                if nombre.startswith("_python_bundle/"):
+                    nombre = nombre[len("_python_bundle/"):]
+                modulos[nombre] = binario
+    except (tarfile.TarError, OSError, EOFError, zlib.error):
+        return None
+    return modulos
+
+
+def revisar_paquete_python(datos, abi):
+    """(problemas, binarios de PC, módulos de Android) del libpybundle.so de
+    una arquitectura."""
+    modulos = modulos_del_paquete_python(datos)
+    if modulos is None:
+        return (["%s: libpybundle.so no se puede leer (tiene que ser un tar.gz)" % abi],
+                [], 0)
+    problemas, de_pc, de_android = [], [], 0
+    for nombre, binario in sorted(modulos.items()):
+        if es_binario_de_pc(binario, abi):
+            de_pc.append(nombre)
+            continue
+        de_android += 1
+        alineacion = alineacion_elf(binario)
+        if abi in ARQUITECTURAS_64 and alineacion is not None and alineacion < PAGINA_16K:
+            problemas.append(
+                "%s: el módulo de Python %s está alineado a %d bytes: en un equipo "
+                "con páginas de 16 KB no carga" % (abi, nombre, alineacion))
+    return problemas, de_pc, de_android
+
+
+def _es_libreria_de_la_app(nombre):
+    """lib/<abi>/x.so en un APK, base/lib/<abi>/x.so en un AAB."""
+    partes = nombre.split("/")
+    return nombre.endswith(".so") and "lib" in partes[:-2]
 
 
 def librerias_nativas(archivo_zip):
@@ -189,11 +265,18 @@ def problemas_de_clases(archivo_zip):
 def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTURAS):
     """Devuelve (problemas, líneas de informe)."""
     informe = []
+    paquetes_python = {}    # arquitectura: (binarios de PC, módulos de Android)
     with zipfile.ZipFile(ruta) as z:
         es_bundle = any(n.startswith("base/") for n in z.namelist())
         librerias = librerias_nativas(z)
         problemas = problemas_de_librerias(librerias, arquitecturas)
         problemas += problemas_de_clases(z)
+        for nombre in sorted(z.namelist()):
+            if _es_libreria_de_la_app(nombre) and nombre.endswith("/libpybundle.so"):
+                abi = nombre.split("/")[-2]
+                del_paquete, de_pc, de_android = revisar_paquete_python(z.read(nombre), abi)
+                problemas += del_paquete
+                paquetes_python[abi] = (de_pc, de_android)
 
         if es_bundle:
             informe.append("App Bundle: el manifest va en formato protobuf y no se lee acá; "
@@ -207,8 +290,14 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
     for abi in sorted(librerias):
         elf = {n: a for n, a in librerias[abi].items() if a is not None}
         alineadas = sum(1 for a in elf.values() if a >= PAGINA_16K)
-        informe.append("%-12s %2d librerías nativas, %2d alineadas a 16 KB"
-                       % (abi, len(elf), alineadas))
+        de_pc, de_android = paquetes_python.get(abi, ([], 0))
+        informe.append("%-12s %2d librerías nativas, %2d alineadas a 16 KB; "
+                       "%d módulos de Python" % (abi, len(elf), alineadas, de_android))
+        if de_pc:
+            informe.append(
+                "%-12s aviso: %d binario/s compilados para PC dentro del paquete de "
+                "Python (en Android no cargan): %s%s"
+                % (abi, len(de_pc), ", ".join(de_pc[:6]), " ..." if len(de_pc) > 6 else ""))
     return problemas, informe
 
 

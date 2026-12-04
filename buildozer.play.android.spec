@@ -37,7 +37,14 @@ version.filename = %(source.dir)s/fiscalberry/version.py
 # Las mismas dependencias que buildozer.ui.android.spec (ver ahí el porqué de
 # cada una). kivy, pyjnius, pillow, pyusb y setuptools tienen receta propia en
 # p4a; el resto es Python puro y se instala con pip.
-requirements = hostpython3,python3,kivy,python-escpos,python-barcode,appdirs,argcomplete,importlib-resources,pyyaml,setuptools,six,qrcode,pillow,pyserial,pyusb,python-socketio[client],python-engineio,websocket-client,bidict,simple-websocket,wsproto,h11,requests,urllib3,certifi,idna,chardet,platformdirs,pyjnius,pika,filetype,paho-mqtt
+#
+# chardet va fijo en 5.2.0, la última versión en Python puro. p4a instala con
+# el pip de la PC que compila, y pip elige el paquete compilado para ESA PC:
+# chardet 7 se distribuye así, y adentro del APK quedaban 17 binarios de PC
+# que en el teléfono hacen fallar `import chardet` (requests seguía andando,
+# pero sin detectar la codificación de las respuestas). build_tools/
+# verificar_android_play.py avisa si vuelve a pasar con otra dependencia.
+requirements = hostpython3,python3,kivy,python-escpos,python-barcode,appdirs,argcomplete,importlib-resources,pyyaml,setuptools,six,qrcode,pillow,pyserial,pyusb,python-socketio[client],python-engineio,websocket-client,bidict,simple-websocket,wsproto,h11,requests,urllib3,certifi,idna,chardet==5.2.0,platformdirs,pyjnius,pika,filetype,paho-mqtt
 
 presplash.filename = %(source.dir)s/fiscalberry/ui/assets/fiscalberry.png
 icon.filename = %(source.dir)s/fiscalberry/ui/assets/fiscalberry.png
