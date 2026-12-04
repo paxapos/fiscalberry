@@ -107,6 +107,9 @@ def _cortados(pantalla):
     for w in _con_contenido(pantalla):
         if not isinstance(w, Label):
             continue
+        if w.shorten:
+            # Se acorta solo con puntos suspensivos: no queda cortado al medio.
+            continue
         ancho, alto = _lo_que_ocupa_el_texto(w)
         if ancho > w.width + 1 or alto > w.height + 1:
             cortados.append("%s necesita %dx%d y tiene %dx%d"
@@ -263,3 +266,76 @@ def test_en_la_principal_se_lee_que_canal_esta_conectado(pantalla_principal,  # 
     assert len(canales) == 2
     assert _cortados(pantalla) == []
     assert _encimados(pantalla) == []
+
+
+# ---------------------------------------------------------------------------
+# Logs
+# ---------------------------------------------------------------------------
+
+# Donde queda el log en un teléfono: una ruta larga, que no entra en un renglón.
+RUTA_EN_ANDROID = ("/data/user/0/com.paxapos.fiscalberry/files/.config/Fiscalberry/"
+                   "logs/fiscalberry.log")
+
+
+@pytest.fixture
+def logs(pantalla_principal, monkeypatch):  # noqa: F811
+    """La pantalla de logs real, con un log de mentira."""
+    from fiscalberry.ui import log_screen
+
+    monkeypatch.setattr(log_screen, "getLogFilePath", lambda: RUTA_EN_ANDROID)
+    monkeypatch.setattr(log_screen, "readLogTail", lambda path=None: "\n".join(
+        "2026-12-04 22:00:%02d INFO una línea de log bastante larga, número %d" % (i, i)
+        for i in range(40)))
+    app, _ = pantalla_principal
+    pantalla = log_screen.LogScreen(name="logs")
+    pantalla.update_logs(0)
+    return app, pantalla
+
+
+@pytest.mark.parametrize("ancho, alto", TELEFONOS + TABLETS)
+@pytest.mark.parametrize("en_android", [True, False])
+def test_en_los_logs_no_queda_nada_cortado(logs, ancho, alto, en_android):
+    """En un teléfono de 360 dp el título decía "ogs en Tiempo Rea": los dos
+    botones del encabezado le dejaban 100 dp y necesita 151."""
+    _, pantalla = logs
+    pantalla.en_android = en_android
+
+    _acomodar(pantalla, ancho, alto)
+
+    _revisar(pantalla)
+
+
+def test_la_ruta_del_log_muestra_el_final_cuando_no_entra(logs):
+    """De una ruta larga lo que sirve es el final (el nombre del archivo)."""
+    from kivy.uix.label import Label
+
+    _, pantalla = logs
+    _acomodar(pantalla, 360, 640)
+
+    ruta = next(w for w in pantalla.walk()
+                if isinstance(w, Label) and w.text == RUTA_EN_ANDROID)
+    assert ruta.shorten and ruta.shorten_from == "left"
+
+
+def test_en_android_el_boton_de_los_logs_es_compartir(logs):
+    """"Abrir archivo" en un teléfono no hacía nada: no hay con qué abrir un
+    archivo de la carpeta privada de la app."""
+    from test_boton_servicio_android import _botones
+
+    _, pantalla = logs
+    pantalla.en_android = True
+    _acomodar(pantalla)
+
+    assert "Compartir" in _botones(pantalla)
+    assert "Abrir archivo" not in _botones(pantalla)
+
+
+def test_en_la_pc_el_boton_de_los_logs_sigue_abriendo_el_archivo(logs):
+    from test_boton_servicio_android import _botones
+
+    _, pantalla = logs
+    assert pantalla.en_android is False
+    _acomodar(pantalla)
+
+    assert "Abrir archivo" in _botones(pantalla)
+    assert "Compartir" not in _botones(pantalla)

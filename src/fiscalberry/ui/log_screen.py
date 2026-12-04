@@ -1,13 +1,57 @@
 from kivy.uix.screenmanager import Screen
-from kivy.properties import StringProperty
+from kivy.properties import BooleanProperty, StringProperty
 from kivy.clock import Clock
-from fiscalberry.common.fiscalberry_logger import getLogFilePath, readLogTail
+from kivy.utils import platform as plataforma_kivy
+from fiscalberry.common.fiscalberry_logger import getLogFilePath, getLogger, readLogTail
+from fiscalberry.version import VERSION
 import platform
 import os
 import subprocess
+
+logger = getLogger("GUI.LogScreen")
+
+TITULO_AL_COMPARTIR = "Logs de Fiscalberry"
+
+
+def _equipo_android():
+    """Marca, modelo y versión de Android: lo primero que pregunta soporte."""
+    from jnius import autoclass
+
+    Build = autoclass("android.os.Build")
+    Version = autoclass("android.os.Build$VERSION")
+    return "%s %s, Android %s" % (Build.MANUFACTURER, Build.MODEL, Version.RELEASE)
+
+
+def _compartir_texto_android(titulo, texto):
+    """Abre el "Compartir con..." de Android con un texto (WhatsApp, mail...).
+
+    Es texto y no el archivo adjunto a propósito: el log está en la carpeta
+    privada de la app, y para que otra app pueda leerlo haría falta publicar
+    esa carpeta con un FileProvider.
+    """
+    from jnius import autoclass, cast
+
+    Intent = autoclass("android.content.Intent")
+    String = autoclass("java.lang.String")
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+
+    def java(cadena):
+        return cast("java.lang.CharSequence", String(cadena))
+
+    intent = Intent()
+    intent.setAction(Intent.ACTION_SEND)
+    intent.setType("text/plain")
+    intent.putExtra(Intent.EXTRA_SUBJECT, java(titulo))
+    intent.putExtra(Intent.EXTRA_TEXT, java(texto))
+    PythonActivity.mActivity.startActivity(Intent.createChooser(intent, java(titulo)))
+
+
 class LogScreen(Screen):
     logs = StringProperty("")  # Propiedad para almacenar los logs
     logFilePath = StringProperty("")  # Propiedad para almacenar la ruta del log
+    # En un teléfono "Abrir archivo" no hacía nada: no hay con qué abrir un
+    # archivo de la carpeta privada de la app. Ahí el botón es "Compartir".
+    en_android = BooleanProperty(plataforma_kivy == "android")
     # A qué pantalla vuelve el botón "Volver". Antes estaba fijo en 'main', que
     # es inalcanzable si el comercio todavía no se vinculó: quien entrara a los
     # logs desde la pantalla de vinculación quedaba sin salida.
@@ -18,8 +62,25 @@ class LogScreen(Screen):
         Clock.schedule_interval(self.update_logs, 1)  # Actualizar cada segundo
 
 
+    def compartir_logs(self):
+        """Android: manda lo que se ve en pantalla por la app que elija el
+        usuario. Es lo que pide soporte cuando algo no imprime."""
+        try:
+            try:
+                equipo = _equipo_android()
+            except Exception:
+                equipo = "Android"
+            texto = "Fiscalberry %s - %s\n\n%s" % (VERSION, equipo, self.logs)
+            _compartir_texto_android(TITULO_AL_COMPARTIR, texto)
+        except Exception as e:
+            # Al log: en un segundo aparece en esta misma pantalla.
+            logger.error("No se pudieron compartir los logs: %s", e)
+
     def open_log_file(self):
         """Abre el archivo de log en el editor de texto predeterminado."""
+        if self.en_android:
+            self.compartir_logs()
+            return
         if self.logFilePath:
 
             try:

@@ -597,7 +597,9 @@
                 on_press: app.root.current = root.volver_a
 
             Label:
-                text: "Logs en Tiempo Real"
+                # En un teléfono los dos botones le dejan unos 100 dp al
+                # título: el largo no entra y quedaba cortado al medio.
+                text: "Logs en Tiempo Real" if root.width >= dp(480) else "Logs"
                 font_size: '16sp'
                 bold: True
                 color: 0.1, 0.2, 0.5, 1
@@ -605,7 +607,7 @@
                 valign: 'middle'
 
             Button:
-                text: "Abrir archivo"
+                text: "Compartir" if root.en_android else "Abrir archivo"
                 size_hint_x: None
                 width: dp(100)
                 font_size: '12sp'
@@ -623,6 +625,10 @@
             height: dp(18)
             halign: 'center'
             text_size: self.size
+            # Si la ruta no entra en un renglón se ve el final (el nombre del
+            # archivo), con puntos suspensivos adelante.
+            shorten: True
+            shorten_from: 'left'
 
         # Panel de logs con fondo oscuro (terminal style)
         BoxLayout:
