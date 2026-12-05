@@ -20,6 +20,7 @@ perfecto y recién falla al subirlo a Play Console (o peor, en el equipo).
     (libpybundle.so es un tar.gz): Play no los mira, pero Android los carga
     igual y en un equipo con páginas de 16 KB uno mal alineado cierra la app
   - las clases Java propias (BootReceiver, FiscalberryService...) en el dex
+  - el recurso con las reglas para que los datos no se copien a otro equipo
 
 Además avisa, sin frenar, si en el paquete de Python quedaron binarios
 compilados para la PC que hizo el build: en Android no cargan.
@@ -260,6 +261,14 @@ def problemas_de_clases(archivo_zip):
             for c in CLASES_JAVA if c.encode() not in dex]
 
 
+def problemas_de_recursos(archivo_zip):
+    """El recurso al que apunta android:dataExtractionRules (lo deja el hook)."""
+    recurso = "res/xml/%s.xml" % _reglas_del_manifest().REGLAS_DE_COPIA
+    if any(n == recurso or n.endswith("/" + recurso) for n in archivo_zip.namelist()):
+        return []
+    return ["falta %s: los datos de la app se copiarían a otro equipo" % recurso]
+
+
 # ---------------------------------------------------------------------------
 
 def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTURAS):
@@ -271,6 +280,7 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
         librerias = librerias_nativas(z)
         problemas = problemas_de_librerias(librerias, arquitecturas)
         problemas += problemas_de_clases(z)
+        problemas += problemas_de_recursos(z)
         for nombre in sorted(z.namelist()):
             if _es_libreria_de_la_app(nombre) and nombre.endswith("/libpybundle.so"):
                 abi = nombre.split("/")[-2]
@@ -291,8 +301,12 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
         elf = {n: a for n, a in librerias[abi].items() if a is not None}
         alineadas = sum(1 for a in elf.values() if a >= PAGINA_16K)
         de_pc, de_android = paquetes_python.get(abi, ([], 0))
-        informe.append("%-12s %2d librerías nativas, %2d alineadas a 16 KB; "
-                       "%d módulos de Python" % (abi, len(elf), alineadas, de_android))
+        if abi in ARQUITECTURAS_64:
+            alineacion = "%2d alineadas a 16 KB" % alineadas
+        else:
+            alineacion = "32 bits: no usa páginas de 16 KB"
+        informe.append("%-12s %2d librerías nativas, %s; %d módulos de Python"
+                       % (abi, len(elf), alineacion, de_android))
         if de_pc:
             informe.append(
                 "%-12s aviso: %d binario/s compilados para PC dentro del paquete de "

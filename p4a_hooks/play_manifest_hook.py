@@ -26,6 +26,12 @@ necesita una app publicada en Play con target API 36:
    cambia esa llamada en la copia del dist. Si p4a cambia y la llamada ya no
    está donde se espera, el build también SE ABORTA.
 
+5. Los datos de la app no se copian a otro equipo ni a la nube
+   (android:dataExtractionRules). El spec ya pone android:allowBackup="false",
+   pero desde Android 12 eso solo frena la copia a la nube: al configurar una
+   tablet nueva "copiando" la anterior, la vinculación viajaba igual y quedaban
+   dos equipos presentándose al servidor como el mismo.
+
 Las funciones que tocan el XML y el Java son puras (texto → texto) para poder
 probarlas sin compilar nada: ver tests/test_play_manifest_hook.py y
 tests/test_desempaquetado_de_a_uno.py.
@@ -88,6 +94,25 @@ PERMISOS_NECESARIOS = (
     "android.permission.CHANGE_WIFI_STATE",
 )
 
+# Recurso res/xml/<nombre>.xml al que apunta android:dataExtractionRules.
+REGLAS_DE_COPIA = "fiscalberry_sin_copia"
+# Todo lo que la app guarda. Solo estos cinco dominios: Gradle revisa el archivo
+# al armar el App Bundle (lint, "FullBackupContent") y corta el build si
+# encuentra uno que no conoce. Los "device_..." (lo que se puede leer antes de
+# desbloquear el equipo) no hacen falta: la app no guarda nada ahí.
+DOMINIOS_SIN_COPIA = ("root", "file", "database", "sharedpref", "external")
+_NADA = "".join(
+    '        <exclude domain="%s" path="." />\n' % dominio for dominio in DOMINIOS_SIN_COPIA)
+REGLAS_DE_COPIA_XML = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<!-- Generado por p4a_hooks/play_manifest_hook.py: nada de la app se copia a\n"
+    "     la nube ni a otro equipo. La vinculación con el comercio es de ESTE\n"
+    "     equipo; copiada a otro, los dos se desconectan entre sí. -->\n"
+    "<data-extraction-rules>\n"
+    "    <cloud-backup>\n" + _NADA + "    </cloud-backup>\n"
+    "    <device-transfer>\n" + _NADA + "    </device-transfer>\n"
+    "</data-extraction-rules>\n")
+
 RECEIVER_XML = """
         <!-- Levanta el servicio de impresión al prender el equipo y después
              de una actualización (p4a_hooks/play_manifest_hook.py). -->
@@ -109,17 +134,17 @@ RECEIVER_XML = """
 # ---------------------------------------------------------------------------
 
 def parchear_manifest_play(contenido):
-    """Devuelve el manifest con el receptor de arranque y el opt-out de "atrás".
+    """Devuelve el manifest con el receptor de arranque, el opt-out de "atrás"
+    y las reglas de copia de datos.
 
     Idempotente: aplicarlo dos veces da lo mismo que aplicarlo una.
     """
-    if "android:enableOnBackInvokedCallback" not in contenido:
+    for atributo in ('android:enableOnBackInvokedCallback="false"',
+                     'android:dataExtractionRules="@xml/%s"' % REGLAS_DE_COPIA):
+        if atributo.split("=")[0] in contenido:
+            continue
         contenido, n = re.subn(
-            r"<application\b",
-            '<application android:enableOnBackInvokedCallback="false"',
-            contenido,
-            count=1,
-        )
+            r"<application\b", "<application " + atributo, contenido, count=1)
         if not n:
             raise ValueError("el manifest no tiene <application>")
 
@@ -206,6 +231,12 @@ def problemas_del_manifest(contenido):
     if app.get(A + "enableOnBackInvokedCallback") != "false":
         problemas.append('<application> sin android:enableOnBackInvokedCallback="false"')
 
+    # --- copia de datos -------------------------------------------------------
+    # En el manifest del dist es "@xml/<nombre>"; en el APK compilado, "@<número>".
+    if not (app.get(A + "dataExtractionRules") or "").startswith("@"):
+        problemas.append("<application> sin android:dataExtractionRules (los datos se "
+                         "copiarían a otro equipo)")
+
     # --- servicio -----------------------------------------------------------
     servicios = [s for s in app.findall("service")
                  if "servicefiscalberry" in (s.get(A + "name") or "").lower()]
@@ -275,7 +306,25 @@ def after_apk_build(toolchain):
                 "[play_hook] El manifest no sirve para publicar en Play (%s):\n  - %s"
                 % (manifest, "\n  - ".join(problemas)))
 
+    _escribir_reglas_de_copia(manifests)
     _parchear_pantalla()
+
+
+def _escribir_reglas_de_copia(manifests):
+    """El recurso al que apunta android:dataExtractionRules, junto a los demás
+    recursos del dist (src/main/res)."""
+    escritos = 0
+    for manifest in manifests:
+        if manifest.parent.name != "main":
+            continue    # la copia del manifest en la raíz del dist no lleva recursos
+        carpeta = manifest.parent / "res" / "xml"
+        carpeta.mkdir(parents=True, exist_ok=True)
+        (carpeta / (REGLAS_DE_COPIA + ".xml")).write_text(REGLAS_DE_COPIA_XML, encoding="utf-8")
+        print("[play_hook] ✓ reglas de copia de datos: %s" % carpeta)
+        escritos += 1
+    if not escritos:
+        raise RuntimeError("[play_hook] No se encontró src/main/AndroidManifest.xml para "
+                           "dejar las reglas de copia de datos (cwd=%s)" % Path.cwd())
 
 
 def _parchear_pantalla():

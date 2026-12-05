@@ -87,15 +87,18 @@ def paquete_python(modulos):
     return destino.getvalue()
 
 
-def armar_paquete(ruta, libs, prefijo="lib", clases=True):
+def armar_paquete(ruta, libs, prefijo="lib", clases=True, reglas_de_copia=True):
     """Un zip con la forma de un APK (lib/...) o de un AAB (base/lib/...)."""
     dex = b"dex\n035\0"
     if clases:
         dex += (b"Lcom/paxapos/fiscalberry/BootReceiver;\0"
                 b"Lcom/paxapos/fiscalberry/FiscalberryService;\0"
                 b"Lcom/paxapos/fiscalberry/Desempaquetado;\0")
+    raiz = "" if prefijo == "lib" else "base/"
     with zipfile.ZipFile(ruta, "w") as z:
         z.writestr("classes.dex" if prefijo == "lib" else "base/dex/classes.dex", dex)
+        if reglas_de_copia:
+            z.writestr(raiz + "res/xml/fiscalberry_sin_copia.xml", b"<data-extraction-rules/>")
         for abi, archivos in libs.items():
             for nombre, datos in archivos.items():
                 z.writestr("%s/%s/%s" % (prefijo, abi, nombre), datos)
@@ -223,6 +226,40 @@ def test_sin_las_clases_java_el_servicio_no_arrancaria_solo(verificador, tmp_pat
 # en un equipo con páginas de 16 KB, uno alineado a 4 KB cierra la app al
 # importarlo. Nadie más lo controla.
 
+@pytest.mark.parametrize("prefijo", ["lib", "base/lib"])
+def test_sin_el_archivo_de_reglas_de_copia_no_pasa(verificador, tmp_path, prefijo):
+    """El manifest apunta a ese recurso: si no está, los datos de la app (la
+    vinculación) se copiarían al configurar otro equipo a partir de este."""
+    paquete = armar_paquete(tmp_path / "app.zip", libs_de_una_app(), prefijo=prefijo,
+                            reglas_de_copia=False)
+
+    with zipfile.ZipFile(paquete) as z:
+        problemas = verificador.problemas_de_recursos(z)
+
+    assert len(problemas) == 1 and "fiscalberry_sin_copia" in problemas[0]
+
+
+def test_el_control_completo_revisa_las_reglas_de_copia(verificador, tmp_path):
+    aab = armar_paquete(tmp_path / "app.aab", libs_de_una_app(), prefijo="base/lib",
+                        reglas_de_copia=False)
+
+    problemas, _ = verificador.verificar(aab)
+
+    assert len(problemas) == 1 and "fiscalberry_sin_copia" in problemas[0]
+
+
+def test_en_32_bits_el_informe_no_cuenta_la_alineacion(verificador, tmp_path):
+    """"0 alineadas a 16 KB" en la de 32 bits se leía como un problema, y no
+    lo es: las páginas de 16 KB son solo de equipos de 64 bits."""
+    aab = armar_paquete(tmp_path / "app.aab", libs_de_una_app(), prefijo="base/lib")
+
+    _, informe = verificador.verificar(aab)
+
+    de_32 = next(linea for linea in informe if linea.startswith("armeabi-v7a"))
+    assert "alineadas" not in de_32
+    assert "2 librerías nativas" in de_32 and "32 bits" in de_32
+
+
 def test_un_modulo_de_python_de_64_bits_a_4_kb_no_pasa(verificador, tmp_path):
     libs = libs_de_una_app(modulos={
         "arm64-v8a": {"_python_bundle/site-packages/jnius/jnius.so": elf([4096, 16384])}})
@@ -317,7 +354,8 @@ MANIFEST_COMPILADO = """<manifest xmlns:android="http://schemas.android.com/apk/
   <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-  <application android:label="Fiscalberry" android:enableOnBackInvokedCallback="false">
+  <application android:label="Fiscalberry" android:enableOnBackInvokedCallback="false"
+               android:dataExtractionRules="@7F0F0000">
     <activity android:name="org.kivy.android.PythonActivity" android:exported="true"/>
     <service android:name="com.paxapos.fiscalberry.ServiceFiscalberryservice"
              android:foregroundServiceType="0x00000010"

@@ -122,7 +122,8 @@ def test_no_se_toca_nada_de_lo_que_ya_estaba(hook):
         return (
             sorted(p.get(A + "name") for p in raiz.findall("uses-permission")),
             [(e.tag, e.get(A + "name")) for e in app if e.tag != "receiver"],
-            {k: v for k, v in app.attrib.items() if not k.endswith("enableOnBackInvokedCallback")},
+            {k: v for k, v in app.attrib.items()
+             if not k.endswith(("enableOnBackInvokedCallback", "dataExtractionRules"))},
             raiz.find("uses-sdk").attrib,
         )
 
@@ -323,6 +324,60 @@ def test_el_hook_aborta_si_el_manifest_no_sirve_para_play(hook, dist):
 # ---------------------------------------------------------------------------
 # El spec y el código Java que el hook da por sentados
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Los datos de la app no se copian a otro equipo
+# ---------------------------------------------------------------------------
+
+def test_la_app_declara_que_sus_datos_no_se_copian_a_otro_equipo(hook):
+    """android:allowBackup="false" no alcanza: desde Android 12 la copia de un
+    equipo a otro (configurar la tablet nueva "copiando" la anterior) lo
+    ignora. Con la vinculación copiada hay dos equipos que se presentan al
+    servidor como el mismo, y se desconectan uno al otro."""
+    app = _application(hook.parchear_manifest_play(MANIFEST_P4A))
+
+    assert app.get(A + "dataExtractionRules") == "@xml/" + hook.REGLAS_DE_COPIA
+
+
+@pytest.mark.parametrize("seccion", ["cloud-backup", "device-transfer"])
+def test_las_reglas_dejan_todo_afuera_de_la_copia(hook, seccion):
+    raiz = ET.fromstring(hook.REGLAS_DE_COPIA_XML)
+
+    assert raiz.tag == "data-extraction-rules"
+    excluidos = [e.get("domain") for e in raiz.find(seccion).findall("exclude")]
+    # Ni uno más: Gradle revisa este archivo al armar el App Bundle y corta el
+    # build si hay un dominio que no conoce.
+    assert sorted(excluidos) == ["database", "external", "file", "root", "sharedpref"]
+    assert all(e.get("path") == "." for e in raiz.find(seccion).findall("exclude"))
+    assert raiz.find(seccion).findall("include") == []
+    assert [hijo.tag for hijo in raiz] == ["cloud-backup", "device-transfer"]
+
+
+def test_sin_las_reglas_de_copia_el_manifest_no_pasa_el_control(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    sin_reglas = listo.replace(
+        ' android:dataExtractionRules="@xml/%s"' % hook.REGLAS_DE_COPIA, "")
+    assert sin_reglas != listo
+
+    assert any("dataExtractionRules" in p for p in hook.problemas_del_manifest(sin_reglas))
+
+
+def test_las_reglas_de_copia_tambien_se_reconocen_compiladas(hook):
+    """En el APK el valor no es el nombre sino el número del recurso."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    compilado = listo.replace("@xml/" + hook.REGLAS_DE_COPIA, "@7F0F0000")
+
+    assert hook.problemas_del_manifest(compilado) == []
+
+
+def test_el_hook_deja_el_archivo_de_reglas_entre_los_recursos(hook, dist):
+    carpeta, _ = dist
+
+    hook.after_apk_build(_Toolchain())
+
+    reglas = carpeta / "src" / "main" / "res" / "xml" / (hook.REGLAS_DE_COPIA + ".xml")
+    assert reglas.read_text(encoding="utf-8") == hook.REGLAS_DE_COPIA_XML
+
 
 def _spec_play():
     import configparser
