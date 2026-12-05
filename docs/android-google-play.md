@@ -31,8 +31,14 @@ esos sigue estando el APK de GitHub Releases.
   impresión arranca al prender el equipo y después de cada actualización, sin
   abrir la app (`android_src/.../BootReceiver.java`). Si no está vinculado, no
   queda nada corriendo.
-- **Copia de seguridad de Google**: desactivada, para que la vinculación de un
-  equipo no aparezca restaurada en otro.
+- **Copia de seguridad de Google**: desactivada, y también la copia directa de
+  un equipo a otro al estrenar una tablet ("copiar apps y datos"), para que la
+  vinculación de un equipo no aparezca en otro.
+- **Si Android reinicia el servicio**: vuelve solo, como al prender el equipo.
+  Desde Android 12, si el usuario no dio el permiso de "sin restricciones de
+  batería" y la app no está a la vista, Android no deja que el servicio vuelva:
+  queda detenido, sin error, hasta que se abra la app
+  (`android_src/.../FiscalberryService.java`).
 - **Código Python**: la pantalla y el servicio son dos procesos y los dos
   desempaquetan el código tras una actualización; lo hacen de a uno
   (`android_src/.../Desempaquetado.java`).
@@ -52,13 +58,18 @@ también a mano desde la pestaña Actions.
    cambien el spec, los hooks ni `android_src/`.
 2. **Controla los archivos compilados** (`build_tools/verificar_android_play.py`):
    target y Android mínimo, versionCode, permisos, servicio y receptor de
-   arranque, las tres arquitecturas, librerías alineadas a 16 KB (también los
-   módulos que van dentro del paquete de Python) y las clases Java propias.
+   arranque, que no se copien los datos a otro equipo, las tres arquitecturas,
+   librerías alineadas a 16 KB (también los módulos que van dentro del paquete
+   de Python) y las clases Java propias.
 3. **Prueba el APK en emuladores** con Android 7, 11 y 16
    (`build_tools/probar_en_emulador.sh`): que instala y abre, que sin vincular
    no queda el servicio corriendo, que vinculado el servicio vuelve solo al
-   reiniciar y al actualizar, y que abrir la app justo después de actualizar no
-   rompe nada. Deja capturas de pantalla y los logs como artefactos.
+   reiniciar y al actualizar, que si el servicio muere con la app en segundo
+   plano y sin el permiso de batería la app no se cierra con error, que abrir
+   la app justo después de actualizar no rompe nada, y que con la app abierta
+   cinco minutos sin red nada se cae (informa la memoria, los hilos y los
+   archivos abiertos de cada proceso al empezar y al terminar). Deja capturas
+   de pantalla y los logs como artefactos, y un resumen en el log de la corrida.
 
 Los emuladores no reemplazan a un equipo de verdad: no hay impresoras, ni
 Bluetooth, ni las restricciones de batería de cada fabricante.
@@ -84,6 +95,16 @@ versión de a dos dígitos (3.7.0 → `102430700`). Por eso la versión tiene qu
 ser **tres números menores que 100** (`tests/test_version_para_android.py` lo
 controla). Play no acepta subir dos veces el mismo versionCode: cada subida
 necesita una versión nueva.
+
+Como el Android mínimo entra en el número, para una misma versión el de Play
+(`1024…`) siempre es mayor que el del APK de GitHub (`1022…`), y Android nunca
+instala un número menor encima de uno mayor. En la práctica:
+
+- De GitHub a Play se pasa sin problemas, con la misma versión o una más nueva.
+- Un equipo que ya tiene la versión de Play no puede instalar encima un APK de
+  GitHub, por más nuevo que sea, sin desinstalar antes (y volver a vincular).
+- Conviene que Play tenga siempre publicada una versión igual o más nueva que
+  la de GitHub Releases, para que quien se pasa no vuelva atrás de versión.
 
 ## Lo que se hace a mano en Play Console
 
