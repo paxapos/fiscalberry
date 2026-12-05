@@ -99,7 +99,7 @@ jobs:
         run: |
           pip install pytest
           python -m pytest tests/test_play_manifest_hook.py tests/test_verificar_android_play.py \
-            tests/test_desempaquetado_de_a_uno.py -q
+            tests/test_desempaquetado_de_a_uno.py tests/test_servicio_android_reinicio.py -q
 
       # buildozer 1.6.0 instala "las build-tools más nuevas" que lista
       # sdkmanager, y cuando la más nueva es una release candidate (hoy
@@ -242,7 +242,8 @@ jobs:
     # pase en el emulador es información que conviene tener en la misma corrida.
     if: ${{ !cancelled() && needs.build.outputs.apk == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Bajar la imagen, arrancar el emulador y las etapas llevan unos 25 minutos.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
