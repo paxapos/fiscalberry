@@ -23,6 +23,12 @@ on:
       - "build_tools/verificar_android_play.py"
       - "build_tools/probar_en_emulador.sh"
       - "build_tools/p4a_pip_constraints.txt"
+      # Los tests que este workflow corre antes de compilar, y sus dobles de Java.
+      - "tests/test_play_manifest_hook.py"
+      - "tests/test_verificar_android_play.py"
+      - "tests/test_desempaquetado_de_a_uno.py"
+      - "tests/test_servicio_android_reinicio.py"
+      - "tests/android_java/**"
       - ".github/workflows/android-play.yml"
 
 concurrency:

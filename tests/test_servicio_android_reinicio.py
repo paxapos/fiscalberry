@@ -24,16 +24,26 @@ python-for-android (tests/android_java). Sin JDK estos tests se saltean.
 """
 
 import os
+import re
 import shutil
 import subprocess
 
 import pytest
 
-from fiscalberry.android.app import service
-
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FUENTES_ANDROID = os.path.join(RAIZ, "android_src", "com", "paxapos", "fiscalberry")
 DOBLES = os.path.join(RAIZ, "tests", "android_java")
+SERVICIO_PY = os.path.join(RAIZ, "src", "fiscalberry", "android", "app", "service.py")
+
+
+def _iniciado_por_el_sistema():
+    """La palabra con que Python reconoce un arranque del sistema, leída del
+    fuente: importar el módulo del servicio arrastra todas las dependencias de
+    la app, y estos tests también corren en el workflow que compila el APK,
+    que instala lo mínimo."""
+    with open(SERVICIO_PY, encoding="utf-8") as fuente:
+        return re.search(r'^INICIADO_POR_EL_SISTEMA = "([^"]+)"$', fuente.read(), re.M).group(1)
+
 
 JDK = shutil.which("javac") and shutil.which("java")
 pytestmark = pytest.mark.skipif(not JDK, reason="hace falta un JDK (javac y java)")
@@ -73,7 +83,7 @@ def test_iniciado_por_la_app_arranca_como_siempre(clases, tmp_path):
 def test_un_reinicio_de_android_cuenta_como_iniciado_por_el_sistema(clases, tmp_path):
     pasos = _servicio(clases, tmp_path, "reinicio")
 
-    assert "argumento=" + service.INICIADO_POR_EL_SISTEMA in pasos
+    assert "argumento=" + _iniciado_por_el_sistema() in pasos
     assert "python" in pasos
 
 
@@ -88,4 +98,4 @@ def test_si_android_no_lo_deja_pasar_a_primer_plano_se_detiene_sin_error(clases,
 def test_el_servicio_y_el_receptor_usan_la_misma_palabra_que_python():
     for archivo in ("FiscalberryService.java", "BootReceiver.java"):
         with open(os.path.join(FUENTES_ANDROID, archivo), encoding="utf-8") as fuente:
-            assert '"%s"' % service.INICIADO_POR_EL_SISTEMA in fuente.read(), archivo
+            assert '"%s"' % _iniciado_por_el_sistema() in fuente.read(), archivo
