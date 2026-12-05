@@ -151,6 +151,27 @@ resumen_de() {
 }
 captura() { adb exec-out screencap -p > "$SALIDA/$1.png" 2>/dev/null || true; }
 
+# hay_red: ¿el equipo resuelve un nombre de Internet? (`ping` muestra la
+# dirección en su primera línea aunque después nadie le conteste).
+hay_red() { adb shell "ping -c 1 -W 3 example.com 2>&1" 2>/dev/null | con "^PING "; }
+# cortar_la_red: Wi-Fi y datos apagados, y modo avión, que se mantienen al
+# reiniciar. Se comprueba: en el emulador de Android 16 apagar el Wi-Fi y los
+# datos no alcanzó, y la app llegó al servidor. El workflow además arranca el
+# emulador con un DNS que no contesta.
+cortar_la_red() {
+    local intento
+    for intento in 1 2 3 4; do
+        adb shell svc wifi disable >/dev/null 2>&1 || true
+        adb shell svc data disable >/dev/null 2>&1 || true
+        adb shell cmd connectivity airplane-mode enable >/dev/null 2>&1 || true
+        adb shell settings put global airplane_mode_on 1 >/dev/null 2>&1 || true
+        adb shell am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true >/dev/null 2>&1 || true
+        sleep 5
+        hay_red || return 0
+    done
+    return 1
+}
+
 # etapa <nombre>: el título, y si el emulador ya no responde se informa lo que
 # haya y se termina: seguir sería esperar el límite de cada comando.
 etapa() {
@@ -276,9 +297,17 @@ adb shell svc power stayon true >/dev/null 2>&1 || true
 desbloquear
 anotar_sistema
 
-# Sin red: ver el comentario de arriba.
-adb shell svc wifi disable >/dev/null 2>&1 || true
-adb shell svc data disable >/dev/null 2>&1 || true
+# Sin red: ver el comentario de arriba. Si no se puede cortar, no se instala la
+# app: registraría equipos de prueba en el servidor.
+if cortar_la_red; then
+    bien "el emulador quedó sin red (no resuelve nombres de Internet)"
+else
+    adb shell 'dumpsys connectivity 2>/dev/null | grep -m1 -i "Active default network"; ip -o -4 addr show 2>/dev/null | grep -v " lo "' 2>/dev/null | sed 's/^/    /'
+    falla "no se pudo dejar el emulador sin red: no se instala la app"
+    echo
+    echo "RESULTADO: $FALLAS falla/s en Android API $API"
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
 etapa "Instalación"
@@ -398,6 +427,10 @@ else
     agrandar_logcat
     desbloquear
     anotar_sistema
+    if hay_red; then
+        falla "después del reinicio el emulador volvió a tener red: no se sigue"
+        terminar
+    fi
     if esperar 300 servicio_arranco_vinculado; then
         bien "el servicio de impresión arrancó solo tras el reinicio"
     else

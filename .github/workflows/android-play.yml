@@ -280,7 +280,11 @@ jobs:
           ram-size: 3072M
           disk-size: 4096M
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          # -dns-server: una dirección que no contesta (reservada para
+          # documentación). La prueba corre sin red para no registrar equipos de
+          # prueba en el servidor; el script además apaga el Wi-Fi y los datos y
+          # comprueba que no haya red antes de instalar la app.
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -dns-server 192.0.2.1
           script: bash build_tools/probar_en_emulador.sh apk/*.apk resultado-emulador
 
       - name: Upload resultado del emulador
