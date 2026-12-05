@@ -134,9 +134,13 @@ con_jdk = pytest.mark.skipif(not JDK, reason="hace falta un JDK (javac y java)")
 
 @pytest.fixture(scope="module")
 def clases(tmp_path_factory):
-    """Compila Desempaquetado.java (el real) contra los dobles de Android."""
+    """Compila Desempaquetado.java (el real) contra los dobles de Android.
+
+    El servicio va también porque uno de los dobles lo usa
+    (ver test_servicio_android_reinicio.py)."""
     salida = tmp_path_factory.mktemp("clases")
-    fuentes = [os.path.join(FUENTES_ANDROID, "Desempaquetado.java")]
+    fuentes = [os.path.join(FUENTES_ANDROID, "Desempaquetado.java"),
+               os.path.join(FUENTES_ANDROID, "FiscalberryService.java")]
     for carpeta, _, archivos in os.walk(DOBLES):
         fuentes += [os.path.join(carpeta, a) for a in archivos if a.endswith(".java")]
     resultado = subprocess.run(["javac", "-nowarn", "-d", str(salida)] + fuentes,
