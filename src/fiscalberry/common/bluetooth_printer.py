@@ -340,7 +340,10 @@ def scan_bluetooth_printers(timeout=10):
         adapter = BluetoothAdapter.getDefaultAdapter()
         
         if adapter is None:
-            raise RuntimeError("No hay adaptador Bluetooth")
+            # Un equipo sin Bluetooth (algunos POS y TV box, el emulador) no es
+            # un error, y esto corre en cada búsqueda de impresoras.
+            logger.debug("Este equipo no tiene Bluetooth")
+            return []
         
         if not adapter.isEnabled():
             logger.warning("Bluetooth desactivado")

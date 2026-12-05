@@ -164,3 +164,21 @@ def test_se_conecta_aunque_no_se_pueda_consultar_el_descubrimiento(android):
 
     assert conexion.connect() is True
     assert android.equipos[0].socket.conectado
+
+
+def test_en_un_equipo_sin_bluetooth_listar_no_es_un_error(monkeypatch):
+    """Visto en el emulador de Android 7, que no tiene Bluetooth (como algunos
+    POS y TV box): cada búsqueda de impresoras dejaba en el log un error con la
+    traza entera, y se busca en cada reintento de conexión con el servidor."""
+    class BluetoothAdapter:
+        @staticmethod
+        def getDefaultAdapter():
+            return None
+
+    errores = []
+    monkeypatch.setattr(bt, "ANDROID", True)
+    monkeypatch.setattr(bt, "autoclass", lambda nombre: BluetoothAdapter, raising=False)
+    monkeypatch.setattr(bt.logger, "error", lambda *args, **kwargs: errores.append(args))
+
+    assert bt.scan_bluetooth_printers() == []
+    assert errores == []
