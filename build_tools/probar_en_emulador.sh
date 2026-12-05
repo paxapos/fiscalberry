@@ -21,7 +21,9 @@
 #      error una y otra vez (Android 12+ no la deja volver a primer plano);
 #   6. que si justo después de actualizar alguien abre la app, la pantalla y
 #      el servicio no desempaquetan el código Python los dos a la vez;
-#   7. y que con la app abierta varios minutos, sin red, nada se cae ni Android
+#   7. que la pantalla abre con el servicio ya corriendo, y ninguno de los dos
+#      procesos deja afuera al otro;
+#   8. y que con la app abierta varios minutos, sin red, nada se cae ni Android
 #      se reinicia, y cuánta memoria, hilos y archivos abiertos usa cada proceso
 #      al empezar y al terminar (lo que crece sin parar es una pérdida).
 #
@@ -174,6 +176,21 @@ sistema_estable() {
 
 arranque_completo() { [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; }
 
+# reinstalar: instala el APK encima del que está, que para Android es una
+# actualización (mata la app y avisa MY_PACKAGE_REPLACED). Recién reiniciado, el
+# emulador de Android 7 puede tardar minutos en atender una instalación, o no
+# atenderla nunca: más margen que a los demás comandos, y un segundo intento.
+reinstalar() {
+    local intento
+    for intento in 1 2; do
+        LIMITE_ADB=240 adb install -r -g "$APK" >/dev/null 2>&1 && return 0
+        echo "  aviso: la reinstalación no terminó (intento $intento de 2)"
+        responde || return 1
+        sleep 10
+    done
+    return 1
+}
+
 # Pantalla prendida y sin el bloqueo: detrás del bloqueo la app no llega a
 # dibujar nada y las capturas no dicen nada.
 desbloquear() {
@@ -190,7 +207,7 @@ terminar() {
 
     paso "Errores en el registro"
     local etapas="pantalla sin-vincular reinicio actualizacion sin-permiso-de-bateria abrir-al-actualizar abierta"
-    local nombre archivo terminado trazas
+    local nombre archivo terminado trazas reinicios
     for nombre in $etapas; do
         archivo="$SALIDA/logcat-$nombre.txt"
         [ -f "$archivo" ] || continue
@@ -205,6 +222,21 @@ terminar() {
         if grep -qE "$terminado" "$archivo"; then
             grep -B30 -E "$terminado" "$archivo" | grep python | tail -45
             falla "Python terminó con error en la etapa '$nombre'"
+        fi
+        # La pantalla y el servicio son dos procesos de la misma app. Ninguno
+        # puede dejar afuera al otro con el candado de "una sola instancia" de
+        # la PC: el servicio no imprimiría con la app abierta, o la app no
+        # abriría con el servicio corriendo.
+        if con -F "Ya hay otro Fiscalberry corriendo" < "$archivo"; then
+            grep -F "Ya hay otro Fiscalberry corriendo" "$archivo" | head -n 3 | cut -c1-240 | sed 's/^/    /'
+            falla "en la etapa '$nombre' un proceso de la app dejó afuera al otro (candado de instancia única)"
+        fi
+        # El servicio reintenta solo cuando sus tareas se caen; que haya pasado
+        # no es una falla, pero conviene verlo.
+        reinicios="$(grep -c "Error en servicio" "$archivo" || true)"
+        if [ "${reinicios:-0}" -gt 0 ]; then
+            echo "  aviso: en '$nombre' el servicio reinició sus tareas $reinicios vez/veces:"
+            grep "Error en servicio" "$archivo" | tail -n 3 | cut -c1-240 | sed 's/^/    /'
         fi
         trazas="$(grep -c "Traceback (most recent call last)" "$archivo" || true)"
         if [ "${trazas:-0}" -gt 0 ]; then
@@ -304,7 +336,7 @@ adb logcat -c || true
 antes="$(veces "Equipo sin vincular")"
 # Reinstalar encima es, para Android, una actualización: mata la app y avisa
 # MY_PACKAGE_REPLACED. No se vuelve a abrir la pantalla.
-adb install -r -g "$APK" >/dev/null 2>&1 || falla "no se pudo reinstalar el APK"
+reinstalar || falla "no se pudo reinstalar el APK"
 if esperar 300 aparece "Equipo sin vincular" "$antes"; then
     bien "el sistema inició el servicio y el servicio vio que el equipo no está vinculado"
 else
@@ -382,7 +414,7 @@ sistema_estable reinicio
 etapa "Vinculado: después de una actualización el servicio vuelve solo"
 adb logcat -c || true
 antes="$(veces "$ARRANQUE")"
-adb install -r -g "$APK" >/dev/null 2>&1 || falla "no se pudo reinstalar el APK"
+reinstalar || falla "no se pudo reinstalar el APK"
 if esperar 300 servicio_arranco_vinculado; then
     bien "el servicio de impresión volvió solo tras la actualización"
 else
@@ -445,7 +477,7 @@ if adb shell "[ -f '$MARCA' ] && rm -f '$MARCA' && echo borrada" 2>/dev/null | c
     "$ADB" logcat -s pythonutil:V FiscalberryUnpack:V > "$SALIDA/desempaquetado.txt" 2>/dev/null &
     SEGUIDOR=$!
     antes="$(veces "$ARRANQUE")"
-    adb install -r -g "$APK" >/dev/null 2>&1 || falla "no se pudo reinstalar el APK"
+    reinstalar || falla "no se pudo reinstalar el APK"
     adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
 
     if esperar 400 servicio_arranco_vinculado; then
@@ -480,9 +512,26 @@ etapa "$MINUTOS_ABIERTA minutos con la app abierta y sin red"
 # Una tablet de comandas tiene la app abierta todo el día. Acá, sin red: la
 # pantalla y el servicio se pasan los minutos reintentando la conexión, que es
 # donde se pierden hilos y archivos abiertos si algo no se cierra.
-adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
-sleep 30
+#
+# Antes, lo de todos los días: el servicio ya está corriendo (arranca solo al
+# prender el equipo) y alguien abre la app. Se cierra la pantalla (solo su
+# proceso) y se vuelve a abrir: tiene que abrir con el servicio andando.
+PID_PANTALLA="$(pid_de "$PROCESO_UI")"
+[ -n "$PID_PANTALLA" ] && adb shell kill -9 "$PID_PANTALLA" >/dev/null 2>&1
+sleep 5
 adb logcat -c || true
+if proceso_vivo "$PROCESO_SERVICIO"; then
+    adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
+    if esperar 240 en_logcat "Start application main loop" && sleep 10 && proceso_vivo "$PROCESO_UI"; then
+        bien "la pantalla abre con el servicio ya corriendo"
+    else
+        falla "con el servicio ya corriendo, la pantalla no abrió"
+    fi
+else
+    falla "el servicio no estaba corriendo al empezar la etapa"
+    adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
+fi
+sleep 30
 medir() { echo "  $1: pantalla $(recursos "$PROCESO_UI") | servicio $(recursos "$PROCESO_SERVICIO")   (memoria kB, hilos, archivos abiertos)"; }
 medir "al empezar"
 al_empezar_ui="$(recursos "$PROCESO_UI")"

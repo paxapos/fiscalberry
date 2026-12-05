@@ -66,10 +66,12 @@ también a mano desde la pestaña Actions.
    no queda el servicio corriendo, que vinculado el servicio vuelve solo al
    reiniciar y al actualizar, que si el servicio muere con la app en segundo
    plano y sin el permiso de batería la app no se cierra con error, que abrir
-   la app justo después de actualizar no rompe nada, y que con la app abierta
-   cinco minutos sin red nada se cae (informa la memoria, los hilos y los
-   archivos abiertos de cada proceso al empezar y al terminar). Deja capturas
-   de pantalla y los logs como artefactos, y un resumen en el log de la corrida.
+   la app justo después de actualizar no rompe nada, que la pantalla abre con
+   el servicio ya corriendo sin que un proceso deje afuera al otro, y que con
+   la app abierta cinco minutos sin red nada se cae (informa la memoria, los
+   hilos y los archivos abiertos de cada proceso al empezar y al terminar).
+   Deja capturas de pantalla y los logs como artefactos, y un resumen en el
+   log de la corrida.
 
 Los emuladores no reemplazan a un equipo de verdad: no hay impresoras, ni
 Bluetooth, ni las restricciones de batería de cada fabricante.
