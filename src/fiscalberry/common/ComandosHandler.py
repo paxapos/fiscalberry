@@ -399,7 +399,10 @@ def build_driver(driver_config):
         # Normalizar nombre de parámetro
         if 'macAddress' in driverOps:
             driverOps['mac_address'] = driverOps.pop('macAddress')
-        
+        # Igual que en Network: del config.ini todo llega como texto.
+        if 'timeout' in driverOps:
+            driverOps['timeout'] = float(driverOps['timeout'])
+
         # Importar driver Bluetooth custom
         from fiscalberry.common.bluetooth_printer import BluetoothPrinter
         driver_class = BluetoothPrinter
@@ -783,6 +786,44 @@ def _spooler_print_fn(ticket):
         raise
 
 
+def _carril_de_impresora(printer_name):
+    """A qué aparato físico va una impresora configurada (carril del spooler).
+
+    El spooler imprime en paralelo impresoras distintas y de a un trabajo por
+    carril. El nombre solo no alcanza: `cocina` y `comandas` pueden ser el mismo
+    aparato (misma IP, mismo puerto USB), y dos conexiones a la vez a una
+    impresora mezclan los tickets o hacen que rechace una. Por eso el carril es
+    el destino físico, y el nombre queda como respaldo cuando no se lo puede
+    saber (impresora sin configurar, config ilegible): nunca lanza.
+    """
+    try:
+        conf = configberry.get_config_for_printer(printer_name)
+        opciones = {str(k).lower(): str(v).strip().lower() for k, v in dict(conf).items()}
+    except Exception:
+        return printer_name
+
+    driver = opciones.get("driver", "")
+    if driver == "network":
+        destino = (opciones.get("host", ""), opciones.get("port") or "9100")
+    elif driver in ("usb", "usbprint"):
+        driver = "usb"
+        destino = (opciones.get("idvendor", ""), opciones.get("idproduct", ""))
+    elif driver == "bluetooth":
+        destino = (opciones.get("mac_address") or opciones.get("macaddress", ""),)
+    elif driver in ("serial", "file", "lp"):
+        destino = (opciones.get("devfile") or opciones.get("printer_name", ""),)
+    elif driver in ("win32raw", "cups"):
+        destino = (opciones.get("printer_name", ""),)
+    elif driver == "fiscalberry":
+        destino = (opciones.get("host", ""), opciones.get("printername", ""))
+    else:
+        return printer_name
+
+    if not all(destino):
+        return printer_name
+    return (driver,) + destino
+
+
 def print_status_snapshot():
     """
     Estado de impresión para la pantalla: problemas activos por impresora (con
@@ -819,7 +860,8 @@ def get_print_spooler():
                     _spooler_print_fn,
                     on_success=confirmador.reportar_exito,
                     on_failure=confirmador.reportar_fallo,
-                    on_discard=confirmador.reportar_descartado)
+                    on_discard=confirmador.reportar_descartado,
+                    lane_fn=_carril_de_impresora)
     return _print_spooler
 
 
@@ -1431,7 +1473,18 @@ class ComandosHandler:
             logging.warning("No hay caso, probe de reconectar pero no se pudo")
 
     def _getActualConfig(self, password):
+        """Devuelve el config.ini completo, solo con la contraseña del equipo
+        ([SERVIDOR] sio_password).
+
+        Sin contraseña configurada no se muestra nada: la clave vacía (el valor
+        de fábrica) dejaría el servidor, el uuid y las impresoras a la vista de
+        cualquiera que pueda mandarle un comando al equipo.
+        """
+        import hmac
+
         rta = {"action": "getActualConfig", "rta": "Contraseña incorrecta"}
-        if password == configberry.configberry.get("SERVIDOR", 'sio_password', fallback="password"):
+        configurada = str(configberry.get("SERVIDOR", "sio_password", fallback="") or "")
+        if configurada and isinstance(password, str) and hmac.compare_digest(
+                password.encode("utf-8"), configurada.encode("utf-8")):
             rta['rta'] = configberry.get_actual_config()
         return rta

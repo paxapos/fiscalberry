@@ -1,0 +1,16 @@
+# pip dentro del entorno de compilación de python-for-android (variante Google
+# Play). Lo usa .github/workflows/android-play.yml con PIP_CONSTRAINT.
+#
+# p4a crea un entorno virtual, le actualiza pip ("pip install -U pip") y lo
+# vuelve a crear encima para cada arquitectura. El Python con el que compila
+# trae un ensurepip modificado (recipes/hostpython3/fix_ensurepip.patch) que, al
+# recrearlo, copia el pip original SOBRE el actualizado sin desinstalarlo:
+# quedan mezclados archivos de las dos versiones. Con pip 26.3 la mezcla dejó
+# de andar ("ImportError: cannot import name 'capture_logging'") y el build se
+# corta en la segunda arquitectura.
+#
+# Fijando pip en la versión que ya trae ese Python no hay actualización, y por
+# lo tanto no hay mezcla. Es la de CPython 3.14.2, el hostpython3 de p4a
+# v2026.05.09: SI SE CAMBIA `p4a.branch` EN EL SPEC, REVISAR ESTE NÚMERO (el log
+# del build lo muestra: "Requirement already satisfied: pip in ./venv/... (X)").
+pip==25.3

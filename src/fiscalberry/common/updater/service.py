@@ -66,6 +66,9 @@ def spooler_idle():
         return False
 
 
+MOTIVO_TIENDA = "a esta instalación la actualiza Google Play"
+
+
 class UpdaterService:
     def __init__(self, config=None, shutdown_cb=None, repo=None):
         self._config = config
@@ -131,6 +134,11 @@ class UpdaterService:
                 resultado = ("error", str(e))
             self.last_result = resultado
 
+            if resultado and resultado[0] == "tienda":
+                # A esta instalación la actualiza Google Play: no hay nada que
+                # volver a chequear, el hilo termina acá.
+                return
+
             espera = (BUSY_RETRY_SECONDS if resultado and resultado[0] == "ocupado"
                       else self.interval_seconds())
             if self._stop.wait(espera):
@@ -148,6 +156,9 @@ class UpdaterService:
         `{"accepted", "current"}` (y "reason" si no se aceptó); el resultado
         del chequeo queda en `last_result` y en el log.
         """
+        if not install_kind.updates_itself(install_kind.detect()):
+            return {"accepted": False, "current": VERSION, "reason": MOTIVO_TIENDA}
+
         # El lock se toma acá y lo suelta el hilo al terminar: así "aceptado"
         # significa que el chequeo realmente va a correr.
         if not _CHECK_LOCK.acquire(blocking=False):
@@ -177,7 +188,7 @@ class UpdaterService:
         Un ciclo completo. Devuelve (estado, detalle) para logs y tests.
 
         Estados: al-dia, revertida, sin-artefacto, sin-checksums, ocupado,
-                 descartado, aplicado, error.
+                 descartado, aplicado, error, tienda (la actualiza Google Play).
         """
         if not _CHECK_LOCK.acquire(blocking=False):
             # "ocupado" hace que el bucle periódico reintente pronto.
@@ -189,6 +200,12 @@ class UpdaterService:
 
     def _check_once_sin_lock(self):
         kind = install_kind.detect()
+
+        if not install_kind.updates_itself(kind):
+            # Antes de tocar la red: ni consultar el release ni bajar el APK.
+            logger.info("Actualizaciones automáticas propias desactivadas: %s.",
+                        MOTIVO_TIENDA)
+            return ("tienda", MOTIVO_TIENDA)
 
         # Restos de ciclos anteriores. Importa sobre todo en Android: el APK no
         # se puede borrar al terminar el ciclo (lo lee el instalador del sistema

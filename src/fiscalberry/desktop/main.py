@@ -144,7 +144,14 @@ def main():
     # una segunda instancia llegara a on_process_start(), sumaría un arranque
     # sin confirmar a una actualización recién instalada: tres aperturas desde
     # el acceso directo bastaban para revertir una versión que andaba bien.
-    if not tomar_instancia_unica(start_minimized):
+    #
+    # En Android no: ahí Fiscalberry siempre son dos procesos, esta pantalla y
+    # el servicio de impresión, y el candado es del que imprime (lo toma el
+    # servicio en ServiceController.start). Si lo tomara la pantalla, el
+    # servicio no podría arrancar mientras la app esté abierta; y si el servicio
+    # ya está corriendo, la pantalla no abriría.
+    from fiscalberry.common.updater.install_kind import is_android
+    if not is_android() and not tomar_instancia_unica(start_minimized):
         return
 
     # Reversión automática si la versión anterior se actualizó y nunca llegó a

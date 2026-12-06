@@ -11,8 +11,12 @@ Por qué existe:
 Qué hace este spooler:
   1. enqueue(): persiste el trabajo en SQLite. Recién entonces el llamador puede
      hacer ACK al broker -> el trabajo NUNCA se pierde aunque el proceso muera.
-  2. Un worker drena la cola persistente e imprime con reintentos (backoff). Si la
+  2. Un despachador drena la cola persistente e imprime con reintentos (backoff). Si la
      impresora está caída, el job queda 'pending' y se reintenta; sobrevive reinicios.
+     Cada impresora tiene su CARRIL: por impresora se imprime de a un trabajo y en
+     orden de llegada, pero las impresoras no se esperan entre sí. Una que no
+     responde (un connect puede tardar un minuto en rendirse) ya no demora los
+     tickets de las demás.
   3. Dedup por job_id: MQTT QoS1 es "al menos una vez" y puede reentregar el mismo
      mensaje -> INSERT OR IGNORE evita imprimir dos veces el mismo ticket. Mientras
      el trabajo está en la cola protege la fila; una vez impreso (y borrado) lo
@@ -72,9 +76,16 @@ class DurablePrintSpooler:
     def __init__(self, print_fn, db_path=None, max_attempts=1000,
                  base_delay=5.0, max_delay=MAX_RETRY_DELAY, idle_wait=5.0,
                  on_success=None, on_failure=None, on_discard=None,
-                 done_retention=DONE_RETENTION, done_max_rows=DONE_MAX_ROWS):
+                 done_retention=DONE_RETENTION, done_max_rows=DONE_MAX_ROWS,
+                 lane_fn=None):
         """
         print_fn: callable(ticket_dict) -> imprime; lanza excepción si falla.
+            Se llama desde el hilo del carril de la impresora: puede correr a la
+            vez para impresoras DISTINTAS, nunca para la misma.
+        lane_fn: callable(printer_name) -> carril, opcional. Dos nombres que
+            devuelven el mismo carril son el mismo aparato y nunca imprimen a la
+            vez (dos conexiones simultáneas a una impresora mezclan los tickets).
+            Sin lane_fn, o si lanza, el carril es el nombre de la impresora.
         on_success: callable(job_id, ticket, result, intentos) opcional. Se llama
             cuando el trabajo se imprimió y ya se borró de la cola; `result` es lo que
             devolvió print_fn e `intentos` el número del intento que anduvo (1 = el
@@ -112,9 +123,13 @@ class DurablePrintSpooler:
         self._done_max_rows = done_max_rows
         self._last_done_purge = 0.0
         self._idle_wait = idle_wait
+        self._lane_fn = lane_fn
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
+        # carril -> hilo que está imprimiendo en él (None: reservado, el hilo
+        # todavía no arrancó). Se lee y se escribe con self._lock tomado.
+        self._en_vuelo = {}
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         try:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -327,92 +342,169 @@ class DurablePrintSpooler:
                 "AND printer_name IS ?", (printer_name,))
             self._conn.commit()
 
+    def _carril(self, printer_name):
+        """Carril de una impresora: los trabajos de un mismo carril salen de a uno."""
+        if self._lane_fn is not None:
+            try:
+                carril = self._lane_fn(printer_name)
+                hash(carril)  # es clave de diccionario
+                return carril
+            except Exception as e:
+                logger.debug("Spooler: no se pudo calcular el carril de %r (%s); "
+                             "se usa el nombre", printer_name, e)
+        return printer_name
+
     def _claim_next(self):
+        """Toma el trabajo listo más viejo de un carril LIBRE y ocupa ese carril.
+
+        Devuelve (job_id, payload, attempts, printer_name, carril), o None si no
+        hay nada para imprimir ahora: la cola está vacía, todo lo pendiente espera
+        su backoff, o las impresoras con trabajos listos ya están imprimiendo.
+        """
         now = time.time()
         with self._lock:
-            return self._conn.execute(
-                "SELECT job_id, payload, attempts, printer_name FROM jobs "
+            # Impresoras con algo listo, primero la que espera hace más tiempo.
+            # Son pocas (las del local), así que el recorrido es corto aunque
+            # una impresora caída acumule cientos de trabajos.
+            impresoras = self._conn.execute(
+                "SELECT printer_name FROM jobs "
                 "WHERE status='pending' AND next_attempt_at<=? "
-                "ORDER BY created_at LIMIT 1", (now,)).fetchone()
+                "GROUP BY printer_name ORDER BY MIN(created_at)", (now,)).fetchall()
+            for (printer_name,) in impresoras:
+                carril = self._carril(printer_name)
+                if carril in self._en_vuelo:
+                    continue
+                row = self._conn.execute(
+                    "SELECT job_id, payload, attempts, printer_name FROM jobs "
+                    "WHERE status='pending' AND next_attempt_at<=? AND printer_name IS ? "
+                    "ORDER BY created_at LIMIT 1", (now, printer_name)).fetchone()
+                if row is not None:
+                    self._en_vuelo[carril] = None
+                    return tuple(row) + (carril,)
+        return None
 
     def _run(self):
+        """Despachador: reparte cada trabajo listo al carril de su impresora.
+
+        No imprime: si imprimiera él, una impresora que no responde frenaría a
+        todas las demás mientras dura el intento.
+        """
         while not self._stop.is_set():
-            row = self._claim_next()
-            if row is None:
+            # Se limpia ANTES de mirar la cola: un aviso que llegue mientras se
+            # la mira (trabajo nuevo, carril que se libera) queda para la espera
+            # de abajo y no se pierde.
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            tomado = self._claim_next()
+            if tomado is None:
                 self._maybe_log_pending()
                 self._wake.wait(timeout=self._idle_wait)
-                self._wake.clear()
                 continue
-            job_id, payload, attempts, printer_name = row
-            ticket = None
+            self._despachar(*tomado)
+
+    def _despachar(self, job_id, payload, attempts, printer_name, carril):
+        hilo = threading.Thread(
+            target=self._atender, args=(job_id, payload, attempts, printer_name, carril),
+            name="print-spooler-carril", daemon=True)
+        with self._lock:
+            self._en_vuelo[carril] = hilo
+        try:
+            hilo.start()
+        except Exception as e:
+            # Sin hilos disponibles: se imprime acá mismo. Más lento (vuelve el
+            # de a uno), pero el ticket sale.
+            logger.warning("Spooler: no se pudo abrir el carril (%s); se imprime "
+                           "en el despachador", e)
+            self._atender(job_id, payload, attempts, printer_name, carril)
+
+    def _atender(self, job_id, payload, attempts, printer_name, carril):
+        """Hilo del carril: imprime UN trabajo y libera el carril."""
+        try:
+            self._imprimir_trabajo(job_id, payload, attempts, printer_name)
+        except Exception as e:
+            # _imprimir_trabajo ataja los errores de impresión; acá solo llega
+            # una falla de la propia cola (la base). El trabajo sigue pendiente:
+            # se espera antes de liberar el carril para no reintentarlo en bucle.
+            logger.error("Spooler: error inesperado atendiendo el job %s: %s", job_id, e)
+            self._stop.wait(self._base_delay)
+        finally:
+            with self._lock:
+                self._en_vuelo.pop(carril, None)
+            self._wake.set()
+
+    def _imprimir_trabajo(self, job_id, payload, attempts, printer_name):
+        """Imprime un trabajo ya tomado y deja la cola al día (impreso, reintento o fallo)."""
+        ticket = None
+        try:
             try:
-                try:
-                    ticket = json.loads(payload)
-                except ValueError as e:
-                    # Un JSON ilegible no se arregla reintentando.
-                    raise PermanentJobError(f"payload guardado ilegible: {e}") from e
-                result = self._print_fn(ticket)
-                with self._lock:
-                    self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
-                    if self._explicit_job_id(ticket):
-                        self._conn.execute(
-                            "INSERT OR REPLACE INTO done_jobs (job_id, done_at) VALUES (?,?)",
-                            (job_id, time.time()))
-                    self._conn.commit()
-                    # Checkpoint PASSIVE (no bloquea lectores/escritores, aporta lo
-                    # que puede): con synchronous=FULL cada commit ya es durable,
-                    # esto es solo para no dejar el WAL creciendo indefinidamente
-                    # con el volumen bajo de este spooler (issue #165, propuesta 2).
-                    try:
-                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                    except Exception:
-                        pass
-                logger.info("Spooler: job %s impreso OK", job_id)
-                try:  # el trabajo ya salió: esto no puede reintentarlo
-                    self._advance_failed(printer_name)
-                except Exception as adv_err:
-                    logger.warning("Spooler: no se pudieron adelantar los reintentos: %s", adv_err)
-                if time.time() - self._last_done_purge >= _DONE_PURGE_INTERVAL:
-                    try:  # el trabajo ya salió: una falla de la purga no lo reintenta
-                        self._purge_done()
-                    except Exception as purge_err:
-                        logger.warning("Spooler: no se pudo purgar la memoria de completados: %s",
-                                       purge_err)
-                self._notify(self._on_success, "on_success", job_id, ticket, result, attempts + 1)
-            except PermanentJobError as e:
-                attempts += 1
-                with self._lock:
-                    self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
-                    self._conn.commit()
-                logger.error("Spooler: job %s FALLÓ sin reintento (error permanente): %s",
-                             job_id, e)
-                self._notify(self._on_failure, "on_failure", job_id, ticket, e, attempts, True)
-            except Exception as e:
-                attempts += 1
-                delay = self._backoff_delay(attempts)
-                status = 'pending' if attempts < self._max_attempts else 'failed'
-                with self._lock:
+                ticket = json.loads(payload)
+            except ValueError as e:
+                # Un JSON ilegible no se arregla reintentando.
+                raise PermanentJobError(f"payload guardado ilegible: {e}") from e
+            result = self._print_fn(ticket)
+            with self._lock:
+                self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
+                if self._explicit_job_id(ticket):
                     self._conn.execute(
-                        "UPDATE jobs SET attempts=?, next_attempt_at=?, last_error=?, "
-                        "status=?, updated_at=? WHERE job_id=?",
-                        (attempts, time.time() + delay, str(e)[:500],
-                         status, time.time(), job_id))
-                    self._conn.commit()
-                if status == 'failed':
-                    logger.error("Spooler: job %s FALLÓ tras %d intentos (dead-letter): %s",
-                                 job_id, attempts, e)
-                else:
-                    logger.warning("Spooler: job %s error (intento %d), reintenta en %.0fs: %s",
-                                   job_id, attempts, delay, e)
-                self._notify(self._on_failure, "on_failure", job_id, ticket, e, attempts,
-                             status == 'failed')
+                        "INSERT OR REPLACE INTO done_jobs (job_id, done_at) VALUES (?,?)",
+                        (job_id, time.time()))
+                self._conn.commit()
+                # Checkpoint PASSIVE (no bloquea lectores/escritores, aporta lo
+                # que puede): con synchronous=FULL cada commit ya es durable,
+                # esto es solo para no dejar el WAL creciendo indefinidamente
+                # con el volumen bajo de este spooler (issue #165, propuesta 2).
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except Exception:
+                    pass
+            logger.info("Spooler: job %s impreso OK", job_id)
+            try:  # el trabajo ya salió: esto no puede reintentarlo
+                self._advance_failed(printer_name)
+            except Exception as adv_err:
+                logger.warning("Spooler: no se pudieron adelantar los reintentos: %s", adv_err)
+            if time.time() - self._last_done_purge >= _DONE_PURGE_INTERVAL:
+                try:  # el trabajo ya salió: una falla de la purga no lo reintenta
+                    self._purge_done()
+                except Exception as purge_err:
+                    logger.warning("Spooler: no se pudo purgar la memoria de completados: %s",
+                                   purge_err)
+            self._notify(self._on_success, "on_success", job_id, ticket, result, attempts + 1)
+        except PermanentJobError as e:
+            attempts += 1
+            with self._lock:
+                self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
+                self._conn.commit()
+            logger.error("Spooler: job %s FALLÓ sin reintento (error permanente): %s",
+                         job_id, e)
+            self._notify(self._on_failure, "on_failure", job_id, ticket, e, attempts, True)
+        except Exception as e:
+            attempts += 1
+            delay = self._backoff_delay(attempts)
+            status = 'pending' if attempts < self._max_attempts else 'failed'
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE jobs SET attempts=?, next_attempt_at=?, last_error=?, "
+                    "status=?, updated_at=? WHERE job_id=?",
+                    (attempts, time.time() + delay, str(e)[:500],
+                     status, time.time(), job_id))
+                self._conn.commit()
+            if status == 'failed':
+                logger.error("Spooler: job %s FALLÓ tras %d intentos (dead-letter): %s",
+                             job_id, attempts, e)
+            else:
+                logger.warning("Spooler: job %s error (intento %d), reintenta en %.0fs: %s",
+                               job_id, attempts, delay, e)
+            self._notify(self._on_failure, "on_failure", job_id, ticket, e, attempts,
+                         status == 'failed')
 
     @staticmethod
     def _notify(callback, nombre, *args):
         """Llama a un callback opcional sin que pueda afectar al spooler.
 
-        Corre en el hilo del worker, así que un callback lento demoraría la
-        impresión: los que se pasan acá tienen que encolar y volver.
+        Corre en el hilo del carril de la impresora, así que un callback lento
+        demoraría sus impresiones: los que se pasan acá tienen que encolar y
+        volver. Puede llamarse a la vez desde carriles de impresoras distintas.
         """
         if callback is None:
             return
@@ -430,9 +522,10 @@ class DurablePrintSpooler:
         """Avisa periódicamente si hay trabajos estancados (worker ocioso).
 
         Se llama solo cuando `_claim_next()` no encontró nada para imprimir
-        AHORA: o la cola está vacía, o todo lo pendiente está esperando su
-        backoff. En el segundo caso, sin este log, una impresora caída mucho
-        tiempo es tan invisible como la pérdida original de la #165.
+        AHORA: la cola está vacía, todo lo pendiente está esperando su backoff,
+        o sus impresoras ya están imprimiendo. En el segundo caso, sin este log,
+        una impresora caída mucho tiempo es tan invisible como la pérdida
+        original de la #165.
         """
         now = time.time()
         if now - self._last_pending_log < self._PENDING_LOG_INTERVAL:
@@ -453,8 +546,13 @@ class DurablePrintSpooler:
             return self._conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE status='failed'").fetchone()[0]
 
+    def printing_count(self):
+        """Cuántas impresoras están imprimiendo un trabajo en este momento."""
+        with self._lock:
+            return len(self._en_vuelo)
+
     def stop(self, timeout=5.0):
-        """Cierre ordenado: para el worker, hace checkpoint y cierra la conexión.
+        """Cierre ordenado: para el despachador, hace checkpoint y cierra la conexión.
 
         Antes stop() solo señalizaba (el `os._exit()` del proceso servicio
         mataba todo sin tocar el spooler). Con PRAGMA synchronous=FULL el
@@ -462,18 +560,26 @@ class DurablePrintSpooler:
         dejar el WAL creciendo y conexiones sqlite a medio commit (issue #165,
         propuesta 3).
 
-        No toma trabajos nuevos y espera hasta `timeout` segundos al que se está
-        imprimiendo (#224). Si no termina, avisa y deja la conexión abierta: si
-        el trabajo termina después, todavía puede quedar registrado como impreso.
+        No toma trabajos nuevos y espera hasta `timeout` segundos (en total) a
+        los que se están imprimiendo, uno por impresora como mucho (#224). Si
+        alguno no termina, avisa y deja la conexión abierta: si el trabajo
+        termina después, todavía puede quedar registrado como impreso.
         """
+        limite = time.monotonic() + timeout
         self._stop.set()
         self._wake.set()
         if self._worker.is_alive():
             self._worker.join(timeout=timeout)
-        if self._worker.is_alive():
-            logger.warning("Spooler: el trabajo que se estaba imprimiendo no terminó en %.0f s; "
-                           "se cierra igual (si no llega a terminar, se reintenta al volver)",
-                           timeout)
+        with self._lock:
+            en_vuelo = [h for h in self._en_vuelo.values() if h is not None]
+        for hilo in en_vuelo:
+            if hilo is not threading.current_thread():
+                hilo.join(timeout=max(0.0, limite - time.monotonic()))
+        sin_terminar = sum(1 for h in en_vuelo if h.is_alive())
+        if self._worker.is_alive() or sin_terminar:
+            logger.warning("Spooler: lo que se estaba imprimiendo (%d trabajo/s) no terminó en "
+                           "%.0f s; se cierra igual (si no llega a terminar, se reintenta "
+                           "al volver)", max(sin_terminar, 1), timeout)
             return
         with self._lock:
             try:
