@@ -63,8 +63,20 @@ class FiscalberrySio:
         self.namespaces = namespaces
         self.on_message = on_message
         
+        # Timeout del handshake HTTP de engine.io. El default de la libreria es
+        # 5s, que no alcanza en redes lentas o con perdida de paquetes: en Windows
+        # el reintento de SYN sale a los ~3s y el siguiente a los ~9s, asi que un
+        # solo paquete perdido ya produce "ConnectTimeoutError (connect timeout=5)"
+        # aunque el navegador (con timeouts mucho mas largos) cargue paxapos.com.
+        # Configurable con [SERVIDOR] sio_request_timeout.
+        try:
+            request_timeout = float(Configberry().get("SERVIDOR", "sio_request_timeout", fallback=30))
+        except (TypeError, ValueError):
+            request_timeout = 30
+
         try:
             self.sio = socketio.Client(
+                request_timeout=request_timeout,
                 reconnection=True,
                 reconnection_attempts=0,
                 reconnection_delay=1,  # Reducido para reconexión más rápida
