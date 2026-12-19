@@ -193,17 +193,17 @@ sudo journalctl -u fiscalberry -n 50
 - El archivo de configuración se guarda en `~/.config/Fiscalberry/config.ini` del usuario que ejecuta el servicio
 - Si el servicio corre como root, el config estará en `/root/.config/Fiscalberry/config.ini`
 
-### Backend con CA privada (ej. dev2.paxapos.com)
+### Backend con CA privada
 
-Los entornos de desarrollo (como `dev2.paxapos.com`) usan una **CA propia** que no
+Algunos entornos de desarrollo usan una **CA propia** que no
 está en el almacén de confianza del sistema, así que la verificación TLS falla. En
 `[SERVIDOR]` del `config.ini`:
 
 ```ini
 [SERVIDOR]
-sio_host = https://dev2.paxapos.com
-; Opción A (recomendada): verificar contra la CA de PaxaPOS Dev
-ca_bundle = /opt/fiscalberry/paxapos-dev-ca.pem
+sio_host = https://servidor-de-pruebas.example.com
+; Opción A (recomendada): verificar contra la CA privada
+ca_bundle = /opt/fiscalberry/ca-privada.pem
 ; Opción B (solo dev): desactivar verificación TLS
 verify_ssl = false
 ```

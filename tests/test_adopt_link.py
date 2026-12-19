@@ -33,7 +33,7 @@ def test_rechaza_links_sin_uuid(url):
 @pytest.mark.parametrize("url", [
     "https://beta.paxapos.com/adopt/00000000-0000-4000-8000-000000000001",
     "https://paxapos.com/adopt/abc-123",
-    "https://dev2.paxapos.com/adopt/00000000-0000-4000-8000-000000000001/",
+    "https://servidor-de-pruebas.example.com/adopt/00000000-0000-4000-8000-000000000001/",
 ])
 def test_acepta_links_con_uuid(url):
     assert link_de_adopcion_valido(url) is True
