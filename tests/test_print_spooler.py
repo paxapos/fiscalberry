@@ -803,3 +803,53 @@ def test_fallidos_adelantados_salen_del_mas_viejo_al_mas_nuevo(db_path):
         assert log[3:] == ["d", "a", "b", "c"]
     finally:
         sp.stop()
+
+
+class _LockConGancho:
+    """Lock que corre `gancho` una vez, al soltarlo por primera vez este hilo."""
+
+    def __init__(self, lock, gancho):
+        self._lock = lock
+        self._gancho = gancho
+        self._hilo = threading.current_thread()
+
+    def __enter__(self):
+        self._lock.acquire()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+        if threading.current_thread() is self._hilo and self._gancho:
+            gancho, self._gancho = self._gancho, None
+            gancho()
+
+
+def test_reentrega_mientras_el_trabajo_termina_no_reimprime(db_path):
+    """El worker termina justo entre las consultas de la reentrega."""
+    printed = []
+    imprimiendo = threading.Event()
+    soltar = threading.Event()
+    terminado = threading.Event()
+
+    def print_fn(ticket):
+        printed.append(ticket)
+        imprimiendo.set()
+        soltar.wait(timeout=5.0)
+
+    sp = DurablePrintSpooler(print_fn, db_path=db_path, idle_wait=0.1,
+                             on_success=lambda *a: terminado.set())
+    try:
+        ticket = {"jobId": "job-r", "printerName": "printerA"}
+        sp.enqueue("job-r", ticket, "printerA")
+        assert imprimiendo.wait(timeout=5.0)
+
+        def terminar():
+            soltar.set()
+            assert terminado.wait(timeout=5.0)
+
+        sp._lock = _LockConGancho(sp._lock, terminar)
+        assert sp.enqueue("job-r", ticket, "printerA") is False
+        assert sp.pending_count() == 0
+        assert len(printed) == 1
+    finally:
+        soltar.set()
+        sp.stop()

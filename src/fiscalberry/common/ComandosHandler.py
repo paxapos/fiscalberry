@@ -8,7 +8,7 @@ import time
 import queue
 from fiscalberry.common.FiscalberryComandos import FiscalberryComandos
 from fiscalberry.common.Configberry import Configberry
-from fiscalberry.common.print_spooler import PermanentJobError
+from fiscalberry.common.print_spooler import PermanentJobError, compute_job_id
 from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.EscPComandos import EscPComandos
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
@@ -928,21 +928,6 @@ def _motivo_para_ignorar_hasta(hasta):
     return None
 
 
-def _compute_job_id(jsonTicket):
-    """job_id estable para dedup en el spooler.
-
-    Usa 'jobId' si viene en el ticket; si no, un sha1 del payload normalizado.
-    Mismo criterio conceptual que RabbitMQConsumer._on_message() para que un mismo
-    ticket no se imprima dos veces.
-    """
-    import hashlib
-    jid = jsonTicket.get("jobId")
-    if jid:
-        return str(jid)
-    payload = json.dumps(jsonTicket, ensure_ascii=False, sort_keys=True)
-    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
-
-
 class ComandosHandler:
     """Convierte un JSON a Comando Fiscal Para Cualquier tipo de Impresora fiscal"""
 
@@ -1040,7 +1025,7 @@ class ComandosHandler:
                 # "aceptado" de inmediato. La impresion real se hace con reintentos
                 # (tolera impresora caida / reinicios). Deduplica por job_id.
                 if not _is_sync_print_mode():
-                    job_id = _compute_job_id(jsonTicket)
+                    job_id = compute_job_id(jsonTicket)
                     spooler = get_print_spooler()
                     is_new = spooler.enqueue(job_id, jsonTicket, printer_name)
                     rta["rta"] = {
