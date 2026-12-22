@@ -7,7 +7,8 @@
 > - Compatibilidad **paho 1.x/2.x** vía `common/rabbitmq/mqtt_compat.py`.
 > - **TLS MQTT opt-in** (`[RabbitMq] use_tls`, puerto 8883/1883). Ver `mqtt_seguridad_tls.md`.
 > - **ErrorPublisher no bloqueante** (cola + worker de fondo, con saneo y rate-limit).
-> - **Circuit breaker** por impresora (`common/printer_circuit_breaker.py`).
+> - Una impresora caída se reintenta **por impresora**, no por ticket
+>   (`common/print_spooler.py`); el circuit breaker que había ya no existe.
 > - **Heartbeat** local opcional (`[Heartbeat] enabled`, `common/heartbeat.py`).
 > - Binding AMQP `pika` = **legacy opcional** (`[RabbitMq] create_amqp_binding`, default true),
 >   ejecutado fuera del callback MQTT. `pika` sigue como dependencia legacy hasta validar

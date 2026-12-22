@@ -316,6 +316,18 @@ adb logcat | grep -E "(python|fiscalberry|kivy)"
 
 - **Causa**: Nuevos permisos `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`
 - **Solución**: `permissions.py` detecta API level y solicita dinámicamente
+- **Diagnóstico**: el servicio no puede pedir el permiso. Si falta, o si el
+  Bluetooth está apagado, `bluetooth_printer.py` lo informa como problema de
+  esa impresora con su propio mensaje en pantalla
+  (`printer_health.SIN_PERMISO_BLUETOOTH`, `BLUETOOTH_APAGADO`).
+
+### 3b. Impresora Bluetooth que deja de recibir
+
+- **Causa**: Android no le pone tiempo límite a un `BluetoothSocket`; una
+  impresora sin papel puede frenar el envío para siempre, sin error
+- **Solución**: la conexión y cada tanda de 4 KB tienen un plazo (el `timeout`
+  de la impresora en el `config.ini`, 10 s si no se indica y nunca menos de
+  5 s). Si se vence se corta la conexión y el spooler reintenta el ticket
 
 ### 4. Kivy crash con Python 3.12
 
