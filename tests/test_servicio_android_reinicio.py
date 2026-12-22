@@ -1,39 +1,44 @@
 # coding=utf-8
 """
-El servicio de Android cuando Android lo vuelve a levantar por su cuenta.
+El servicio de Android cuando Android lo vuelve a levantar por su cuenta, y la
+notificación con la que corre.
 
 El servicio de impresión es "sticky": si su proceso muere (falta de memoria, un
-error), Android lo reinicia solo, sin que nadie abra la app. Ese reinicio tenía
-dos problemas en FiscalberryService.java:
+error), Android lo reinicia solo, sin que nadie abra la app. De ese reinicio se
+ocupa FiscalberryService.java:
 
 1. python-for-android lo arranca igual que cuando lo inicia la app. En un
    equipo sin vincular el servicio quedaba entonces "esperando la vinculación"
    para siempre, con su notificación fija: justo lo que se evita al prender el
-   equipo (ver test_servicio_android_arranque.py). Ahora un reinicio de Android
-   se marca como iniciado por el sistema.
+   equipo (ver test_servicio_android_arranque.py). Un reinicio de Android se
+   marca como iniciado por el sistema.
 
 2. Desde Android 12 una app en segundo plano no puede pasar un servicio a
    primer plano, salvo que el usuario le haya dado "sin restricciones de
    batería". Sin ese permiso, el reinicio terminaba en una excepción sin
    atender: la app se cerraba con error, Android reintentaba y se volvía a
-   cerrar. Ahora el servicio se detiene sin error y no arranca Python: vuelve a
-   imprimir cuando alguien abre la app.
+   cerrar. El servicio se detiene sin error y no arranca Python. Pero no en
+   silencio: muestra "Fiscalberry no está imprimiendo. Tocá para abrir." y deja
+   anotado el rechazo, para que la app pueda explicar qué pasó.
 
-Es Java: se prueba compilando la clase real contra dobles de Android y de
-python-for-android (tests/android_java). Sin JDK estos tests se saltean.
+Y de la notificación del servicio: la arma Java desde el primer momento, por
+el canal de Fiscalberry y de manera que tocarla abra la app. Antes aparecía
+primero la de relleno de python-for-android (vacía cuando lo reinicia Android)
+y Python la reemplazaba después; en Android 7 ni siquiera la reemplazaba.
+
+Es Java: se prueba con las clases reales contra dobles de Android y de
+python-for-android (ver soporte_java_android.py). Sin JDK estos tests se saltean.
 """
 
 import os
 import re
-import shutil
-import subprocess
+import time
 
 import pytest
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FUENTES_ANDROID = os.path.join(RAIZ, "android_src", "com", "paxapos", "fiscalberry")
-DOBLES = os.path.join(RAIZ, "tests", "android_java")
-SERVICIO_PY = os.path.join(RAIZ, "src", "fiscalberry", "android", "app", "service.py")
+import soporte_java_android as soporte
+
+SERVICIO_PY = os.path.join(soporte.RAIZ, "src", "fiscalberry", "android", "app", "service.py")
 
 
 def _iniciado_por_el_sistema():
@@ -45,57 +50,167 @@ def _iniciado_por_el_sistema():
         return re.search(r'^INICIADO_POR_EL_SISTEMA = "([^"]+)"$', fuente.read(), re.M).group(1)
 
 
-JDK = shutil.which("javac") and shutil.which("java")
-pytestmark = pytest.mark.skipif(not JDK, reason="hace falta un JDK (javac y java)")
+pytestmark = pytest.mark.skipif(not soporte.JDK, reason="hace falta un JDK (javac y java)")
 
 
-@pytest.fixture(scope="module")
-def clases(tmp_path_factory):
-    """Compila el servicio real (y el candado que usa) contra los dobles."""
-    salida = tmp_path_factory.mktemp("clases")
-    fuentes = [os.path.join(FUENTES_ANDROID, "FiscalberryService.java"),
-               os.path.join(FUENTES_ANDROID, "Desempaquetado.java")]
-    for carpeta, _, archivos in os.walk(DOBLES):
-        fuentes += [os.path.join(carpeta, a) for a in archivos if a.endswith(".java")]
-    resultado = subprocess.run(["javac", "-nowarn", "-d", str(salida)] + fuentes,
-                               capture_output=True, text=True)
-    assert resultado.returncode == 0, resultado.stderr
-    return str(salida)
+@pytest.fixture
+def equipo(tmp_path):
+    return soporte.Equipo(tmp_path)
 
 
-def _servicio(clases, carpeta, caso):
-    """Lo que hizo el servicio, en orden (la lista que imprime PruebaServicio)."""
-    resultado = subprocess.run(
-        ["java", "-cp", clases, "com.paxapos.fiscalberry.PruebaServicio", str(carpeta), caso],
-        capture_output=True, text=True, timeout=120)
-    assert resultado.returncode == 0, resultado.stderr
-    return resultado.stdout.split()
+def _servicio(equipo, caso, api=36):
+    """Lo que hizo el servicio, en orden (lo que imprime PruebaServicio)."""
+    return soporte.correr("PruebaServicio", equipo.archivos, api, caso)
 
 
-def test_iniciado_por_la_app_arranca_como_siempre(clases, tmp_path):
-    pasos = _servicio(clases, tmp_path, "app")
+def _primer_plano(pasos):
+    return [paso for paso in pasos if paso.startswith("primer plano")]
+
+
+def _avisos(pasos):
+    return [paso for paso in pasos if paso.startswith("notificacion id=")]
+
+
+# ---------------------------------------------------------------------------
+# Arranque y reinicio
+# ---------------------------------------------------------------------------
+
+def test_iniciado_por_la_app_arranca_como_siempre(equipo):
+    pasos = _servicio(equipo, "app")
 
     assert "argumento=" in pasos
-    assert "primer" in pasos and "python" in pasos      # "primer plano"
+    assert len(_primer_plano(pasos)) == 1 and "python" in pasos
     assert "stopSelf" not in pasos
 
 
-def test_un_reinicio_de_android_cuenta_como_iniciado_por_el_sistema(clases, tmp_path):
-    pasos = _servicio(clases, tmp_path, "reinicio")
+def test_un_reinicio_de_android_cuenta_como_iniciado_por_el_sistema(equipo):
+    pasos = _servicio(equipo, "reinicio")
 
     assert "argumento=" + _iniciado_por_el_sistema() in pasos
     assert "python" in pasos
 
 
-def test_si_android_no_lo_deja_pasar_a_primer_plano_se_detiene_sin_error(clases, tmp_path):
+def test_la_palabra_del_arranque_del_sistema_es_la_misma_que_en_python():
+    """El servicio y el receptor de arranque la toman de un solo lugar."""
+    assert ('INICIADO_POR_EL_SISTEMA = "%s"' % _iniciado_por_el_sistema()
+            in soporte.fuente("Arranque.java"))
+    for archivo in ("FiscalberryService.java", "BootReceiver.java", "Vigia.java"):
+        assert '"%s"' % _iniciado_por_el_sistema() not in soporte.fuente(archivo), archivo
+
+
+# ---------------------------------------------------------------------------
+# La notificación del servicio
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("caso", ["app", "reinicio"])
+def test_la_notificacion_del_servicio_es_la_de_fiscalberry_desde_el_arranque(equipo, caso):
+    """Nunca la de relleno de python-for-android."""
+    pasos = _servicio(equipo, caso)
+
+    notificacion, = _primer_plano(pasos)
+    # El canal y el número que usa Python para cambiarle el texto después.
+    assert "id=1 canal=fiscalberry_service " in notificacion
+    assert "fija=true" in notificacion and "icono=true" in notificacion
+    assert "texto=Fiscalberry / " in notificacion
+    assert "python-for-android" not in notificacion
+
+
+def test_tocar_la_notificacion_abre_la_app(equipo):
+    """Con la pantalla de inicio del paquete: si la app ya está abierta la trae
+    al frente en vez de arrancarla de nuevo."""
+    notificacion, = _primer_plano(_servicio(equipo, "app"))
+
+    assert "abre=com.paxapos.fiscalberry" in notificacion
+    assert "inmutable=true" in notificacion, "Android 12+ exige declararlo"
+
+
+def test_el_canal_del_servicio_es_silencioso(equipo):
+    """Es una notificación fija: no tiene que sonar ni asomarse."""
+    pasos = _servicio(equipo, "app")
+
+    assert "canal fiscalberry_service importancia=2" in pasos
+    assert pasos.index("canal fiscalberry_service importancia=2") < pasos.index(
+        _primer_plano(pasos)[0])
+
+
+def test_se_borra_el_canal_de_relleno_que_dejaban_las_versiones_anteriores(equipo):
+    """Quedaba en los ajustes de notificaciones de la app como "Background
+    Service1", al lado del de Fiscalberry."""
+    assert "canal borrado org.kivy.p4a1" in _servicio(equipo, "app")
+
+
+@pytest.mark.parametrize("api", [24, 25])
+def test_en_android_7_la_notificacion_no_usa_canales(equipo, api):
+    """Los canales son de Android 8. En 7 va con prioridad baja, que es lo que
+    hace las veces de canal silencioso."""
+    pasos = _servicio(equipo, "app", api=api)
+
+    notificacion, = _primer_plano(pasos)
+    assert "id=1 canal=null prioridad=-1 " in notificacion
+    assert not any(paso.startswith("canal") for paso in pasos)
+    assert "python" in pasos
+
+
+# ---------------------------------------------------------------------------
+# Android no lo deja pasar a primer plano
+# ---------------------------------------------------------------------------
+
+def test_si_android_no_lo_deja_pasar_a_primer_plano_se_detiene_sin_error(equipo):
     """El proceso de prueba termina bien (código 0): la excepción no se escapa."""
-    pasos = _servicio(clases, tmp_path, "reinicio-denegado")
+    pasos = _servicio(equipo, "reinicio-denegado")
 
     assert "stopSelf" in pasos
-    assert "primer" not in pasos
+    assert _primer_plano(pasos) == []
+    assert "python" not in pasos
 
 
-def test_el_servicio_y_el_receptor_usan_la_misma_palabra_que_python():
-    for archivo in ("FiscalberryService.java", "BootReceiver.java"):
-        with open(os.path.join(FUENTES_ANDROID, archivo), encoding="utf-8") as fuente:
-            assert '"%s"' % _iniciado_por_el_sistema() in fuente.read(), archivo
+def test_si_android_no_lo_deja_avisa_que_no_esta_imprimiendo(equipo):
+    equipo.vincular()
+
+    pasos = _servicio(equipo, "reinicio-denegado")
+
+    aviso, = _avisos(pasos)
+    assert "id=2 canal=fiscalberry_avisos " in aviso
+    assert "texto=Fiscalberry no está imprimiendo / Tocá para abrir." in aviso
+    assert "abre=com.paxapos.fiscalberry" in aviso
+    assert "stopSelf" in pasos
+
+
+def test_si_android_no_lo_deja_queda_anotado_al_lado_del_estado(equipo):
+    equipo.vincular()
+    antes = time.time()
+
+    _servicio(equipo, "reinicio-denegado")
+
+    rechazo = equipo.rechazo()
+    assert rechazo["origen"] == "servicio"
+    assert antes - 1 <= rechazo["ts"] <= time.time() + 1
+    assert "not allowed" in rechazo["motivo"]
+
+
+def test_en_un_equipo_sin_vincular_el_rechazo_no_avisa_nada(equipo):
+    """No se esperaba que imprimiera."""
+    pasos = _servicio(equipo, "reinicio-denegado")
+
+    assert _avisos(pasos) == []
+    assert equipo.rechazo() is None
+    assert "stopSelf" in pasos
+
+
+@pytest.mark.parametrize("api", [24, 25])
+def test_en_android_7_el_aviso_tampoco_usa_canales(equipo, api):
+    equipo.vincular()
+
+    pasos = _servicio(equipo, "reinicio-denegado", api=api)
+
+    aviso, = _avisos(pasos)
+    assert "id=2 canal=null prioridad=1 " in aviso
+    assert not any(paso.startswith("canal") for paso in pasos)
+
+
+def test_cuando_arranca_bien_no_queda_un_rechazo_nuevo(equipo):
+    equipo.vincular()
+
+    _servicio(equipo, "reinicio")
+
+    assert equipo.rechazo() is None

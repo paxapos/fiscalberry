@@ -10,6 +10,10 @@ necesita una app publicada en Play con target API 36:
    prender el equipo y después de cada actualización. La plantilla de p4a no
    tiene dónde declarar un <receiver>, así que se inserta acá.
 
+   Y el vigía (Vigia.java): el trabajo periódico que vuelve a iniciar el
+   servicio si dejó de correr. Es un <service> que solo Android puede usar
+   (android.permission.BIND_JOB_SERVICE); no agrega ningún permiso a la app.
+
 2. android:enableOnBackInvokedCallback="false": con target 36, Android 16 deja
    de entregarle a la app el botón/gesto "atrás" salvo que la app use la API
    nueva (OnBackInvokedCallback). SDL2 —sobre el que corre Kivy— no la usa: sin
@@ -51,6 +55,12 @@ ACCIONES_ARRANQUE = (
     "android.intent.action.MY_PACKAGE_REPLACED",
 )
 TIPO_SERVICIO = "connectedDevice"
+VIGIA = "com.paxapos.fiscalberry.Vigia"
+# El vigía reconoce al servicio por su proceso (Vigia.java). El nombre lo arma
+# p4a a partir de `services =` del spec.
+PROCESO_DEL_SERVICIO = ":service_fiscalberryservice"
+# Android no programa un trabajo cuyo servicio no exija este permiso.
+PERMISO_DE_TRABAJOS = "android.permission.BIND_JOB_SERVICE"
 
 # Permisos que NO pueden estar en el build de Play, con el motivo.
 PERMISOS_PROHIBIDOS = {
@@ -128,14 +138,22 @@ RECEIVER_XML = """
     "\n".join('                <action android:name="%s" />' % a for a in ACCIONES_ARRANQUE),
 )
 
+VIGIA_XML = """
+        <!-- Vuelve a iniciar el servicio de impresión si dejó de correr
+             (android_src, Vigia.java). Solo Android puede usarlo. -->
+        <service android:name="%s"
+                 android:permission="%s"
+                 android:exported="false" />
+""" % (VIGIA, PERMISO_DE_TRABAJOS)
+
 
 # ---------------------------------------------------------------------------
 # Texto → texto
 # ---------------------------------------------------------------------------
 
 def parchear_manifest_play(contenido):
-    """Devuelve el manifest con el receptor de arranque, el opt-out de "atrás"
-    y las reglas de copia de datos.
+    """Devuelve el manifest con el receptor de arranque, el vigía, el opt-out
+    de "atrás" y las reglas de copia de datos.
 
     Idempotente: aplicarlo dos veces da lo mismo que aplicarlo una.
     """
@@ -148,11 +166,13 @@ def parchear_manifest_play(contenido):
         if not n:
             raise ValueError("el manifest no tiene <application>")
 
-    if BOOT_RECEIVER not in contenido:
+    for clase, declaracion in ((BOOT_RECEIVER, RECEIVER_XML), (VIGIA, VIGIA_XML)):
+        if clase in contenido:
+            continue
         pos = contenido.rfind("</application>")
         if pos < 0:
             raise ValueError("el manifest no tiene </application>")
-        contenido = contenido[:pos] + RECEIVER_XML.lstrip("\n") + "    " + contenido[pos:]
+        contenido = contenido[:pos] + declaracion.lstrip("\n") + "    " + contenido[pos:]
 
     return contenido
 
@@ -248,6 +268,11 @@ def problemas_del_manifest(contenido):
             problemas.append(
                 "el servicio %s tiene foregroundServiceType=%r y debe ser %r"
                 % (servicio.get(A + "name"), tipo, TIPO_SERVICIO))
+        proceso = servicio.get(A + "process")
+        if proceso != PROCESO_DEL_SERVICIO:
+            problemas.append(
+                "el servicio %s corre en el proceso %r y el vigía lo busca en %r"
+                % (servicio.get(A + "name"), proceso, PROCESO_DEL_SERVICIO))
 
     # --- receptor de arranque ------------------------------------------------
     receptores = [r for r in app.findall("receiver") if r.get(A + "name") == BOOT_RECEIVER]
@@ -261,6 +286,19 @@ def problemas_del_manifest(contenido):
         for accion in ACCIONES_ARRANQUE:
             if accion not in acciones:
                 problemas.append("el <receiver> no escucha %s" % accion.split(".")[-1])
+
+    # --- vigía del servicio --------------------------------------------------
+    vigias = [v for v in app.findall("service") if v.get(A + "name") == VIGIA]
+    if len(vigias) != 1:
+        problemas.append("tiene que haber exactamente un <service> %s (hay %d)"
+                         % (VIGIA, len(vigias)))
+    for vigia in vigias:
+        if vigia.get(A + "permission") != PERMISO_DE_TRABAJOS:
+            problemas.append("el <service> del vigía necesita android:permission=\"%s\": "
+                             "sin él Android no lo programa" % PERMISO_DE_TRABAJOS)
+        if vigia.get(A + "exported") != "false":
+            problemas.append("el <service> del vigía no puede estar exportado "
+                             '(android:exported="false")')
 
     return problemas
 

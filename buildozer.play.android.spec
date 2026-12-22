@@ -66,7 +66,9 @@ services = fiscalberryservice:fiscalberry/android/app/service.py:foreground:stic
 # actualización). Ver android_src/.
 android.service_class_name = com.paxapos.fiscalberry.FiscalberryService
 
-# Java propio: FiscalberryService y BootReceiver.
+# Java propio: el servicio (FiscalberryService), el arranque al prender el
+# equipo (BootReceiver) y el vigía que lo vuelve a iniciar si deja de correr
+# (Vigia). Los dos últimos los declara play_manifest_hook.py en el manifest.
 android.add_src = android_src
 
 # Permisos. Respecto del APK de GitHub Releases NO están:

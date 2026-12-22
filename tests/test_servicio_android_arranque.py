@@ -175,13 +175,14 @@ def test_al_terminar_siempre_suelta_la_cpu_y_el_wifi(servicio):
     assert servicio["pasos"][-1] == "soltar"
 
 
-def test_el_receptor_de_arranque_avisa_que_lo_inicio_el_sistema():
-    """BootReceiver.java y el servicio tienen que usar la misma palabra."""
+def test_el_arranque_del_sistema_usa_la_misma_palabra_que_el_servicio():
+    """Arranque.java (lo usan el receptor de arranque y el vigía) y el servicio
+    tienen que usar la misma palabra."""
     import os
 
     raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(raiz, "android_src", "com", "paxapos", "fiscalberry",
-                           "BootReceiver.java"), encoding="utf-8") as fuente:
+                           "Arranque.java"), encoding="utf-8") as fuente:
         java = fuente.read()
 
     assert '"%s"' % service.INICIADO_POR_EL_SISTEMA in java

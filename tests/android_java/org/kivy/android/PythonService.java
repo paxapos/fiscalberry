@@ -1,44 +1,30 @@
 package org.kivy.android;
 
+import android.Simulador;
+import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 
-import java.io.File;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-
 /**
  * Doble de prueba del servicio de python-for-android (v2026.05.09): los mismos
  * pasos que da el de verdad en onStartCommand(), sin Android. En vez de
- * arrancar Python o mostrar la notificación, anota lo que pasa en `diario`.
+ * arrancar Python, anota lo que pasa en el diario del Simulador.
  */
-public class PythonService extends Context implements Runnable {
-
-    public static File carpeta = new File(".");
-    public static final List<String> diario =
-            Collections.synchronizedList(new ArrayList<String>());
-    /** Android 12+: una app en segundo plano no puede pasar a primer plano. */
-    public static boolean androidNoDejaPasarAPrimerPlano = false;
+public class PythonService extends Service implements Runnable {
 
     protected Thread pythonThread;
 
-    public PythonService() {
-        super(carpeta);
-    }
-
-    public Context getApplicationContext() {
-        return this;
-    }
-
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (pythonThread != null) {
+            return 1;       // "service exists, do not start again"
+        }
         // intent is null if OS restarts a STICKY service
         if (intent == null) {
             intent = getThisDefaultIntent(getApplicationContext(), "");
         }
         Bundle extras = intent.getExtras();
-        diario.add("argumento=" + extras.getString("pythonServiceArgument"));
+        Simulador.diario.add("argumento=" + extras.getString("pythonServiceArgument"));
         pythonThread = new Thread(this);
         pythonThread.start();
         doStartForeground(extras);
@@ -49,18 +35,10 @@ public class PythonService extends Context implements Runnable {
         return null;
     }
 
+    /** La notificación de relleno de python-for-android (canal "org.kivy.p4a1"). */
     protected void doStartForeground(Bundle extras) {
-        if (androidNoDejaPasarAPrimerPlano) {
-            // android.app.ForegroundServiceStartNotAllowedException es una
-            // IllegalStateException.
-            throw new IllegalStateException(
-                    "Service.startForeground() not allowed due to mAllowStartForeground false");
-        }
-        diario.add("primer plano");
-    }
-
-    public void stopSelf() {
-        diario.add("stopSelf");
+        Simulador.exigirPrimerPlano("Service.startForeground()");
+        Simulador.diario.add("primer plano con la notificación de python-for-android");
     }
 
     public void esperarAPython() throws InterruptedException {
@@ -71,6 +49,6 @@ public class PythonService extends Context implements Runnable {
 
     @Override
     public void run() {
-        diario.add("python");
+        Simulador.diario.add("python");
     }
 }

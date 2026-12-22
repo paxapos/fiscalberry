@@ -106,6 +106,83 @@ def test_se_agrega_el_receptor_de_arranque(hook):
     }
 
 
+def _vigia(xml):
+    return [s for s in _application(xml).findall("service")
+            if s.get(A + "name") == "com.paxapos.fiscalberry.Vigia"]
+
+
+def test_se_declara_el_vigia_del_servicio(hook):
+    """Sin declararlo Android no deja programar el trabajo que vuelve a iniciar
+    el servicio de impresión cuando deja de correr (android_src/.../Vigia.java)."""
+    vigia, = _vigia(hook.parchear_manifest_play(MANIFEST_P4A))
+
+    # Android exige este permiso en el servicio de un trabajo programado...
+    assert vigia.get(A + "permission") == "android.permission.BIND_JOB_SERVICE"
+    # ...y solo Android tiene que poder usarlo.
+    assert vigia.get(A + "exported") == "false"
+    # En el proceso principal: no arrastra a Python ni al servicio de impresión.
+    assert vigia.get(A + "process") is None
+
+
+def test_el_vigia_no_agrega_ningun_permiso(hook):
+    """BIND_JOB_SERVICE lo tiene Android, no la app: no va en <uses-permission>.
+    Que el trabajo siga programado al reiniciar usa RECEIVE_BOOT_COMPLETED, que
+    ya estaba."""
+    def permisos(xml):
+        return sorted(p.get(A + "name") for p in ET.fromstring(xml).findall("uses-permission"))
+
+    assert permisos(hook.parchear_manifest_play(MANIFEST_P4A)) == permisos(MANIFEST_P4A)
+
+
+def test_un_vigia_sin_el_permiso_de_trabajos_frena_el_build(hook):
+    """Android lo rechaza recién al programarlo, en el equipo: schedule() falla
+    y el servicio queda sin vigía sin que nadie se entere."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    sin_permiso = listo.replace(
+        ' android:permission="android.permission.BIND_JOB_SERVICE"', "")
+    assert sin_permiso != listo
+
+    problemas = hook.problemas_del_manifest(sin_permiso)
+
+    assert len(problemas) == 1 and "BIND_JOB_SERVICE" in problemas[0]
+
+
+def test_un_vigia_exportado_frena_el_build(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    declaracion = hook.VIGIA_XML.lstrip("\n")
+    exportado = listo.replace(declaracion, declaracion.replace(
+        'android:exported="false"', 'android:exported="true"'))
+    assert exportado != listo
+
+    problemas = hook.problemas_del_manifest(exportado)
+
+    assert len(problemas) == 1 and "exportado" in problemas[0]
+
+
+def test_el_servicio_tiene_que_correr_en_el_proceso_que_busca_el_vigia(hook):
+    """El vigía reconoce al servicio por el nombre de su proceso. El nombre lo
+    pone python-for-android: si lo cambia, hay que enterarse al compilar."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    assert hook.problemas_del_manifest(listo) == []
+    en_otro_proceso = listo.replace('android:process=":service_fiscalberryservice"',
+                                    'android:process=":pythonservice"')
+    assert en_otro_proceso != listo
+
+    problemas = hook.problemas_del_manifest(en_otro_proceso)
+
+    assert len(problemas) == 1 and ":service_fiscalberryservice" in problemas[0]
+
+
+def test_sin_el_vigia_no_pasa_el_control(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    sin_vigia = listo.replace(hook.VIGIA_XML.lstrip("\n"), "")
+    assert sin_vigia != listo
+
+    problemas = hook.problemas_del_manifest(sin_vigia)
+
+    assert len(problemas) == 1 and "Vigia" in problemas[0]
+
+
 def test_el_boton_atras_le_sigue_llegando_a_la_app(hook):
     """Con target 36, sin este atributo Android 16 no le avisa "atrás" a SDL/Kivy."""
     app = _application(hook.parchear_manifest_play(MANIFEST_P4A))
@@ -121,7 +198,8 @@ def test_no_se_toca_nada_de_lo_que_ya_estaba(hook):
         app = raiz.find("application")
         return (
             sorted(p.get(A + "name") for p in raiz.findall("uses-permission")),
-            [(e.tag, e.get(A + "name")) for e in app if e.tag != "receiver"],
+            [(e.tag, e.get(A + "name")) for e in app
+             if e.tag != "receiver" and not e.get(A + "name").endswith(".Vigia")],
             {k: v for k, v in app.attrib.items()
              if not k.endswith(("enableOnBackInvokedCallback", "dataExtractionRules"))},
             raiz.find("uses-sdk").attrib,
@@ -142,6 +220,7 @@ def test_el_manifest_sin_adaptar_no_pasa_el_control(hook):
     problemas = hook.problemas_del_manifest(MANIFEST_P4A)
 
     assert any("BootReceiver" in p for p in problemas)
+    assert any("Vigia" in p for p in problemas)
     assert any("enableOnBackInvokedCallback" in p for p in problemas)
 
 
@@ -267,6 +346,7 @@ def test_el_hook_deja_el_manifest_del_dist_listo(hook, dist):
 
     assert hook.problemas_del_manifest(manifest.read_text(encoding="utf-8")) == []
     assert manifest.read_text(encoding="utf-8").count("BootReceiver") == 1
+    assert manifest.read_text(encoding="utf-8").count("fiscalberry.Vigia") == 1
     # Lo que ya hacía manifest_hook.py: el target real del dist.
     assert (carpeta / "project.properties").read_text(encoding="utf-8").strip() == "target=android-36"
 
@@ -394,13 +474,14 @@ def test_el_spec_de_play_usa_este_hook_y_las_clases_java(hook):
     carpeta_java = os.path.join(RAIZ, app["android.add_src"])
     paquete = hook.BOOT_RECEIVER.rsplit(".", 1)[0].replace(".", os.sep)
     assert os.path.isfile(os.path.join(carpeta_java, paquete, "BootReceiver.java"))
+    assert os.path.isfile(os.path.join(carpeta_java, hook.VIGIA.replace(".", os.sep) + ".java"))
 
     clase_servicio = app["android.service_class_name"]
     assert os.path.isfile(os.path.join(carpeta_java, clase_servicio.replace(".", os.sep) + ".java"))
-    # El receptor arranca el servicio con la clase que p4a genera a partir de
-    # `services =`: Service + nombre capitalizado.
+    # El receptor y el vigía arrancan el servicio (Arranque.java) con la clase
+    # que p4a genera a partir de `services =`: Service + nombre capitalizado.
     nombre_servicio = app["services"].split(":")[0]
-    fuente = open(os.path.join(carpeta_java, paquete, "BootReceiver.java"), encoding="utf-8").read()
+    fuente = open(os.path.join(carpeta_java, paquete, "Arranque.java"), encoding="utf-8").read()
     assert "Service" + nombre_servicio.capitalize() + ".getDefaultIntent(" in fuente
 
 
