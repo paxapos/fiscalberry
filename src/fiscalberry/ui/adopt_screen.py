@@ -100,6 +100,9 @@ class AdoptScreen(Screen):
     registrando = BooleanProperty(False)
     is_monitoring = BooleanProperty(False)
     platform_name = StringProperty("Android" if IS_ANDROID else "Desktop")
+    # True en pantallas angostas (teléfonos): el layout pasa a una sola columna.
+    # La calcula main.kv a partir del ancho.
+    angosta = BooleanProperty(False)
     
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
