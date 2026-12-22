@@ -183,6 +183,8 @@ class ErrorPublisher:
                     client_id=f"fiscalberry-errors-{self.tenant}-{self.uuid}",
                     clean_session=True,  # Para errores no necesitamos sesión persistente
                     protocol=mqtt.MQTTv311,
+                    # Acá sí reconecta paho: nadie necesita adelantar este reintento.
+                    reconnect_on_failure=True,
                 )
                 
                 # Configurar credenciales

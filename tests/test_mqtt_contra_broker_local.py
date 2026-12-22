@@ -1,0 +1,431 @@
+# coding=utf-8
+"""
+MQTT de punta a punta con paho de verdad contra un broker mínimo en localhost.
+
+Los tests con cliente falso fijan la lógica; estos fijan lo que solo se ve en
+el cable: qué manda el equipo al conectar, cuándo sale el PUBACK y qué pasa
+con la conexión cuando un trabajo no se pudo guardar o el broker corta.
+
+El broker de acá habla lo justo de MQTT 3.1.1: CONNECT/CONNACK,
+SUBSCRIBE/SUBACK, PUBLISH/PUBACK, PINGREQ y DISCONNECT.
+"""
+
+import json
+import socket
+import threading
+import time
+
+import pytest
+
+pytest.importorskip("paho")
+
+from fiscalberry.common.rabbitmq import consumer as consumer_mod
+from fiscalberry.common.rabbitmq import mqtt_compat
+from fiscalberry.common.rabbitmq import process_handler as ph
+from fiscalberry.common.rabbitmq.process_handler import RabbitMQProcessHandler
+
+UUID = "uuid-del-equipo"
+
+
+def _largo_variable(n):
+    salida = bytearray()
+    while True:
+        byte, n = n % 128, n // 128
+        salida.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(salida)
+
+
+class Conexion:
+    """Lo que el broker vio de una conexión del equipo."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.client_id = None
+        self.clean_session = None
+        self.keepalive = None
+        self.suscripciones = []
+        self.pubacks = []
+        self.disconnect_limpio = False
+        self.suscripta = threading.Event()
+        self.cerrada = threading.Event()
+
+    def publicar(self, payload, mid, topic=UUID, dup=False):
+        """PUBLISH QoS 1 hacia el equipo."""
+        if not isinstance(payload, bytes):
+            payload = json.dumps(payload).encode("utf-8")
+        cabecera = 0x32 | (0x08 if dup else 0)
+        resto = len(topic).to_bytes(2, "big") + topic.encode() + mid.to_bytes(2, "big") + payload
+        self.sock.sendall(bytes([cabecera]) + _largo_variable(len(resto)) + resto)
+
+    def tirar(self):
+        """Corta sin avisar, como un broker que se reinicia."""
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class BrokerFalso:
+    def __init__(self):
+        self.connack_rc = 0
+        self.conexiones = []
+        self._servidor = socket.socket()
+        self._servidor.bind(("127.0.0.1", 0))
+        self._servidor.listen(8)
+        self.port = self._servidor.getsockname()[1]
+        threading.Thread(target=self._aceptar, daemon=True).start()
+
+    def cerrar(self):
+        self._servidor.close()
+        for con in self.conexiones:
+            con.tirar()
+
+    def esperar_conexion(self, numero, plazo=5.0):
+        """La conexión número `numero` (desde 1), ya suscripta si el broker acepta."""
+        vence = time.monotonic() + plazo
+        while time.monotonic() < vence:
+            if len(self.conexiones) >= numero:
+                con = self.conexiones[numero - 1]
+                if self.connack_rc or con.suscripta.wait(max(0.0, vence - time.monotonic())):
+                    return con
+            time.sleep(0.01)
+        raise AssertionError(
+            f"el equipo no llegó a la conexión {numero} (hubo {len(self.conexiones)})")
+
+    def _aceptar(self):
+        while True:
+            try:
+                sock, _ = self._servidor.accept()
+            except OSError:
+                return
+            con = Conexion(sock)
+            self.conexiones.append(con)
+            threading.Thread(target=self._atender, args=(con,), daemon=True).start()
+
+    @staticmethod
+    def _leer(sock, n):
+        datos = b""
+        while len(datos) < n:
+            parte = sock.recv(n - len(datos))
+            if not parte:
+                return None
+            datos += parte
+        return datos
+
+    def _leer_paquete(self, sock):
+        cabecera = self._leer(sock, 1)
+        if not cabecera:
+            return None, None
+        largo, factor = 0, 1
+        while True:
+            byte = self._leer(sock, 1)
+            if not byte:
+                return None, None
+            largo += (byte[0] & 0x7F) * factor
+            factor *= 128
+            if not byte[0] & 0x80:
+                break
+        cuerpo = self._leer(sock, largo) if largo else b""
+        return cabecera[0] >> 4, cuerpo
+
+    def _atender(self, con):
+        try:
+            while True:
+                tipo, cuerpo = self._leer_paquete(con.sock)
+                if tipo is None:
+                    break
+                if tipo == 1:      # CONNECT
+                    i = 2 + int.from_bytes(cuerpo[0:2], "big")
+                    flags = cuerpo[i + 1]
+                    con.keepalive = int.from_bytes(cuerpo[i + 2:i + 4], "big")
+                    largo_id = int.from_bytes(cuerpo[i + 4:i + 6], "big")
+                    con.client_id = cuerpo[i + 6:i + 6 + largo_id].decode()
+                    con.clean_session = bool(flags & 0x02)
+                    con.sock.sendall(bytes([0x20, 0x02, 0x00, self.connack_rc]))
+                    if self.connack_rc:
+                        break
+                elif tipo == 8:    # SUBSCRIBE
+                    largo_topic = int.from_bytes(cuerpo[2:4], "big")
+                    topic = cuerpo[4:4 + largo_topic].decode()
+                    qos = cuerpo[4 + largo_topic]
+                    con.suscripciones.append((topic, qos))
+                    con.sock.sendall(bytes([0x90, 0x03]) + cuerpo[0:2] + bytes([qos]))
+                    con.suscripta.set()
+                elif tipo == 4:    # PUBACK
+                    con.pubacks.append(int.from_bytes(cuerpo[0:2], "big"))
+                elif tipo == 12:   # PINGREQ
+                    con.sock.sendall(b"\xd0\x00")
+                elif tipo == 14:   # DISCONNECT
+                    con.disconnect_limpio = True
+                    break
+        except OSError:
+            pass
+        finally:
+            try:
+                con.sock.close()
+            except OSError:
+                pass
+            con.cerrada.set()
+
+
+class ConfigFalso:
+    def __init__(self, datos):
+        self.datos = {s: dict(v) for s, v in datos.items()}
+
+    def get(self, seccion, clave, fallback=None):
+        return self.datos.get(seccion, {}).get(clave, fallback)
+
+    def set(self, seccion, valores):
+        self.datos.setdefault(seccion, {}).update(valores)
+
+
+class SpoolerFalso:
+    def __init__(self):
+        self.guardados = []
+        self.falla = None
+
+    def enqueue(self, job_id, ticket, printer_name=None):
+        if self.falla:
+            raise self.falla
+        self.guardados.append(job_id)
+        return True
+
+
+def _esperar(condicion, plazo=5.0):
+    vence = time.monotonic() + plazo
+    while time.monotonic() < vence:
+        if condicion():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.fixture
+def broker():
+    b = BrokerFalso()
+    yield b
+    b.cerrar()
+
+
+@pytest.fixture
+def spooler(monkeypatch):
+    falso = SpoolerFalso()
+    monkeypatch.setattr(consumer_mod, "get_print_spooler", lambda: falso)
+    monkeypatch.setattr(consumer_mod, "publish_error", lambda **k: None)
+    return falso
+
+
+@pytest.fixture
+def handler(monkeypatch, broker, spooler):
+    config = ConfigFalso({
+        # Sin binding AMQP: acá no hay ningún broker AMQP escuchando.
+        "RabbitMq": {"create_amqp_binding": "false"},
+        "SERVIDOR": {"uuid": UUID},
+    })
+    monkeypatch.setattr(consumer_mod, "Configberry", lambda: config)
+    monkeypatch.setattr(ph, "MINIMO_ENTRE_INTENTOS", 0.05)
+    monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 0.2)
+    for var in ("FISCALBERRY_MQTT_HOST", "FISCALBERRY_MQTT_PORT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(RabbitMQProcessHandler, "_instance", None)
+    h = RabbitMQProcessHandler()
+    h.config = config
+    yield h
+    h.stop(timeout=3)
+
+
+def _start_rabbit(handler, broker, **extra):
+    datos = {"host": "127.0.0.1", "mqtt_port": str(broker.port),
+             "user": "fiscalberry", "password": "secreto"}
+    datos.update(extra)
+    handler.configurar({"RabbitMq": datos}, None)
+
+
+def test_conecta_con_sesion_persistente_y_se_suscribe_al_topic_del_equipo(handler, broker):
+    _start_rabbit(handler, broker)
+    con = broker.esperar_conexion(1)
+
+    assert con.client_id == f"fiscalberry-{UUID}"
+    assert con.clean_session is False, "con sesión limpia se pierde lo publicado sin conexión"
+    assert con.keepalive == 30
+    assert con.suscripciones == [(UUID, 1)]
+    assert _esperar(handler.esta_conectado)
+    assert handler.estado()["reconexiones"] == 0
+
+
+def test_el_puback_sale_despues_de_guardar_el_trabajo(handler, broker, spooler):
+    _start_rabbit(handler, broker)
+    con = broker.esperar_conexion(1)
+
+    con.publicar({"printerName": "cocina", "jobId": "j-1"}, mid=41)
+
+    assert _esperar(lambda: con.pubacks == [41])
+    assert spooler.guardados == ["j-1"]
+    assert handler.estado()["ultimo_mensaje"] == pytest.approx(time.time(), abs=5)
+
+
+def test_si_no_se_pudo_guardar_no_hay_puback_y_el_broker_puede_reentregar(
+        handler, broker, spooler, monkeypatch):
+    """
+    Disco lleno o base rota al llegar un ticket. Confirmarlo sería perderlo:
+    no sale PUBACK, la conexión se corta y al reconectar el broker lo reentrega.
+    """
+    monkeypatch.setattr(ph, "MINIMO_ENTRE_INTENTOS", 0.6)
+    monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 0.6)
+    _start_rabbit(handler, broker)
+    primera = broker.esperar_conexion(1)
+    spooler.falla = OSError("database or disk is full")
+
+    primera.publicar({"printerName": "cocina", "jobId": "j-1"}, mid=41)
+
+    assert primera.cerrada.wait(5), "la conexión se tiene que reciclar"
+    assert primera.pubacks == []
+    assert _esperar(lambda: handler.estado()["estado"] == "esperando", plazo=1)
+    assert "no se pudo guardar" in handler.estado()["ultimo_error"]
+
+    spooler.falla = None
+    segunda = broker.esperar_conexion(2)
+    segunda.publicar({"printerName": "cocina", "jobId": "j-1"}, mid=41, dup=True)
+
+    assert _esperar(lambda: segunda.pubacks == [41])
+    assert spooler.guardados == ["j-1"]
+
+
+def test_un_comando_de_control_se_confirma_y_corre_fuera_del_hilo_de_paho(
+        handler, broker, monkeypatch):
+    hilos = []
+    monkeypatch.setattr(consumer_mod.ComandosHandler, "__init__", lambda self: None)
+    monkeypatch.setattr(
+        consumer_mod.ComandosHandler, "send_command",
+        lambda self, comando: hilos.append(threading.current_thread().name) or {"rta": "ok"})
+    monkeypatch.setattr(consumer_mod, "_comandos", consumer_mod.ComandosDeControl())
+    _start_rabbit(handler, broker)
+    con = broker.esperar_conexion(1)
+
+    con.publicar({"getStatus": {}}, mid=7)
+
+    assert _esperar(lambda: con.pubacks == [7] and hilos)
+    assert hilos == ["mqtt-comandos"]
+
+
+def test_si_el_broker_corta_reconecta_solo_y_lo_cuenta(handler, broker):
+    _start_rabbit(handler, broker)
+    primera = broker.esperar_conexion(1)
+    assert _esperar(handler.esta_conectado)
+
+    primera.tirar()
+
+    segunda = broker.esperar_conexion(2)
+    assert segunda.clean_session is False
+    assert _esperar(lambda: handler.estado()["reconexiones"] == 1)
+    assert handler.esta_conectado()
+
+
+def test_el_mismo_start_rabbit_no_toca_la_conexion(handler, broker):
+    _start_rabbit(handler, broker)
+    con = broker.esperar_conexion(1)
+    assert _esperar(handler.esta_conectado)
+
+    for _ in range(3):
+        _start_rabbit(handler, broker)
+    time.sleep(0.3)
+
+    assert len(broker.conexiones) == 1
+    assert not con.cerrada.is_set()
+
+
+def test_credenciales_rechazadas_no_martillan_al_broker(handler, broker, monkeypatch):
+    monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 30)
+    broker.connack_rc = 5
+
+    _start_rabbit(handler, broker)
+
+    assert _esperar(handler.necesita_credenciales)
+    time.sleep(0.5)
+    assert len(broker.conexiones) == 1
+    estado = handler.estado()
+    assert estado["estado"] == "esperando"
+    assert "no autorizado" in estado["ultimo_error"]
+    assert handler.esta_conectado() is False
+
+    broker.connack_rc = 0
+    _start_rabbit(handler, broker, password="la-nueva")
+
+    broker.esperar_conexion(2)
+    assert _esperar(handler.esta_conectado)
+    assert handler.necesita_credenciales() is False
+
+
+def test_con_el_broker_caido_no_figura_conectado_y_vuelve_cuando_levanta(handler, monkeypatch):
+    """El puerto está cerrado al arrancar; después aparece el broker."""
+    reservado = socket.socket()
+    reservado.bind(("127.0.0.1", 0))
+    puerto = reservado.getsockname()[1]
+    reservado.close()
+
+    handler.configurar({"RabbitMq": {
+        "host": "127.0.0.1", "mqtt_port": str(puerto), "user": "u", "password": "p"}}, None)
+
+    assert _esperar(lambda: handler.estado()["estado"] == "esperando")
+    assert handler.esta_conectado() is False
+    assert handler.estado()["ultimo_error"]
+
+    tardio = BrokerFalso.__new__(BrokerFalso)
+    tardio.connack_rc = 0
+    tardio.conexiones = []
+    tardio._servidor = socket.socket()
+    tardio._servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    tardio._servidor.bind(("127.0.0.1", puerto))
+    tardio._servidor.listen(8)
+    threading.Thread(target=tardio._aceptar, daemon=True).start()
+    try:
+        tardio.esperar_conexion(1)
+        assert _esperar(handler.esta_conectado)
+    finally:
+        handler.stop(timeout=3)
+        tardio.cerrar()
+
+
+def test_reconectar_abre_otra_conexion_sin_esperar(handler, broker, monkeypatch):
+    monkeypatch.setattr(ph, "MINIMO_ENTRE_INTENTOS", 30)
+    monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 30)
+    _start_rabbit(handler, broker)
+    primera = broker.esperar_conexion(1)
+    assert _esperar(handler.esta_conectado)
+
+    handler.reconectar("cambió la red")
+
+    broker.esperar_conexion(2, plazo=3)
+    assert primera.cerrada.wait(3)
+
+
+def test_stop_cierra_con_disconnect_y_vuelve_rapido(handler, broker):
+    _start_rabbit(handler, broker)
+    con = broker.esperar_conexion(1)
+
+    t0 = time.monotonic()
+    handler.stop(timeout=5)
+
+    assert time.monotonic() - t0 < 2
+    assert con.cerrada.wait(3)
+    assert con.disconnect_limpio
+    time.sleep(0.3)
+    assert len(broker.conexiones) == 1, "detenido no reconecta"
+
+
+def test_el_socket_de_mqtt_queda_con_keepalive_de_tcp(handler, broker, monkeypatch):
+    opciones = []
+    original = mqtt_compat.afinar_socket
+
+    def afinar_y_mirar(sock, keepalive):
+        original(sock, keepalive)
+        opciones.append(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+
+    monkeypatch.setattr(mqtt_compat, "afinar_socket", afinar_y_mirar)
+
+    _start_rabbit(handler, broker)
+    broker.esperar_conexion(1)
+
+    assert opciones == [1]

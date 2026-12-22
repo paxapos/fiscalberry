@@ -8,6 +8,8 @@ Centraliza:
     callbacks v1 que usa el resto del código, evitando una reescritura riesgosa.
   - Interpretación del "reason code" de conexión en ambas versiones.
   - Un solo cliente vivo por client id dentro del proceso (core#473).
+  - Confirmación manual de mensajes (PUBACK), con lo que cambia entre 1.x y 2.x.
+  - Opciones del socket para notar rápido un enlace muerto, y cierre acotado.
   - Lectura de configuración TLS local y aplicación de `tls_set()` (Fase 5).
 
 Todo es opt-in y retrocompatible: sin configuración TLS (ni en config.ini ni
@@ -15,7 +17,10 @@ informada por el servidor en start_rabbit), el comportamiento es el mismo de
 siempre (MQTT sin TLS en 1883).
 """
 
+import inspect
+import socket
 import ssl
+import sys
 import threading
 import weakref
 
@@ -50,27 +55,76 @@ def _esta_vivo(client):
     return (hilo is not None and hilo.is_alive()) or client.socket() is not None
 
 
-def _frenar(client):
-    try:
-        client.disconnect()
-    except Exception:
-        pass
-    try:
-        client.loop_stop()
-    except Exception:
-        pass
+# Cuánto se espera a que el hilo de red de paho termine al cerrar un cliente.
+ESPERA_DE_CIERRE = 3.0
 
 
-def make_client(client_id, clean_session=True, protocol=None):
+def frenar(client, espera=ESPERA_DE_CIERRE):
+    """Desconecta el cliente y frena su hilo de red sin esperarlo para siempre.
+
+    `loop_stop()` de paho hace un join sin plazo: si el hilo de red quedó
+    trabado, quien cierra se cuelga con él. Acá el join corre en un hilo aparte
+    y se espera como mucho `espera` segundos. Devuelve True si el hilo terminó.
+    """
+    def _cerrar():
+        try:
+            client.disconnect()
+        except Exception:
+            pass
+        try:
+            client.loop_stop()
+        except Exception:
+            pass
+
+    cierre = threading.Thread(target=_cerrar, name="mqtt-cierre", daemon=True)
+    cierre.start()
+    cierre.join(espera)
+    return not cierre.is_alive()
+
+
+def loop_vivo(client):
+    """True mientras el hilo de red de paho (el de `loop_start()`) sigue corriendo."""
+    hilo = getattr(client, "_thread", None)
+    return hilo is not None and hilo.is_alive()
+
+
+_TIENE_ACK_MANUAL = "manual_ack" in inspect.signature(mqtt.Client.__init__).parameters
+
+
+def tiene_ack_manual():
+    """True si el paho instalado deja confirmar los mensajes a mano (2.0 en adelante)."""
+    return _TIENE_ACK_MANUAL
+
+
+def make_client(client_id, clean_session=True, protocol=None,
+                reconnect_on_failure=False, manual_ack=False):
     """Crea un `mqtt.Client` compatible con paho 1.x y 2.x.
 
     En 2.x se pasa `callback_api_version=CallbackAPIVersion.VERSION1` para mantener
     las firmas de callbacks v1 (on_connect(client, userdata, flags, rc), etc.).
 
+    `reconnect_on_failure` va apagado salvo pedido: el reintento de paho duerme
+    con `time.sleep` y nadie lo puede adelantar, así que quien quiere reconectar
+    apenas vuelve la red tiene que manejar los reintentos por su cuenta.
+
+    `manual_ack` pide confirmar cada mensaje a mano (ver `confirmar`). paho 1.x
+    no lo tiene: ahí se ignora y la confirmación sale sola cuando vuelve
+    `on_message`.
+
     Si en este proceso ya hay un cliente vivo con el mismo `client_id`, lo frena
     antes de crear el nuevo: dos clientes con el mismo id nunca conviven bien.
     """
     protocol = protocol if protocol is not None else mqtt.MQTTv311
+    opciones = {
+        "client_id": client_id,
+        "clean_session": clean_session,
+        "protocol": protocol,
+        "reconnect_on_failure": reconnect_on_failure,
+    }
+    if _HAS_CALLBACK_API_VERSION:
+        opciones["callback_api_version"] = CallbackAPIVersion.VERSION1
+    if manual_ack and tiene_ack_manual():
+        opciones["manual_ack"] = True
     with _clientes_lock:
         previo = _clientes_por_id.get(client_id)
         if previo is not None and _esta_vivo(previo):
@@ -78,22 +132,112 @@ def make_client(client_id, clean_session=True, protocol=None):
                 "MQTT: ya había un cliente vivo con id '%s' en este proceso; se lo "
                 "frena para que no se pateen en el broker (bug: no se cerró el anterior)",
                 client_id)
-            _frenar(previo)
-        if _HAS_CALLBACK_API_VERSION:
-            client = mqtt.Client(
-                callback_api_version=CallbackAPIVersion.VERSION1,
-                client_id=client_id,
-                clean_session=clean_session,
-                protocol=protocol,
-            )
-        else:
-            client = mqtt.Client(
-                client_id=client_id,
-                clean_session=clean_session,
-                protocol=protocol,
-            )
+            frenar(previo)
+        client = mqtt.Client(**opciones)
         _clientes_por_id[client_id] = client
         return client
+
+
+def confirmar(client, msg):
+    """Manda el PUBACK de `msg`. Llamar recién cuando el mensaje quedó a salvo.
+
+    Solo hace falta con un cliente creado con `manual_ack=True` en paho 2.x. En
+    1.x no hay nada que llamar: paho confirma solo al volver de `on_message`.
+    """
+    if tiene_ack_manual():
+        client.ack(msg.mid, msg.qos)
+
+
+def dejar_sin_confirmar(client):
+    """El mensaje en curso no se pudo guardar: que el broker lo vuelva a entregar.
+
+    Llamar desde `on_message`, antes de volver. Corta la conexión, y un QoS 1
+    sin confirmar se reentrega al reconectar (sesión persistente).
+
+    En paho 1.x cortar es además la única forma de no confirmar: no hay ack
+    manual y el PUBACK se encola apenas vuelve el callback. Como el DISCONNECT
+    se encola antes y paho cierra el socket al mandarlo, ese PUBACK no sale
+    nunca. En 2.x alcanza con no llamar a `confirmar`, pero cortar igual frena
+    los mensajes que vienen atrás, que si no se guardarían salteando a este.
+    """
+    try:
+        client.disconnect()
+    except Exception as e:
+        logger.debug("MQTT: no se pudo cortar la conexión tras no confirmar: %s", e)
+
+
+# Códigos de CONNACK de MQTT 3.1.1.
+_RECHAZOS_DE_CONNACK = {
+    1: "versión de protocolo no aceptada",
+    2: "identificador de cliente rechazado",
+    3: "broker no disponible",
+    4: "usuario o contraseña incorrectos",
+    5: "no autorizado",
+}
+_RECHAZOS_POR_CREDENCIALES = (4, 5)
+
+
+def _rc_como_entero(rc):
+    try:
+        return int(getattr(rc, "value", rc))
+    except (TypeError, ValueError):
+        return None
+
+
+def es_rechazo_de_credenciales(rc):
+    """True si el CONNACK dice que el problema son el usuario, la contraseña o los permisos."""
+    return _rc_como_entero(rc) in _RECHAZOS_POR_CREDENCIALES
+
+
+def describir_rechazo(rc):
+    """Texto corto para el log y el estado de un CONNACK que no fue éxito."""
+    codigo = _rc_como_entero(rc)
+    return _RECHAZOS_DE_CONNACK.get(codigo, f"código {rc}")
+
+
+def fijar_timeout_de_conexion(client, segundos):
+    """Plazo del connect TCP (por cada dirección que resuelve el host) y del handshake TLS.
+
+    paho 1.x no lo deja configurar: queda en sus 5 s por dirección.
+    """
+    if isinstance(getattr(type(client), "connect_timeout", None), property):
+        client.connect_timeout = segundos
+
+
+# Linux y Android: número de la opción cuando el módulo `socket` no la trae.
+_TCP_USER_TIMEOUT = getattr(
+    socket, "TCP_USER_TIMEOUT",
+    18 if sys.platform.startswith(("linux", "android")) else None)
+# Tope de datos sin acuse antes de que el sistema dé el socket por muerto.
+_SEGUNDOS_SIN_ACUSE = 20
+
+
+def afinar_socket(sock, keepalive):
+    """Hace que el sistema note solo un enlace que murió sin avisar.
+
+    Sin esto, un cambio de wifi o un router que deja de rutear se descubre
+    recién cuando vence el ping de MQTT: entre uno y dos `keepalive`. Con
+    keepalive de TCP a mitad de ese tiempo y un tope de datos sin acuse, el
+    socket da error (y se reconecta) en más o menos un `keepalive`.
+
+    Cada opción se pone por separado: no todas existen en todos los sistemas.
+    """
+    quieto = max(5, int(keepalive) // 2)
+    opciones = [
+        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPIDLE",
+                                     getattr(socket, "TCP_KEEPALIVE", None)), quieto),
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPINTVL", None), 5),
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPCNT", None), 3),
+        (socket.IPPROTO_TCP, _TCP_USER_TIMEOUT, _SEGUNDOS_SIN_ACUSE * 1000),
+    ]
+    for nivel, opcion, valor in opciones:
+        if opcion is None:
+            continue
+        try:
+            sock.setsockopt(nivel, opcion, valor)
+        except (OSError, AttributeError) as e:
+            logger.debug("MQTT: el socket no aceptó la opción %s: %s", opcion, e)
 
 
 def rc_is_success(rc):
@@ -170,3 +314,18 @@ def apply_tls(client, tls_cfg):
     if tls_cfg.get("tls_insecure"):
         client.tls_insecure_set(True)
     return True
+
+
+def contexto_tls(tls_cfg):
+    """El mismo TLS que `apply_tls`, como `ssl.SSLContext`, para lo que no es paho.
+
+    Devuelve None si `tls_cfg` no pide TLS.
+    """
+    if not tls_cfg or not tls_cfg.get("use_tls"):
+        return None
+    contexto = ssl.create_default_context(
+        cafile=tls_cfg.get("ca_cert") or None, cadata=tls_cfg.get("ca_data") or None)
+    if tls_cfg.get("tls_insecure"):
+        contexto.check_hostname = False
+        contexto.verify_mode = ssl.CERT_NONE
+    return contexto

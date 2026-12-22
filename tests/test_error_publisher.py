@@ -105,7 +105,7 @@ def test_client_id_incluye_tenant_y_uuid(monkeypatch):
         def loop_start(self):
             pass
 
-    def fake_make_client(client_id, clean_session=True, protocol=None):
+    def fake_make_client(client_id, clean_session=True, protocol=None, **opciones):
         creados.append(client_id)
         return FakeClient()
 
@@ -174,7 +174,7 @@ class LoopClient:
 def _publisher(monkeypatch, conecta=True):
     creados = []
 
-    def fake_make_client(client_id, clean_session=True, protocol=None):
+    def fake_make_client(client_id, clean_session=True, protocol=None, **opciones):
         c = LoopClient(client_id, conecta=conecta)
         creados.append(c)
         return c

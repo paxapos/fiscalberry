@@ -20,10 +20,11 @@ Lo que estos tests fijan:
 """
 
 import logging
-import threading
 
 import pytest
 
+from fiscalberry.common.rabbitmq import config_del_servidor
+from fiscalberry.common.rabbitmq import process_handler as ph
 from fiscalberry.common.rabbitmq.process_handler import RabbitMQProcessHandler
 
 
@@ -42,32 +43,39 @@ class ConfigFalso:
         self.datos.setdefault(seccion, {}).update(valores)
 
 
+class ConsumerQueNoConecta:
+    """Anota con qué lo crearon y se queda quieto hasta que lo frenan."""
+
+    creados = []
+
+    def __init__(self, **opciones):
+        self.opciones = opciones
+        ConsumerQueNoConecta.creados.append(self)
+
+    def atender(self):
+        self.opciones["parar"].wait(10)
+
+    def cortar(self, motivo=None):
+        pass
+
+
 @pytest.fixture
 def handler(monkeypatch):
-    """Handler con config en memoria, sin hilos de red y registrando credenciales."""
-    RabbitMQProcessHandler._instance = None
-    RabbitMQProcessHandler._initialized = False
-
-    h = RabbitMQProcessHandler.__new__(RabbitMQProcessHandler)
-    h._thread = None
-    h._current_consumer = None
-    h._consumer_lock = threading.Lock()
-    h._stop_event = threading.Event()
-    h.active_credentials = None
+    """Handler con config en memoria y sin red: se mira qué queda en memoria y en disco."""
+    ConsumerQueNoConecta.creados = []
+    monkeypatch.setattr(ph, "RabbitMQConsumer", ConsumerQueNoConecta)
+    monkeypatch.setattr(RabbitMQProcessHandler, "_instance", None)
+    h = RabbitMQProcessHandler()
     h.config = ConfigFalso({
         # Un equipo ya instalado: arrastra host/port viejos en el archivo.
         "RabbitMq": {"host": "broker.viejo", "port": "5672", "vhost": "/", "queue": "cola-vieja"},
         "Paxaprinter": {"tenant": "comercio_demo", "alias": "Equipo de prueba", "site_name": "Sucursal Centro"},
         "SERVIDOR": {"uuid": "uuid-del-equipo"},
     })
-    monkeypatch.setattr(h, "stop", lambda *a, **k: None, raising=False)
-    monkeypatch.setattr(h, "start", lambda *a, **k: None, raising=False)
-    # Sin monkeypatch: queremos ver qué queda en memoria.
     for var in ("FISCALBERRY_MQTT_HOST", "FISCALBERRY_MQTT_PORT"):
         monkeypatch.delenv(var, raising=False)
     yield h
-    RabbitMQProcessHandler._instance = None
-    RabbitMQProcessHandler._initialized = False
+    h.stop(timeout=2)
 
 
 def _del_servidor(**extra):
@@ -89,23 +97,23 @@ def _del_servidor(**extra):
 
 def test_el_host_lo_manda_el_servidor(handler):
     """El host del archivo ya no gana: manda la nube."""
-    handler.configure_and_restart(_del_servidor(), None)
+    handler.configurar(_del_servidor(), None)
 
-    assert handler.active_credentials["host"] == "broker.ejemplo.com"
+    assert handler.get_active_rabbitmq_credentials()["host"] == "broker.ejemplo.com"
 
 
 def test_el_puerto_sale_de_mqtt_port_y_no_del_config(handler):
     """Un puerto viejo en config.ini no puede secuestrar la conexión."""
-    handler.configure_and_restart(_del_servidor(), None)
+    handler.configurar(_del_servidor(), None)
 
-    assert handler.active_credentials["port"] == "1883"
+    assert handler.get_active_rabbitmq_credentials()["port"] == "1883"
 
 
 def test_nunca_se_usa_el_puerto_amqp_que_manda_el_servidor(handler):
     """`port` es el puerto AMQP; usarlo da bad_header contra el broker."""
-    handler.configure_and_restart(_del_servidor(), None)
+    handler.configurar(_del_servidor(), None)
 
-    assert handler.active_credentials["port"] != "5672"
+    assert handler.get_active_rabbitmq_credentials()["port"] != "5672"
 
 
 def test_servidor_viejo_sin_mqtt_port_cae_al_default_local(handler):
@@ -113,9 +121,9 @@ def test_servidor_viejo_sin_mqtt_port_cae_al_default_local(handler):
     cfg = _del_servidor()
     del cfg["RabbitMq"]["mqtt_port"]
 
-    handler.configure_and_restart(cfg, None)
+    handler.configurar(cfg, None)
 
-    assert handler.active_credentials["port"] == "1883"
+    assert handler.get_active_rabbitmq_credentials()["port"] == "1883"
 
 
 def test_servidor_viejo_con_tls_cae_a_8883(handler):
@@ -123,9 +131,9 @@ def test_servidor_viejo_con_tls_cae_a_8883(handler):
     cfg = _del_servidor()
     del cfg["RabbitMq"]["mqtt_port"]
 
-    handler.configure_and_restart(cfg, None)
+    handler.configurar(cfg, None)
 
-    assert handler.active_credentials["port"] == "8883"
+    assert handler.get_active_rabbitmq_credentials()["port"] == "8883"
 
 
 def test_host_y_puerto_no_se_persisten(handler):
@@ -137,7 +145,7 @@ def test_host_y_puerto_no_se_persisten(handler):
     """
     handler.config.datos["RabbitMq"] = {"queue": "cola-vieja"}
 
-    handler.configure_and_restart(_del_servidor(), None)
+    handler.configurar(_del_servidor(), None)
 
     escrito = {}
     for seccion, valores in handler.config.escrituras:
@@ -150,7 +158,7 @@ def test_host_y_puerto_no_se_persisten(handler):
 
 
 def test_la_password_nunca_toca_el_disco(handler):
-    handler.configure_and_restart(_del_servidor(), None)
+    handler.configurar(_del_servidor(), None)
 
     for _seccion, valores in handler.config.escrituras:
         assert "password" not in valores
@@ -162,10 +170,10 @@ def test_la_env_var_pisa_al_servidor(handler, monkeypatch):
     monkeypatch.setenv("FISCALBERRY_MQTT_PORT", "8883")
     monkeypatch.setenv("FISCALBERRY_MQTT_HOST", "broker.dev.local")
 
-    handler.configure_and_restart(_del_servidor(), None)
+    handler.configurar(_del_servidor(), None)
 
-    assert handler.active_credentials["port"] == "8883"
-    assert handler.active_credentials["host"] == "broker.dev.local"
+    assert handler.get_active_rabbitmq_credentials()["port"] == "8883"
+    assert handler.get_active_rabbitmq_credentials()["host"] == "broker.dev.local"
 
 
 def test_el_override_por_env_grita_en_el_log(handler, monkeypatch, caplog):
@@ -173,7 +181,7 @@ def test_el_override_por_env_grita_en_el_log(handler, monkeypatch, caplog):
     monkeypatch.setenv("FISCALBERRY_MQTT_PORT", "9999")
 
     with caplog.at_level(logging.WARNING):
-        handler.configure_and_restart(_del_servidor(), None)
+        handler.configurar(_del_servidor(), None)
 
     avisos = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any("FISCALBERRY_MQTT_PORT" in m for m in avisos), avisos
@@ -184,44 +192,39 @@ def test_si_el_servidor_no_manda_host_se_usa_el_del_config(handler, caplog):
     cfg = _del_servidor(host="")
 
     with caplog.at_level(logging.WARNING):
-        handler.configure_and_restart(cfg, None)
+        handler.configurar(cfg, None)
 
-    assert handler.active_credentials["host"] == "broker.viejo"
+    assert handler.get_active_rabbitmq_credentials()["host"] == "broker.viejo"
     assert any(r.levelno >= logging.WARNING for r in caplog.records)
 
 
-def test_start_toma_host_y_puerto_de_memoria(handler, monkeypatch):
+def test_el_consumer_conecta_con_host_y_puerto_de_memoria(handler):
     """
-    start() leía host/port de config.ini. Si dejamos de persistirlos y no se
-    arregla, el consumidor arranca contra None y no conecta nunca.
+    Host y puerto ya no se persisten: si el consumer los leyera de config.ini
+    arrancaría contra el broker viejo del archivo y no conectaría nunca.
     """
-    capturado = {}
+    handler.configurar(_del_servidor(), None)
 
-    class ThreadFalso:
-        def __init__(self, target=None, args=(), **kwargs):
-            capturado["args"] = args
+    creado = ConsumerQueNoConecta.creados[-1].opciones if _hay_consumer() else None
+    assert creado is not None, "el handler no llegó a crear el consumer"
+    assert creado["host"] == "broker.ejemplo.com"
+    assert creado["port"] == "1883"
+    assert creado["queue_name"] == "uuid-del-equipo"
 
-        def start(self):
-            pass
 
-        def is_alive(self):
-            return False
+def _hay_consumer(plazo=3.0):
+    import time
+    vence = time.monotonic() + plazo
+    while time.monotonic() < vence and not ConsumerQueNoConecta.creados:
+        time.sleep(0.01)
+    return bool(ConsumerQueNoConecta.creados)
 
-    monkeypatch.setattr(
-        "fiscalberry.common.rabbitmq.process_handler.threading.Thread", ThreadFalso
-    )
-    # Se invoca el método de la clase para saltear el stub de instancia del fixture.
-    handler.active_credentials = {
-        "host": "broker.ejemplo.com",
-        "port": "1883",
-        "user": "fiscalberry",
-        "password": "secreto",
-        "vhost": "/",
-    }
-    handler._stop_event = __import__("threading").Event()
 
-    RabbitMQProcessHandler.start(handler, None)
+def test_broker_efectivo_no_escribe_nada_en_disco():
+    """Resolver a qué broker conectarse es solo lectura, credenciales incluidas."""
+    config = ConfigFalso({"RabbitMq": {}, "SERVIDOR": {"uuid": "uuid-del-equipo"}})
 
-    host, port = capturado["args"][0], capturado["args"][1]
-    assert host == "broker.ejemplo.com"
-    assert port == "1883"
+    efectivo = config_del_servidor.broker_efectivo(_del_servidor(), config)
+
+    assert efectivo["password"] == "secreto"
+    assert config.escrituras == []

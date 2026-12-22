@@ -22,8 +22,10 @@
 > port = 8883
 > ca_cert = /etc/fiscalberry/ca.pem
 > ```
-> El default de puerto lo fija `process_handler.configure_and_restart()`:
-> `8883` si `use_tls=true`, `1883` si no, salvo que `port` ya esté en `config.ini`.
+> El puerto lo resuelve `config_del_servidor.broker_efectivo()`: el `mqtt_port`
+> que manda el servidor y, si no manda, `8883` si `use_tls=true` o `1883` si no.
+> El `port` de `config.ini` ya no se usa para conectar (para forzar uno, exportar
+> `FISCALBERRY_MQTT_PORT`).
 > Verificar con: `python -m fiscalberry.diagnostics.rabbitmq_check --from-config`
 > (o `--tls --ca-cert /ruta/ca.pem`).
 >
@@ -36,6 +38,11 @@
 > se puede aplicar o falla el handshake, no se conecta y queda el error en el
 > log: nunca cae a texto plano. Si el servidor no manda `use_tls`, todo sigue
 > como antes.
+>
+> Con TLS, el binding AMQP legacy (`create_amqp_binding`) también va cifrado:
+> puerto 5671 con el mismo certificado, para que usuario y contraseña no viajen
+> en claro por el 5672. Si el broker no escucha AMQPS, el binding hay que
+> crearlo del lado del servidor.
 >
 > ---
 
