@@ -25,6 +25,11 @@ class SpoolerFalso:
         self.ids.append(job_id)
         return self.nuevos[-1]
 
+    cerrado = False
+
+    def reanudar(self):
+        return True
+
     def pending_count(self):
         return len(set(self.ids))
 
