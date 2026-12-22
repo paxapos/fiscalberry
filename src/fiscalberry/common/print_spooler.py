@@ -29,6 +29,7 @@ on_success / on_failure. Son best-effort: si uno lanza, solo se loguea.
 
 import os
 import time
+import hashlib
 import json
 import sqlite3
 import threading
@@ -66,6 +67,18 @@ def default_db_path():
     d = platformdirs.user_data_dir(APP_NAME)
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "print_spool.db")
+
+
+def compute_job_id(ticket):
+    """job_id para dedup, el mismo para cualquier transporte (MQTT, Socket.IO).
+
+    El `jobId` del ticket si viene; si no, un sha1 del JSON normalizado.
+    """
+    jid = ticket.get("jobId")
+    if jid:
+        return str(jid)
+    payload = json.dumps(ticket, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
 class DurablePrintSpooler:
@@ -277,30 +290,31 @@ class DurablePrintSpooler:
             self._conn.commit()
 
     def _was_done(self, job_id):
-        with self._lock:
-            return self._conn.execute(
-                "SELECT 1 FROM done_jobs WHERE job_id=? AND done_at>=?",
-                (job_id, time.time() - self._done_retention)).fetchone() is not None
+        return self._conn.execute(
+            "SELECT 1 FROM done_jobs WHERE job_id=? AND done_at>=?",
+            (job_id, time.time() - self._done_retention)).fetchone() is not None
 
     def enqueue(self, job_id, ticket, printer_name=None):
         """Persiste el trabajo. Devuelve True si es nuevo, False si era duplicado."""
         now = time.time()
         payload = json.dumps(ticket, ensure_ascii=False)
-        if self._explicit_job_id(ticket) and self._was_done(job_id):
+        with self._lock:
+            done = bool(self._explicit_job_id(ticket)) and self._was_done(job_id)
+            if not done:
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO jobs "
+                    "(job_id, printer_name, payload, status, attempts, next_attempt_at, created_at, updated_at) "
+                    "VALUES (?,?,?,'pending',0,0,?,?)",
+                    (job_id, printer_name, payload, now, now))
+                self._conn.commit()
+        if done:
             # Reentrega (QoS1, reconexión) de un trabajo que ya salió: no se
             # reimprime. Se vuelve a confirmar al servidor por si no recibió la
             # primera confirmación (intentos=1: el número real no se conserva).
             logger.info("Spooler: job %s ya impreso antes, descartado (dedup)", job_id)
             self._notify(self._on_success, "on_success", job_id, ticket, None, 1)
             return False
-        with self._lock:
-            cur = self._conn.execute(
-                "INSERT OR IGNORE INTO jobs "
-                "(job_id, printer_name, payload, status, attempts, next_attempt_at, created_at, updated_at) "
-                "VALUES (?,?,?,'pending',0,0,?,?)",
-                (job_id, printer_name, payload, now, now))
-            self._conn.commit()
-            is_new = cur.rowcount > 0
+        is_new = cur.rowcount > 0
         if is_new:
             self._wake.set()
             logger.info("Spooler: job %s encolado (impresora=%s)", job_id, printer_name)

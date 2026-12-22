@@ -13,6 +13,7 @@ import paho.mqtt.client as mqtt
 
 from fiscalberry.common.ComandosHandler import ComandosHandler, TraductorException
 from fiscalberry.common.Configberry import Configberry
+from fiscalberry.common.print_spooler import compute_job_id
 from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.rabbitmq import mqtt_compat
@@ -295,10 +296,8 @@ class RabbitMQConsumer:
             # reentregas QoS1 por job_id. Los comandos de control (getStatus, reboot,
             # etc.) siguen el camino sincrono de abajo.
             if isinstance(json_data, dict) and 'printerName' in json_data:
-                import hashlib
                 from fiscalberry.common.ComandosHandler import get_print_spooler
-                job_id = json_data.get('jobId') or hashlib.sha1(
-                    (body_str or json.dumps(json_data)).encode('utf-8')).hexdigest()
+                job_id = compute_job_id(json_data)
                 get_print_spooler().enqueue(
                     job_id, json_data, json_data.get('printerName'))
                 # ACK: el trabajo ya esta persistido en disco; se imprimira (con
