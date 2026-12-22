@@ -401,7 +401,7 @@ class Configberry:
             "sio_host": "https://beta.paxapos.com",
             "sio_password": "",
             # Verificación TLS. Poner en false (o definir ca_bundle) para backends con
-            # CA privada como dev2.paxapos.com. Default true para prod.
+            # CA privada. Default true para prod.
             "verify_ssl": "true"
             })
         
@@ -577,9 +577,9 @@ class Configberry:
 
         Prioridad:
           1) [SERVIDOR] ca_bundle = /ruta/ca.pem  -> verifica contra esa CA propia
-             (ideal para backends con CA privada como dev2). Aplica a requests.
+             (ideal para backends con CA privada). Aplica a requests.
           2) [SERVIDOR] verify_ssl = false        -> desactiva la verificación
-             (solo entornos de desarrollo; ej. dev2 con CA no instalada).
+             (solo entornos de desarrollo con CA no instalada).
           3) por defecto True (CAs del sistema/certifi).
 
         Devuelve str (ruta de bundle) o bool.

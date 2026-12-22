@@ -103,7 +103,7 @@ class FiscalberrySio:
         Client mantiene connected=True para siempre; cualquier connect()
         posterior lanza "Already connected" y no reconecta jamás.
         """
-        # Verificación TLS configurable (backends con CA privada como dev2).
+        # Verificación TLS configurable (backends con CA privada).
         # engineio/socketio aceptan ssl_verify como bool; si hay ca_bundle (str) la
         # verificación de polling usa el sistema, así que en ese caso dejamos True.
         _verify = Configberry().get_ssl_verify()
