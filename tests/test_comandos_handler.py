@@ -14,6 +14,7 @@ Ejecutar con el venv del proyecto:
 
 import logging
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,9 +31,12 @@ class FakeSpooler:
         self.calls = []
         self._jobs = set()
         self.retry_now_calls = 0
-        self.impresoras_en_cola = []
         self.discard_all_calls = 0
         self._failed = set()
+        self.cerrado = False
+
+    def reanudar(self):
+        return not self.cerrado
 
     def enqueue(self, job_id, ticket, printer_name=None):
         self.calls.append((job_id, ticket, printer_name))
@@ -53,9 +57,6 @@ class FakeSpooler:
         self._jobs |= self._failed
         self._failed.clear()
         return n, 0
-
-    def printers_in_queue(self):
-        return list(self.impresoras_en_cola)
 
     def discard_all(self, hasta=None):
         """Simula vaciar 'pending' + 'failed' (issue #166, 'descartar')."""
@@ -422,8 +423,7 @@ def test_imprimir_pendientes_reintenta_ya_un_pending_en_backoff(monkeypatch, tmp
 
     def en_backoff():
         with sp._lock:
-            return sp._conn.execute(
-                "SELECT 1 FROM jobs WHERE next_attempt_at>?", (time.time(),)).fetchone()
+            return sp._conn.execute("SELECT 1 FROM jobs WHERE attempts=1").fetchone()
 
     try:
         sp.enqueue("job-1", {"x": 1}, "cocina")
@@ -438,33 +438,85 @@ def test_imprimir_pendientes_reintenta_ya_un_pending_en_backoff(monkeypatch, tmp
         sp.stop()
 
 
-def test_imprimir_pendientes_resetea_el_breaker_de_las_impresoras_en_cola(fake_spooler, monkeypatch):
-    """#226: con el circuito abierto el reintento ni tocaría la impresora."""
-    from fiscalberry.common import printer_circuit_breaker as pcb
-    breaker = pcb.PrinterCircuitBreaker(failure_threshold=1, cooldown=3600)
-    monkeypatch.setattr(pcb, "get_circuit_breaker", lambda: breaker)
-    breaker.record_failure("cocina")
-    breaker.record_failure("barra")
-    fake_spooler.impresoras_en_cola = ["cocina"]
-
-    CH.ComandosHandler().send_command({"imprimirPendientes": True})
-
-    assert breaker.state("cocina") == pcb.CLOSED
-    assert breaker.state("barra") == pcb.OPEN       # sin trabajos en cola: no se toca
-
-
 def test_shutdown_print_spooler_stops_and_clears_singleton_if_created(fake_spooler):
     """shutdown_print_spooler() (cierre ordenado, issue #165 propuesta 3) debe
     llamar a stop() sobre el spooler existente y dejar el singleton en None,
     sin crear uno nuevo si nunca se usó."""
     topes = []
-    fake_spooler.stop = lambda timeout: topes.append(timeout)
+    fake_spooler.stop = lambda timeout: topes.append(timeout) or True
 
     CH.shutdown_print_spooler()
 
     # #224: espera hasta 30 s a que termine el trabajo que se está imprimiendo.
     assert topes == [30.0]
     assert CH._print_spooler is None
+
+
+def test_si_el_spooler_no_llego_a_cerrar_sigue_siendo_el_del_proceso(fake_spooler):
+    """Con un trabajo todavía imprimiéndose, stop() deja el spooler en pausa.
+    Soltarlo haría que el próximo get_print_spooler() arme otro sobre la misma
+    base, que mandaría ese trabajo a la impresora por segunda vez."""
+    reanudado = []
+    fake_spooler.stop = lambda timeout: False
+    fake_spooler.reanudar = lambda: reanudado.append(True) or True
+
+    CH.shutdown_print_spooler()
+
+    assert CH._print_spooler is fake_spooler
+    assert CH.get_print_spooler() is fake_spooler
+    assert reanudado == [True]
+
+
+def test_un_spooler_cerrado_no_se_vuelve_a_entregar(fake_spooler, monkeypatch, tmp_path):
+    monkeypatch.setattr("fiscalberry.common.print_spooler.default_db_path",
+                        lambda: str(tmp_path / "spool.db"))
+    fake_spooler.cerrado = True
+
+    nuevo = CH.get_print_spooler()
+    try:
+        assert nuevo is not fake_spooler
+        assert CH.get_print_spooler() is nuevo
+    finally:
+        nuevo.stop()
+
+
+def test_reiniciar_los_servicios_con_un_trabajo_en_vuelo_no_lo_reimprime(monkeypatch, tmp_path):
+    """Lo que hace el bucle del servicio de Android al reciclar: cerrar todo y
+    volver a arrancar en el mismo proceso, con un ticket lento a medio salir."""
+    import threading
+
+    monkeypatch.setattr("fiscalberry.common.print_spooler.default_db_path",
+                        lambda: str(tmp_path / "spool.db"))
+    monkeypatch.setattr(CH, "_print_spooler", None)
+    monkeypatch.setattr(CH, "ESPERA_TRABAJO_EN_VUELO", 0.1)
+    soltar = threading.Event()
+    empezados = []
+
+    def imprimir(ticket):
+        empezados.append(ticket["jobId"])
+        soltar.wait(timeout=5.0)
+
+    monkeypatch.setattr(CH, "_spooler_print_fn", imprimir)
+    sp = CH.get_print_spooler()
+    try:
+        sp.enqueue("lento", {"jobId": "lento", "printerName": "cocina"}, "cocina")
+        limite = time.time() + 2.0
+        while not empezados and time.time() < limite:
+            time.sleep(0.01)
+
+        CH.shutdown_print_spooler()
+        assert CH.get_print_spooler() is sp
+        time.sleep(0.2)
+        soltar.set()
+        limite = time.time() + 2.0
+        while sp.pending_count() and time.time() < limite:
+            time.sleep(0.01)
+
+        assert empezados == ["lento"]
+        assert sp.pending_count() == 0
+    finally:
+        soltar.set()
+        sp.stop()
 
 
 def test_shutdown_print_spooler_is_noop_when_never_created(monkeypatch):
@@ -480,3 +532,77 @@ def test_shutdown_print_spooler_is_noop_when_never_created(monkeypatch):
 
     assert created == []
     assert CH._print_spooler is None
+
+
+# ---------------------------------------------------------------------------
+# Impresora de red sin `timeout` en su sección
+# ---------------------------------------------------------------------------
+
+def test_network_sin_timeout_no_usa_el_minuto_de_python_escpos():
+    """Una impresora que no contesta ocupaba a su carril 60 s por intento."""
+    driver, _, opciones, _ = CH.build_driver({"driver": "Network", "host": "192.168.1.80"})
+
+    assert opciones["timeout"] == CH.TIMEOUT_NETWORK == 10.0
+    assert driver.timeout == 10.0
+
+
+def test_network_respeta_el_timeout_de_su_seccion():
+    driver, _, _, _ = CH.build_driver(
+        {"driver": "Network", "host": "192.168.1.80", "timeout": "25"})
+
+    assert driver.timeout == 25.0
+
+
+# ---------------------------------------------------------------------------
+# Lo que va al log
+# ---------------------------------------------------------------------------
+
+def test_el_log_dice_que_trae_el_ticket_pero_no_su_contenido(fake_spooler, caplog):
+    """Un printRaw son hasta 3 MB de base64: en una línea de log borraba todo
+    el historial, que es de tamaño fijo."""
+    datos = "QUJD" * 5000
+    with caplog.at_level(logging.DEBUG):
+        CH.ComandosHandler().send_command({
+            "printerName": "cocina", "jobId": "comanda-9",
+            "printRaw": {"data": datos, "encoding": "base64"}})
+
+    texto = "\n".join(r.getMessage() for r in caplog.records)
+    assert datos[:40] not in texto
+    assert "acciones=printRaw" in texto and "jobId=comanda-9" in texto
+    assert "bytes=%d" % len(datos) in texto
+
+
+def test_el_log_de_un_ticket_json_lista_sus_acciones(fake_spooler, caplog):
+    with caplog.at_level(logging.INFO):
+        CH.ComandosHandler().send_command({
+            "printerName": "cocina",
+            "printComanda": {"comanda": {"observacion": "sin sal, alérgico"}},
+            "openDrawer": True})
+
+    texto = "\n".join(r.getMessage() for r in caplog.records)
+    assert "acciones=printComanda,openDrawer" in texto
+    assert "alérgico" not in texto
+
+
+def test_el_mismo_error_de_una_impresora_se_anota_una_vez_y_despues_cada_tanto(monkeypatch,
+                                                                              caplog):
+    """El spooler reintenta una impresora sin configurar cada 30 s, por horas."""
+    monkeypatch.setattr(CH, "_errores_anotados", {})
+    monkeypatch.setattr(CH, "publish_error", lambda **kw: None)
+    reloj = {"ahora": 1000.0}
+    monkeypatch.setattr(CH, "time", SimpleNamespace(monotonic=lambda: reloj["ahora"]))
+
+    def intentar(impresora="no-existe"):
+        return CH.runTraductor({"printerName": impresora, "printComanda": {}}, None)
+
+    with caplog.at_level(logging.ERROR):
+        for _ in range(5):
+            assert "error" in intentar()
+        assert len([r for r in caplog.records if "no-existe" in r.getMessage()]) == 1
+
+        intentar("otra-que-tampoco")
+        assert len([r for r in caplog.records if "otra-que-tampoco" in r.getMessage()]) == 1
+
+        reloj["ahora"] += CH.INTERVALO_ERROR_REPETIDO + 1
+        intentar()
+        assert len([r for r in caplog.records if "no-existe" in r.getMessage()]) == 2

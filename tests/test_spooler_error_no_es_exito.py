@@ -21,32 +21,26 @@ from fiscalberry.common import ComandosHandler as ch
 
 
 @pytest.fixture
-def sin_circuit_breaker(monkeypatch):
-    """El breaker no debe interferir: siempre permite y registra sin efecto."""
+def salud(monkeypatch):
+    """Anota qué se dijo de cada impresora, en vez del registro real."""
 
-    class BreakerPermisivo:
+    class SaludAnotada:
         def __init__(self):
             self.fallos = []
             self.exitos = []
 
-        def allow(self, _nombre):
-            return True
-
-        def record_failure(self, nombre):
+        def reportar_falla(self, nombre, _exc):
             self.fallos.append(nombre)
 
-        def record_success(self, nombre):
+        def reportar_ok(self, nombre):
             self.exitos.append(nombre)
 
-    breaker = BreakerPermisivo()
-    monkeypatch.setattr(
-        "fiscalberry.common.printer_circuit_breaker.get_circuit_breaker",
-        lambda: breaker,
-    )
-    return breaker
+    anotada = SaludAnotada()
+    monkeypatch.setattr(ch, "get_printer_health", lambda: anotada)
+    return anotada
 
 
-def test_impresora_no_encontrada_es_un_fallo(monkeypatch, sin_circuit_breaker):
+def test_impresora_no_encontrada_es_un_fallo(monkeypatch, salud):
     monkeypatch.setattr(
         ch, "runTraductor", lambda *a, **k: {"error": "Impresora no encontrada: comandera"}
     )
@@ -54,11 +48,11 @@ def test_impresora_no_encontrada_es_un_fallo(monkeypatch, sin_circuit_breaker):
     with pytest.raises(ch.PrintJobError, match="comandera"):
         ch._spooler_print_fn({"printerName": "comandera"})
 
-    assert sin_circuit_breaker.fallos == ["comandera"], "debe contar como fallo de esa impresora"
-    assert sin_circuit_breaker.exitos == []
+    assert salud.fallos == ["comandera"], "debe contar como fallo de esa impresora"
+    assert salud.exitos == []
 
 
-def test_error_de_configuracion_es_un_fallo(monkeypatch, sin_circuit_breaker):
+def test_error_de_configuracion_es_un_fallo(monkeypatch, salud):
     monkeypatch.setattr(
         ch, "runTraductor", lambda *a, **k: {"error": "Error de configuración: falta host"}
     )
@@ -67,7 +61,7 @@ def test_error_de_configuracion_es_un_fallo(monkeypatch, sin_circuit_breaker):
         ch._spooler_print_fn({"printerName": "cocina"})
 
 
-def test_impresion_exitosa_sigue_siendo_exito(monkeypatch, sin_circuit_breaker):
+def test_impresion_exitosa_sigue_siendo_exito(monkeypatch, salud):
     monkeypatch.setattr(
         ch, "runTraductor", lambda *a, **k: {"message": "Impresión exitosa", "result": "ok"}
     )
@@ -75,14 +69,14 @@ def test_impresion_exitosa_sigue_siendo_exito(monkeypatch, sin_circuit_breaker):
     resultado = ch._spooler_print_fn({"printerName": "cocina"})
 
     assert resultado["message"] == "Impresión exitosa"
-    assert sin_circuit_breaker.exitos == ["cocina"]
-    assert sin_circuit_breaker.fallos == []
+    assert salud.exitos == ["cocina"]
+    assert salud.fallos == []
 
 
-def test_error_vacio_no_se_confunde_con_error(monkeypatch, sin_circuit_breaker):
+def test_error_vacio_no_se_confunde_con_error(monkeypatch, salud):
     """Un 'error' vacío o None no debe hacer fallar un trabajo que salió bien."""
     monkeypatch.setattr(ch, "runTraductor", lambda *a, **k: {"error": "", "result": "ok"})
 
     ch._spooler_print_fn({"printerName": "cocina"})
 
-    assert sin_circuit_breaker.exitos == ["cocina"]
+    assert salud.exitos == ["cocina"]

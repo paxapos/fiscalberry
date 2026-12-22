@@ -480,24 +480,7 @@ def health(monkeypatch):
     return h
 
 
-@pytest.fixture
-def sin_breaker(monkeypatch):
-    class Permisivo:
-        def allow(self, _):
-            return True
-
-        def record_failure(self, _):
-            pass
-
-        def record_success(self, _):
-            pass
-
-    monkeypatch.setattr(
-        "fiscalberry.common.printer_circuit_breaker.get_circuit_breaker", lambda: Permisivo())
-
-
-def test_el_spooler_reintenta_el_trabajo_trabado_y_sale_una_vez(win, health, sin_breaker,
-                                                                tmp_path):
+def test_el_spooler_reintenta_el_trabajo_trabado_y_sale_una_vez(win, health, tmp_path):
     """Lo que se perdía: el trabajo trabado en Windows no se da por impreso, el
     spooler lo reintenta y, cuando la impresora vuelve, sale una sola vez."""
     win.agregar_cola("Ticketera", "COM3")
@@ -528,7 +511,7 @@ def test_el_spooler_reintenta_el_trabajo_trabado_y_sale_una_vez(win, health, sin
     assert health.problemas() == []
 
 
-def test_falla_llega_a_la_pantalla_y_se_limpia_al_volver(win, health, sin_breaker):
+def test_falla_llega_a_la_pantalla_y_se_limpia_al_volver(win, health):
     win.agregar_cola("Ticketera", "USB001")
     win.agregar_puerto("USB001", vivo=False)
 
@@ -553,7 +536,7 @@ def test_falla_llega_a_la_pantalla_y_se_limpia_al_volver(win, health, sin_breake
     assert health.problemas() == []
 
 
-def test_payload_invalido_no_es_problema_de_la_impresora(win, health, sin_breaker):
+def test_payload_invalido_no_es_problema_de_la_impresora(win, health):
     win.agregar_cola("Ticketera", "USB001")
     win.agregar_puerto("USB001", vivo=True)
 

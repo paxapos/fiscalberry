@@ -782,7 +782,7 @@ def test_spooler_print_fn_no_le_saca_el_job_id_al_ticket_original(monkeypatch):
         return {"message": "Impresión exitosa", "result": []}
 
     monkeypatch.setattr(CH, "runTraductor", run_traductor_que_muta)
-    ticket = {"printerName": "impresora-sin-breaker", "jobId": "comanda-1", "printComanda": {}}
+    ticket = {"printerName": "cocina", "jobId": "comanda-1", "printComanda": {}}
 
     CH._spooler_print_fn(ticket)
 

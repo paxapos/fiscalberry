@@ -18,7 +18,6 @@ import pytest
 from fiscalberry.common import ComandosHandler as ch
 from fiscalberry.common.confirmacion_impresion import errores_en_resultado
 from fiscalberry.common.print_spooler import DurablePrintSpooler
-from fiscalberry.common.printer_circuit_breaker import PrinterCircuitBreaker
 
 COMANDA = {"printComanda": {"comanda": {"id": 7, "platos": [{"cant": 1, "nombre": "Milanesa"}]}}}
 
@@ -74,9 +73,6 @@ def red(monkeypatch):
     monkeypatch.setattr(network, "socket", red)
     monkeypatch.setattr(ch.configberry, "get_config_for_printer",
                         lambda nombre: {"driver": "Network", "host": "127.0.0.1", "port": "9100"})
-    breaker = PrinterCircuitBreaker()
-    monkeypatch.setattr("fiscalberry.common.printer_circuit_breaker.get_circuit_breaker",
-                        lambda: breaker)
     monkeypatch.setattr(ch.PrinterErrorDetector, "detect_and_publish_error",
                         classmethod(lambda cls, **kw: ("X", "x")))
     return red

@@ -428,7 +428,6 @@ def test_retry_now_reintenta_enseguida_los_pending_en_backoff(db_path):
         sp.enqueue("job-1", {"x": 1}, "printerA")
         assert _wait_until(lambda: _intentos(sp, "job-1") == 1, timeout=2.0)
 
-        assert sp.printers_in_queue() == ["printerA"]
         assert sp.retry_now() == (0, 1)
 
         assert _wait_until(lambda: sp.pending_count() == 0, timeout=2.0)
@@ -673,7 +672,7 @@ def test_sin_job_id_explicito_se_comporta_como_antes(db_path):
 
 def test_memoria_de_completados_se_purga_por_antiguedad_y_tope(db_path):
     sp = DurablePrintSpooler(lambda t: None, db_path=db_path, idle_wait=0.05,
-                             done_retention=100.0, done_max_rows=3)
+                             done_retention=100.0, done_max_rows=3, done_min_rows=0)
     try:
         ahora = time.time()
         con = sqlite3.connect(db_path)
@@ -718,8 +717,9 @@ def test_base_vieja_sin_la_tabla_se_migra(tmp_path):
 
 
 # --- Política de reintentos: "velocidad ante todo" ---------------------------
-# base_delay/max_delay enormes: un reintento rápido solo puede venir de adelantar
-# la espera tras un éxito, no de que el backoff venza.
+# base_delay/max_delay enormes: un reintento rápido solo puede venir de que la
+# impresora volvió a imprimir, no de que la espera venza. Lo que pasa con una
+# impresora caída está en test_spooler_impresora_caida.py.
 
 def _retry_spooler(db_path, fail_printers, log):
     def print_fn(ticket):
@@ -728,15 +728,6 @@ def _retry_spooler(db_path, fail_printers, log):
             raise RuntimeError("offline")
     return DurablePrintSpooler(print_fn, db_path=db_path, base_delay=1000.0,
                                max_delay=1000.0, idle_wait=0.02)
-
-
-def _next_attempt(db_path, job_id):
-    raw = sqlite3.connect(db_path)
-    try:
-        return raw.execute("SELECT next_attempt_at FROM jobs WHERE job_id=?",
-                           (job_id,)).fetchone()[0]
-    finally:
-        raw.close()
 
 
 def test_exito_en_impresora_adelanta_fallido_de_la_misma(db_path):
@@ -763,7 +754,6 @@ def test_exito_en_x_no_adelanta_fallido_de_y(db_path):
         assert _wait_until(lambda: "b" in log and sp.pending_count() == 1)
         time.sleep(0.3)
         assert log == ["a", "b"]
-        assert _next_attempt(db_path, "a") > time.time() + 500
     finally:
         sp.stop()
 
@@ -778,7 +768,6 @@ def test_fallo_no_adelanta_otros_fallidos(db_path):
         assert _wait_until(lambda: log.count("b") == 1)
         time.sleep(0.3)
         assert log == ["a", "b"]  # A no se reintentó por el fallo de B
-        assert _next_attempt(db_path, "a") > time.time() + 500
     finally:
         sp.stop()
 
@@ -789,21 +778,6 @@ def test_espera_maxima_es_30s_aunque_lleve_muchos_intentos(db_path):
         assert all(sp._backoff_delay(n) <= 30.0 for n in range(1, 1001))
         assert sp._backoff_delay(1000) == 30.0
         assert sp._backoff_delay(1) < 30.0  # los primeros siguen siendo cortos
-    finally:
-        sp.stop()
-
-
-def test_fallidos_adelantados_salen_del_mas_viejo_al_mas_nuevo(db_path):
-    log, fail = [], {"X"}
-    sp = _retry_spooler(db_path, fail, log)
-    try:
-        for j in ("a", "b", "c"):
-            sp.enqueue(j, {"n": j, "p": "X"}, "X")
-            assert _wait_until(lambda j=j: log.count(j) == 1)
-        fail.clear()
-        sp.enqueue("d", {"n": "d", "p": "X"}, "X")
-        assert _wait_until(lambda: sp.pending_count() == 0, timeout=3.0)
-        assert log[3:] == ["d", "a", "b", "c"]
     finally:
         sp.stop()
 

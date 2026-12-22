@@ -18,7 +18,6 @@ import pytest
 from fiscalberry.common import ComandosHandler as ch
 from fiscalberry.common.FiscalberryComandos import FiscalberryComandos
 from fiscalberry.common.print_spooler import DurablePrintSpooler, PermanentJobError
-from fiscalberry.common.printer_circuit_breaker import PrinterCircuitBreaker
 
 TICKET = {"printRaw": {"data": "H4sIAAAAAAAAA8vIz8kBAAOWMa0DAAAA"}}
 
@@ -71,9 +70,6 @@ def remoto(monkeypatch):
             "driver": "Fiscalberry", "host": r.url, "printerName": "remota"})
         return r
 
-    breaker = PrinterCircuitBreaker()
-    monkeypatch.setattr("fiscalberry.common.printer_circuit_breaker.get_circuit_breaker",
-                        lambda: breaker)
     monkeypatch.setattr(ch.PrinterErrorDetector, "detect_and_publish_error",
                         classmethod(lambda cls, **kw: ("X", "x")))
     yield crear
