@@ -10,7 +10,7 @@ Fiscalberry para Android se compila de dos maneras desde el mismo código:
 | Target               | el del spec de siempre            | API 36 (lo que exige Play)               |
 | Formato              | APK                               | App Bundle (`.aab`) + APK de prueba      |
 | Arquitecturas        | las del spec de siempre           | arm64-v8a, armeabi-v7a, x86_64           |
-| Se actualiza         | sola, bajando el APK del release  | la actualiza Google Play                 |
+| Se actualiza         | a mano, instalando el APK nuevo   | la actualiza Google Play                 |
 | python-for-android   | v2024.01.21                       | v2026.05.09 (NDK r28c, páginas de 16 KB) |
 
 El paquete es el mismo (`com.paxapos.fiscalberry`) y la clave de firma también:
@@ -19,6 +19,15 @@ desinstalar ni volver a vincular el comercio.
 
 Los equipos con Android 5.1 o 6 no ven la app en Play (el mínimo es 7.0): para
 esos sigue estando el APK de GitHub Releases.
+
+El APK de GitHub Releases no se actualiza solo. Para instalar una versión
+nueva, Android le avisa a la app que falta la confirmación del usuario y la app
+tiene que abrir esa pantalla; ese APK no trae quién reciba el aviso (un
+`BroadcastReceiver` de `com.paxapos.fiscalberry.APK_INSTALL_RESULT`), así que
+la instalación no podría terminar. El actualizador lo comprueba antes de
+consultar nada (`android_puede_completar_la_instalacion` en
+`common/updater/appliers.py`) y no baja el APK; el comando remoto `upgrade`
+contesta que ese equipo se actualiza a mano.
 
 ## Qué cambia en la variante de Play
 
@@ -38,7 +47,14 @@ esos sigue estando el APK de GitHub Releases.
   Desde Android 12, si el usuario no dio el permiso de "sin restricciones de
   batería" y la app no está a la vista, Android no deja que el servicio vuelva:
   queda detenido, sin error, hasta que se abra la app
-  (`android_src/.../FiscalberryService.java`).
+  (`android_src/.../FiscalberryService.java`). Ya no en silencio: avisa con una
+  notificación y lo deja anotado (ver "El vigía del servicio de impresión").
+- **Vigía**: un trabajo periódico de Android revisa cada 15 minutos que el
+  servicio siga corriendo y, si no, lo vuelve a iniciar
+  (`android_src/.../Vigia.java`).
+- **Notificación del servicio**: es la de Fiscalberry desde el primer momento
+  y tocarla abre la app. Antes aparecía primero una de relleno de
+  python-for-android (vacía cuando el servicio lo reiniciaba Android).
 - **Código Python**: la pantalla y el servicio son dos procesos y los dos
   desempaquetan el código tras una actualización; lo hacen de a uno
   (`android_src/.../Desempaquetado.java`).
@@ -46,6 +62,120 @@ esos sigue estando el APK de GitHub Releases.
 Todo esto lo aplica `p4a_hooks/play_manifest_hook.py` al compilar. Si el
 manifest no queda como tiene que quedar, o si python-for-android cambió y ya no
 se lo puede adaptar, **el build se corta**: no sale un APK a medias.
+
+## El vigía del servicio de impresión
+
+El servicio de impresión es "sticky": si su proceso muere, Android lo reinicia.
+Pero no siempre. No lo hace si alguien tocó **Detener** en la lista de apps
+activas (Android 13+), tarda cada vez más si el servicio se cae varias veces
+seguidas, y no vuelve a intentarlo después de negarle el reinicio. En esos
+casos nadie imprimía hasta que alguien abría la app.
+
+El vigía (`Vigia.java`) es un trabajo de `JobScheduler`, la agenda de trabajos
+de Android. No usa alarmas exactas ni ninguna biblioteca.
+
+- **Cuándo queda programado**: cada vez que arranca el servicio y al prender el
+  equipo o actualizar la app, siempre que el equipo esté vinculado. Es
+  persistente: sigue programado después de reiniciar el equipo.
+- **Cada cuánto corre**: cada 15 minutos, que es el mínimo de Android. Es un
+  piso, no una garantía: con el equipo quieto, sin cargador y con la pantalla
+  apagada (reposo de Android), los trabajos esperan a la próxima ventana de
+  mantenimiento, y a una app sin "sin restricciones de batería" que nadie abre
+  Android se los va espaciando. Una tablet enchufada no entra en reposo.
+- **Qué mira**: que el equipo esté vinculado (`config.ini`, lo mismo que
+  `Configberry.is_comercio_adoptado()`) y si el servicio corre. Lo da por caído
+  cuando pasan las dos cosas: no escribió su estado en el último minuto
+  (`service_status.json`, que reescribe cada pocos segundos) y su proceso
+  (`com.paxapos.fiscalberry:service_fiscalberryservice`) no existe. No arranca
+  Python para averiguarlo.
+- **Qué hace**: si el servicio está caído, lo inicia igual que al prender el
+  equipo.
+- **Qué no hace**:
+  - Nada en un equipo sin vincular. Si el equipo se desvincula, el vigía deja
+    de estar programado.
+  - Detener o matar al servicio. A uno colgado pero vivo (el proceso existe y
+    no escribe su estado) no lo toca: conserva el permiso para estar en primer
+    plano, y matarlo sin "sin restricciones de batería" lo dejaría detenido.
+  - Insistir: un intento por pasada.
+
+### Cuando Android no deja iniciar el servicio
+
+Desde Android 12 una app en segundo plano solo puede iniciar un servicio en
+primer plano si el usuario le dio **"sin restricciones de batería"** (o si está
+arrancando el equipo o se acaba de actualizar la app). Sin ese permiso el vigía
+no puede levantar el servicio. Lo mismo le pasa a Android cuando reinicia el
+servicio por su cuenta. En los dos casos:
+
+1. Aparece la notificación **"Fiscalberry no está imprimiendo. Tocá para
+   abrir."** Con la app a la vista Android sí deja iniciar el servicio, y la
+   notificación se va sola cuando arranca.
+2. Queda anotado en `arranque_rechazado.json`, al lado de `service_status.json`
+   (en Android, `shared_prefs/Fiscalberry/` dentro de los datos de la app):
+
+   ```json
+   {"ts": 1766440000.123, "origen": "vigia", "motivo": "ForegroundServiceStartNotAllowedException: ..."}
+   ```
+
+   - `ts`: cuándo fue, en segundos (como el `ts` de `service_status.json`).
+   - `origen`: quién intentó iniciar el servicio. `servicio` (Android lo
+     reinició y no lo dejó pasar a primer plano), `vigia` o `arranque` (al
+     prender el equipo o tras una actualización).
+   - `motivo`: el error que devolvió Android.
+
+   Cada rechazo pisa al anterior. El Java no lo borra nunca: lo borra quien lo
+   muestra. En un equipo sin vincular no se escribe ni se avisa nada.
+
+Por eso el permiso de batería es la pieza de la que depende todo lo demás: con
+él, el servicio vuelve solo en la próxima pasada del vigía; sin él, lo más que
+se puede hacer es avisar.
+
+### Lo que ningún código de la app resuelve
+
+- **"Forzar detención"** (y los limpiadores de batería de Xiaomi, Huawei, Oppo,
+  Vivo y algunos Samsung, que hacen lo mismo al cerrar la app desde recientes):
+  Android no le entrega nada a la app, tampoco el vigía ni el arranque del
+  equipo, hasta que alguien la abre. En esos equipos hay que permitir el inicio
+  automático y dejar la app sin restricciones en los ajustes de batería del
+  fabricante.
+- **Batería "Restringida"** (ajustes de la app en Android): Android no corre
+  trabajos ni deja iniciar servicios en primer plano.
+- **Pantalla de bloqueo con PIN o patrón**: después de prender el equipo,
+  Android recién avisa que arrancó cuando alguien lo desbloquea por primera
+  vez. Una tablet dedicada a imprimir conviene que no tenga bloqueo seguro, o
+  tras un corte de luz no imprime hasta que la desbloqueen.
+
+### Notificaciones
+
+| Notificación                      | Canal                 | Número | Importancia          |
+| --------------------------------- | --------------------- | ------ | -------------------- |
+| Servicio de impresión (fija)      | `fiscalberry_service` | 1      | baja (no suena)      |
+| "Fiscalberry no está imprimiendo" | `fiscalberry_avisos`  | 2      | alta (suena y asoma) |
+
+La fija la crea el Java al arrancar el servicio (`Avisos.java`); el servicio
+Python le cambia el texto publicando otra con el mismo canal y el mismo número.
+El canal de relleno de python-for-android ("Background Service1") se borra.
+
+En Android 13+ las notificaciones solo se ven si el usuario dio el permiso
+(`POST_NOTIFICATIONS`). Sin él el servicio corre igual, pero el aviso de que no
+se está imprimiendo no aparece: queda solo lo anotado.
+
+### Permisos
+
+El vigía no agrega ninguno. `android.permission.BIND_JOB_SERVICE` va en la
+declaración del `<service>` (es lo que hace que solo Android pueda usarlo), no
+en la lista de permisos de la app. Que el trabajo siga programado tras un
+reinicio usa `RECEIVE_BOOT_COMPLETED`, que ya estaba por el arranque solo.
+
+### Probarlo en un equipo
+
+```sh
+# Correr el vigía ahora, sin esperar los 15 minutos:
+adb shell cmd jobscheduler run -f com.paxapos.fiscalberry 4801
+# Lo que hizo (y BootReceiver, y el servicio):
+adb logcat -s FiscalberryVigia FiscalberryBoot FiscalberryService
+# Que esté programado:
+adb shell dumpsys jobscheduler | grep -A3 fiscalberry.Vigia
+```
 
 ## Qué controla el workflow
 
@@ -57,10 +187,12 @@ también a mano desde la pestaña Actions.
    hora; lo compilado queda en caché para las corridas siguientes mientras no
    cambien el spec, los hooks ni `android_src/`.
 2. **Controla los archivos compilados** (`build_tools/verificar_android_play.py`):
-   target y Android mínimo, versionCode, permisos, servicio y receptor de
-   arranque, que no se copien los datos a otro equipo, las tres arquitecturas,
-   librerías alineadas a 16 KB (también los módulos que van dentro del paquete
-   de Python) y las clases Java propias.
+   target y Android mínimo, versionCode, permisos, servicio, receptor de
+   arranque y vigía, que no se copien los datos a otro equipo, las tres
+   arquitecturas, librerías alineadas a 16 KB (también los módulos que van
+   dentro del paquete de Python) y las clases Java propias. El manifest se lee
+   del APK de prueba y también del App Bundle, que es lo que se publica; en el
+   App Bundle además se controla que no sea depurable.
 3. **Prueba el APK en emuladores** con Android 7, 11 y 16
    (`build_tools/probar_en_emulador.sh`): que instala y abre, que sin vincular
    no queda el servicio corriendo, que vinculado el servicio vuelve solo al
@@ -123,11 +255,16 @@ repositorio:
   errores de impresión). No usa ubicación, contactos ni archivos del usuario.
 - **Servicio en primer plano** (`connectedDevice`): Play pide describir para
   qué se usa y un video corto mostrándolo (la app recibiendo una comanda e
-  imprimiendo con la pantalla apagada).
+  imprimiendo con la pantalla apagada). Conviene contar ahí que el servicio
+  muestra una notificación fija mientras corre y que la app avisa con otra si
+  deja de imprimir.
 - **Excepción de optimización de batería**
   (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`): Play puede pedir que se justifique.
   El motivo es que un servidor de impresión tiene que recibir comandas con la
-  pantalla apagada.
+  pantalla apagada, y que sin esa excepción Android 12+ no deja volver a
+  iniciar el servicio si se detiene con la app en segundo plano.
+- **El vigía no suma nada que declarar**: es un trabajo de `JobScheduler`, sin
+  permisos nuevos ni alarmas exactas.
 - Clasificación de contenido, público al que apunta, capturas de pantalla y
   descripción de la ficha.
 - Las cuentas de desarrollador **personales** creadas desde noviembre de 2023
