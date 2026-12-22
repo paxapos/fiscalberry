@@ -54,6 +54,33 @@ except ImportError:
 _wakelock = None
 _wifi_lock = None
 
+# Argumento con el que BootReceiver.java inicia el servicio cuando lo levanta el
+# sistema (equipo recién prendido o app recién actualizada) y no la app.
+# python-for-android lo deja en la variable PYTHON_SERVICE_ARGUMENT.
+INICIADO_POR_EL_SISTEMA = "arranque-del-sistema"
+
+
+def _lo_inicio_el_sistema():
+    return os.environ.get("PYTHON_SERVICE_ARGUMENT", "") == INICIADO_POR_EL_SISTEMA
+
+
+def detener_servicio():
+    """
+    Le dice a Android que este servicio terminó (stopSelf).
+
+    Volver de run_service_logic() no alcanza: python-for-android termina el
+    proceso con exit() sin avisarle a Android, y como el servicio es "sticky"
+    Android lo vuelve a levantar a los pocos segundos.
+    """
+    if not ANDROID_AVAILABLE:
+        return
+    try:
+        servicio = PythonService.mService
+        if servicio is not None:
+            servicio.stopSelf()
+    except Exception as e:
+        logger.error(f"No se pudo detener el servicio: {e}")
+
 
 def acquire_wakelock():
     """Adquiere PARTIAL_WAKE_LOCK para mantener la CPU activa."""
@@ -214,23 +241,37 @@ def run_service_logic():
     # Mostrar notificación
     show_foreground_notification()
     
-    # Adquirir locks
-    if acquire_wakelock():
-        logger.debug("WakeLock adquirido")
-    if acquire_wifi_lock():
-        logger.debug("WiFiLock adquirido")
-    
     try:
         configberry = Configberry()
 
         # Esperar adopción si es necesario
         if not configberry.is_comercio_adoptado():
+            if _lo_inicio_el_sistema():
+                # Lo levantó el sistema (equipo recién prendido o app recién
+                # actualizada) en un equipo que nunca se vinculó: no hay nada
+                # que imprimir. Quedarse esperando sería una notificación fija
+                # y la CPU y el WiFi retenidos para siempre en el teléfono de
+                # alguien que instaló la app y no la usó. Cuando el equipo se
+                # vincule, la app inicia el servicio como siempre.
+                logger.info("Equipo sin vincular: el servicio no queda corriendo "
+                            "(se inicia al vincular el equipo desde la app).")
+                detener_servicio()
+                return
+
             logger.debug("Comercio no adoptado. Esperando adopción...")
             while True:
                 sleep(30)
                 if configberry.is_comercio_adoptado():
                     logger.info("Comercio adoptado exitosamente")
                     break
+
+        # Adquirir locks. Recién acá: mientras se espera la vinculación no hay
+        # ninguna conexión que mantener viva, y retener la CPU y el WiFi sin
+        # motivo es batería que se va (y Google Play lo penaliza).
+        if acquire_wakelock():
+            logger.debug("WakeLock adquirido")
+        if acquire_wifi_lock():
+            logger.debug("WiFiLock adquirido")
 
         # Loop de vida del servicio con retry + backoff. Antes, cualquier
         # excepción (config a medias, red caída al arrancar, etc.) terminaba

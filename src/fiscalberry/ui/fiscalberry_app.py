@@ -88,6 +88,9 @@ class FiscalberryApp(App):
 
     # Asistente de impresoras (#173): solo Windows de escritorio.
     printer_wizard_available = BooleanProperty(False)
+
+    # Botón "Iniciar/Detener servicio": solo en escritorio (ver _preparar_botonera).
+    service_toggle_available = BooleanProperty(True)
     
     def __init__(self, **kwargs):
         logger.debug("Inicializando FiscalberryApp...")
@@ -281,6 +284,8 @@ class FiscalberryApp(App):
                 logger.debug("Archivo KV cargado")
         except Exception as e:
             logger.error(f"Error cargando archivo KV: {e}")
+
+        self._preparar_botonera(is_android)
 
         # Asistente de impresoras (#173): solo Windows; Linux y Android siguen
         # como siempre.
@@ -1206,6 +1211,16 @@ class FiscalberryApp(App):
             Thread(target=cerrar, daemon=True).start()
         except Exception as e:
             logger.warning(f"Error cerrando SocketIO local de la UI: {e}")
+
+    def _preparar_botonera(self, is_android):
+        """Decide qué botones de la pantalla principal tienen sentido acá.
+
+        En Android la impresión corre en el servicio en primer plano, que es
+        otro proceso: desde la pantalla no se lo detiene (`on_stop_service`
+        solo cambiaba un texto). Un botón "Detener servicio" que no detiene
+        nada confunde, así que en Android no se muestra.
+        """
+        self.service_toggle_available = not is_android
 
     def on_toggle_service(self):
         """Llamado desde la GUI para alternar el estado del servicio."""
