@@ -6,100 +6,192 @@ Driver Bluetooth para impresoras ESC/POS en Android
 Compatible con impresoras SmartPOS Payway y similares
 """
 
-import os
-from threading import Lock
+import threading
+import time
+from contextlib import contextmanager
 
 from escpos.escpos import Escpos
 from escpos.exceptions import DeviceNotFoundError
 
+from fiscalberry.common.android_context import get_android_context
 from fiscalberry.common.fiscalberry_logger import getLogger
+from fiscalberry.common.printer_health import (
+    BLUETOOTH_APAGADO, SIN_PERMISO_BLUETOOTH, PrinterProblem)
 
 logger = getLogger("BluetoothPrinter")
 
 # Detectar si estamos en Android
 ANDROID = False
 try:
-    from jnius import autoclass, cast
+    from jnius import autoclass
     ANDROID = True
     logger.debug("Módulo Bluetooth Android disponible")
 except ImportError:
     logger.warning("jnius no disponible - Bluetooth solo funciona en Android")
+
+# El `timeout` de la impresora no se usaba, así que puede haber configuraciones
+# con cualquier valor: menos que esto cortaría envíos normales.
+PLAZO_MINIMO = 5.0
+
+# Bytes por envío. Cada envío tiene su plazo: con el ticket entero de una vez,
+# una imagen grande en una impresora lenta lo vencería estando todo bien.
+TANDA = 4096
+
+_PERMISO_CONCEDIDO = 0  # PackageManager.PERMISSION_GRANTED
+
+
+class ErrorBluetooth(OSError):
+    """La conexión con la impresora falló, se cortó o no avanzó a tiempo."""
+
+
+class _Vigia:
+    """Corta la operación de Bluetooth que pasa su plazo.
+
+    Un BluetoothSocket no tiene tiempo límite: connect() y write() esperan lo
+    que haga falta, y la única forma de abortarlos es cerrar el socket desde
+    otro hilo. Ese hilo es este, uno por conexión, que duerme hasta el plazo.
+
+    Es un Thread común y no un threading.Timer: pyjnius solo desengancha de
+    Java a los hilos que corren Thread.run (Timer lo redefine), y un hilo que
+    termina enganchado mata el proceso.
+    """
+
+    def __init__(self, cortar):
+        self._cortar = cortar
+        self._cond = threading.Condition()
+        self._vence = None
+        self._terminado = False
+        self._hilo = None
+        self.vencio = False
+
+    @contextmanager
+    def plazo(self, segundos):
+        with self._cond:
+            self._vence = time.monotonic() + segundos
+            if self._hilo is None:
+                self._hilo = threading.Thread(
+                    target=self._vigilar, name="bluetooth-plazo", daemon=True)
+                self._hilo.start()
+            else:
+                self._cond.notify()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._vence = None
+
+    def terminar(self):
+        with self._cond:
+            self._terminado = True
+            self._cond.notify()
+
+    def _vigilar(self):
+        with self._cond:
+            while not self._terminado:
+                if self._vence is None:
+                    self._cond.wait()
+                    continue
+                falta = self._vence - time.monotonic()
+                if falta <= 0:
+                    self.vencio = True
+                    break
+                self._cond.wait(falta)
+            else:
+                return
+        self._cortar()
 
 
 class BluetoothConnection:
     """
     Conexión Bluetooth a impresora ESC/POS usando Android BluetoothSocket.
     """
-    
+
     def __init__(self, mac_address, timeout=10):
         """
-        Inicializa conexión Bluetooth.
-        
         Args:
             mac_address (str): Dirección MAC de la impresora (ej: "00:11:22:AA:BB:CC")
-            timeout (int): Timeout de conexión en segundos
+            timeout (int | float): Segundos que puede tardar la conexión y
+                cada envío antes de darlos por colgados
         """
         if not ANDROID:
             raise RuntimeError("Bluetooth solo está disponible en Android")
-        
+
         self.mac_address = mac_address.upper().replace("-", ":")
-        self.timeout = timeout
+        self.plazo = max(float(timeout), PLAZO_MINIMO)
         self.socket = None
         self.output_stream = None
         self.input_stream = None
-        self._lock = Lock()
+        self._lock = threading.Lock()
+        self._vigia = _Vigia(self._cortar_por_plazo)
         self.connected = False
-        
-        logger.debug(f"BluetoothConnection inicializada para MAC: {self.mac_address}")
-    
+
+    def _cortar_por_plazo(self):
+        socket = self.socket
+        if socket is None:
+            return
+        try:
+            socket.close()
+        except Exception as e:
+            logger.debug(f"No se pudo cerrar el socket Bluetooth vencido: {e}")
+
+    def _error(self, que, causa):
+        if self._vigia.vencio:
+            return ErrorBluetooth(
+                f"{que} {self.mac_address}: no hubo respuesta en {self.plazo:g} s")
+        return ErrorBluetooth(f"{que} {self.mac_address}: {causa}")
+
+    def _verificar_permiso(self):
+        """Desde Android 12 conectar exige el permiso de "dispositivos
+        cercanos". El servicio no lo puede pedir (lo pide la app): acá solo se
+        avisa que falta, que si no la falla parece de la impresora."""
+        try:
+            if autoclass('android.os.Build$VERSION').SDK_INT < 31:
+                return
+            contexto = get_android_context()
+            concedido = (contexto is None or contexto.checkSelfPermission(
+                "android.permission.BLUETOOTH_CONNECT") == _PERMISO_CONCEDIDO)
+        except Exception as e:
+            # Si no se puede averiguar, que lo diga el intento de conexión.
+            logger.debug(f"No se pudo consultar el permiso de Bluetooth: {e}")
+            return
+        if not concedido:
+            raise PrinterProblem(
+                SIN_PERMISO_BLUETOOTH, "falta el permiso BLUETOOTH_CONNECT")
+
     def connect(self):
         """
         Establece conexión Bluetooth con la impresora.
-        
+
         Returns:
             bool: True si la conexión fue exitosa
         """
+        self._verificar_permiso()
+        self._vigia.terminar()
+        self._vigia = _Vigia(self._cortar_por_plazo)
         try:
-            logger.debug(f"Conectando a impresora Bluetooth: {self.mac_address}")
-            
-            # Obtener adaptador Bluetooth
-            BluetoothAdapter = autoclass('android.bluetooth.BluetoothAdapter')
-            BluetoothDevice = autoclass('android.bluetooth.BluetoothDevice')
-            BluetoothSocket = autoclass('android.bluetooth.BluetoothSocket')
-            UUID = autoclass('java.util.UUID')
-            
-            adapter = BluetoothAdapter.getDefaultAdapter()
-            
+            adapter = autoclass('android.bluetooth.BluetoothAdapter').getDefaultAdapter()
             if adapter is None:
                 raise RuntimeError("No hay adaptador Bluetooth en este dispositivo")
-            
             if not adapter.isEnabled():
-                logger.error("Bluetooth está desactivado")
-                raise RuntimeError("Por favor activa el Bluetooth")
-            
-            # Obtener dispositivo por MAC
+                raise PrinterProblem(BLUETOOTH_APAGADO, "el adaptador Bluetooth está apagado")
+
             device = adapter.getRemoteDevice(self.mac_address)
-            
             if device is None:
-                raise RuntimeError(f"No se pudo obtener dispositivo Bluetooth: {self.mac_address}")
-            
-            logger.debug(f"Dispositivo encontrado: {device.getName() or 'Sin nombre'}")
-            
+                raise RuntimeError("Android no devolvió el dispositivo")
+
             # UUID estándar para Serial Port Profile (SPP)
             # Este es el UUID que usan la mayoría de impresoras Bluetooth
-            spp_uuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-            
-            # Crear socket Bluetooth
-            logger.debug("Creando BluetoothSocket...")
-            
+            spp_uuid = autoclass('java.util.UUID').fromString(
+                "00001101-0000-1000-8000-00805F9B34FB")
+
             # Intentar primero con secure socket
             try:
                 self.socket = device.createRfcommSocketToServiceRecord(spp_uuid)
             except Exception as e:
-                logger.warning(f"No se pudo crear socket seguro, intentando insecure: {e}")
+                logger.debug(f"No se pudo crear socket seguro, intentando insecure: {e}")
                 # Fallback a socket inseguro (algunos dispositivos lo requieren)
                 self.socket = device.createInsecureRfcommSocketToServiceRecord(spp_uuid)
-            
+
             # Cancelar discovery para mejorar performance. Es solo eso, una
             # mejora: desde Android 12 consultarlo exige el permiso de escaneo
             # y, si falta, no puede impedir imprimir en una impresora que ya
@@ -109,120 +201,104 @@ class BluetoothConnection:
                     adapter.cancelDiscovery()
             except Exception as e:
                 logger.debug(f"No se pudo consultar/cancelar el discovery: {e}")
-            
-            # Conectar socket
-            logger.debug("Conectando socket Bluetooth...")
-            self.socket.connect()
-            
-            # Obtener streams de entrada/salida
+
+            with self._vigia.plazo(self.plazo):
+                self.socket.connect()
+
             self.output_stream = self.socket.getOutputStream()
             self.input_stream = self.socket.getInputStream()
-            
             self.connected = True
-            logger.debug(f"✓ Conectado exitosamente a {self.mac_address}")
-            
+            logger.debug(f"Conectado a {self.mac_address}")
             return True
-            
-        except Exception as e:
-            logger.error(f"Error conectando Bluetooth: {e}", exc_info=True)
+
+        except PrinterProblem:
             self.close()
-            raise RuntimeError(f"No se pudo conectar a la impresora Bluetooth: {e}")
-    
+            raise
+        except Exception as e:
+            # Sin traza ni error en el log: una impresora apagada falla igual
+            # en cada reintento, y el spooler y la pantalla ya lo informan.
+            logger.debug(f"Error conectando Bluetooth: {e}", exc_info=True)
+            error = self._error("No se pudo conectar a la impresora Bluetooth", e)
+            self.close()
+            raise error from e
+
     def write(self, data):
         """
         Escribe datos a la impresora Bluetooth.
-        
+
         Args:
-            data (bytes): Datos a enviar
+            data (bytes | str): Datos a enviar
         """
         if not self.connected or self.output_stream is None:
-            raise RuntimeError("No hay conexión Bluetooth activa")
-        
+            raise ErrorBluetooth("No hay conexión Bluetooth activa")
+
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        # `bytes` y no una lista de números: pyjnius lo copia a Java de una
+        # vez; con la lista era una llamada a Java por cada byte.
+        data = bytes(data)
+
         with self._lock:
             try:
-                if isinstance(data, str):
-                    data = data.encode('utf-8')
-                
-                # Convertir bytes Python a array Java
-                jbytes = []
-                for byte in data:
-                    # Convertir a signed byte para Java (-128 a 127)
-                    jbytes.append(byte if byte < 128 else byte - 256)
-                
-                # Escribir al stream
-                self.output_stream.write(jbytes)
-                self.output_stream.flush()
-                
-                logger.debug(f"Enviados {len(data)} bytes vía Bluetooth")
-                
+                for desde in range(0, len(data), TANDA):
+                    tanda = data[desde:desde + TANDA]
+                    with self._vigia.plazo(self.plazo):
+                        self.output_stream.write(tanda, 0, len(tanda))
+                with self._vigia.plazo(self.plazo):
+                    self.output_stream.flush()
             except Exception as e:
-                logger.error(f"Error escribiendo a Bluetooth: {e}", exc_info=True)
                 self.connected = False
-                raise RuntimeError(f"Error enviando datos: {e}")
-    
+                raise self._error("Se cortó el envío a la impresora Bluetooth", e) from e
+
     def read(self, size=1):
         """
         Lee datos de la impresora (si soporta respuestas).
-        
+
         Args:
             size (int): Cantidad de bytes a leer
-            
+
         Returns:
             bytes: Datos leídos
         """
         if not self.connected or self.input_stream is None:
-            raise RuntimeError("No hay conexión Bluetooth activa")
-        
+            raise ErrorBluetooth("No hay conexión Bluetooth activa")
+
         try:
             available = self.input_stream.available()
             if available > 0:
                 jbytes = []
                 for _ in range(min(size, available)):
                     jbytes.append(self.input_stream.read())
-                
+
                 # Convertir signed bytes Java a unsigned Python
                 return bytes([(b + 256) if b < 0 else b for b in jbytes])
-            
+
             return b''
-            
+
         except Exception as e:
-            logger.error(f"Error leyendo de Bluetooth: {e}")
+            logger.debug(f"Error leyendo de Bluetooth: {e}")
             return b''
-    
+
     def close(self):
         """Cierra la conexión Bluetooth."""
-        logger.debug(f"Cerrando conexión Bluetooth: {self.mac_address}")
-        
-        try:
-            if self.output_stream:
-                self.output_stream.close()
-        except:
-            pass
-        
-        try:
-            if self.input_stream:
-                self.input_stream.close()
-        except:
-            pass
-        
-        try:
-            if self.socket:
-                self.socket.close()
-        except:
-            pass
-        
+        self._vigia.terminar()
+        for recurso in (self.output_stream, self.input_stream, self.socket):
+            try:
+                if recurso:
+                    recurso.close()
+            except Exception:
+                pass
+
         self.connected = False
         self.socket = None
         self.output_stream = None
         self.input_stream = None
-        
-        logger.debug("Conexión Bluetooth cerrada")
-    
+
     def __enter__(self):
         """Context manager entry."""
         self.connect()
         return self
-    
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Context manager exit."""
         self.close()
@@ -248,7 +324,8 @@ class BluetoothPrinter(Escpos):
         """
         Args:
             mac_address (str): Dirección MAC de la impresora
-            timeout (int | float): Timeout de conexión, en segundos
+            timeout (int | float): Segundos que puede tardar la conexión y
+                cada envío
         """
         Escpos.__init__(self, *args, **kwargs)
         self.mac_address = mac_address
@@ -268,9 +345,11 @@ class BluetoothPrinter(Escpos):
     def open(self, raise_not_found=True):
         """Conecta con la impresora.
 
-        Si no se puede (apagada, fuera de alcance, Bluetooth desactivado) lanza
-        DeviceNotFoundError, el mismo error que una impresora de red caída: así
-        el spooler reintenta y la pantalla lo informa igual que el resto.
+        Si no se puede (apagada, fuera de alcance) lanza DeviceNotFoundError,
+        el mismo error que una impresora de red caída: así el spooler reintenta
+        y la pantalla lo informa igual que el resto. Lo que se arregla en el
+        equipo y no en la impresora (Bluetooth apagado, permiso sin conceder)
+        sale como PrinterProblem, con su propio mensaje.
         """
         if self._device:
             self.close()
@@ -280,11 +359,13 @@ class BluetoothPrinter(Escpos):
             conexion.connect()
         except Exception as e:
             self._device = None
-            if raise_not_found:
-                raise DeviceNotFoundError(
-                    f"Could not open Bluetooth printer {self.mac_address}:\n{e}")
-            logger.error(f"Impresora Bluetooth {self.mac_address} no encontrada: {e}")
-            return
+            if not raise_not_found:
+                logger.error(f"Impresora Bluetooth {self.mac_address} no encontrada: {e}")
+                return
+            if isinstance(e, PrinterProblem):
+                raise
+            raise DeviceNotFoundError(
+                f"Could not open Bluetooth printer {self.mac_address}:\n{e}") from e
         self._device = conexion
 
     def _raw(self, msg):
@@ -456,6 +537,7 @@ def get_paired_printers():
 __all__ = [
     'BluetoothPrinter',
     'BluetoothConnection',
+    'ErrorBluetooth',
     'scan_bluetooth_printers',
     'pair_bluetooth_device',
     'get_paired_printers'
