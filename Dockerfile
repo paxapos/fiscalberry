@@ -19,8 +19,8 @@ ENV CONFIG_FILE_PATH="./"
 # docker build -t fiscalberry2 . 
 
 #para buildear asw
-# docker build -t yoalevilar/fiscalberry:3 . --no-cache
+# docker build -t fiscalberry:3 . --no-cache
 
 # y ejecutarlo asi:
 # en la carpeta openvpn guardar todos los archivos de config para conectar con openvpn server
-# docker run -d --name fiscalberry --privileged --env=CONFIG_FILE_PATH=/fiscalberry --volume=C:\fiscalberry:/fiscalberry -p 12000:12000 --restart=always yoalevilar/fiscalberry:3
+# docker run -d --name fiscalberry --privileged --env=CONFIG_FILE_PATH=/fiscalberry --volume=C:\fiscalberry:/fiscalberry -p 12000:12000 --restart=always fiscalberry:3

@@ -12,7 +12,6 @@ setup(
     version='3.7.1',
     description='Proyecto con interfaz Kivy y consola',
     author='Ale Vilar',
-    author_email='alevilar@gmail.com',
     license='MIT',
     classifiers=[
         'License :: OSI Approved :: MIT License',

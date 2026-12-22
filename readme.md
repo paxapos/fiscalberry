@@ -145,7 +145,6 @@ Action**, no hace falta crearlo a mano.
 # ¿Qué es?
 
 Fiscalberry es un servidor de websockets desarrollado en Python pensado para que corra en una raspberry-pi (de ahí viene el nombre de este proyecto). **Pero funciona perfectamente en otros sistemas operativos.**
-![fiscalberry JSON](http://alevilar.com/uploads/entendiendo%20fiscalberry.jpg)
 
 # ¿Qué impresoras son compatibles?
 

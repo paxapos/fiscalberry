@@ -60,11 +60,11 @@ def test_respeta_un_host_ya_configurado(config_dir):
     """Si alguien apuntó el equipo a otro servidor, no se lo cambiamos."""
     _escribir_config(config_dir,
                      "[SERVIDOR]\nuuid = abc-123\n"
-                     "sio_host = https://dev2.paxapos.com\n")
+                     "sio_host = https://servidor-de-pruebas.example.com\n")
 
     cfg = Configberry()
 
-    assert cfg.get("SERVIDOR", "sio_host") == "https://dev2.paxapos.com"
+    assert cfg.get("SERVIDOR", "sio_host") == "https://servidor-de-pruebas.example.com"
 
 
 def test_la_reparacion_queda_en_disco(config_dir):
