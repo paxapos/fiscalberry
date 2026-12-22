@@ -9,9 +9,15 @@
 >   (WAL), dedup por `job_id` (`INSERT OR IGNORE`), reintentos con backoff y
 >   recuperación al reiniciar (`_recover_on_start`). El ACK MQTT se hace al
 >   **persistir**, no al imprimir → no se pierden tickets por impresora caída.
-> - **Circuit breaker por impresora** (`common/printer_circuit_breaker.py`):
->   estados `closed/open/half_open`; tras N fallos consecutivos deja de martillar
->   el driver y reintenta pasado un cooldown.
+> - **Impresora caída: la espera es de la impresora, no del ticket**
+>   (`common/print_spooler.py`). Con una impresora que no imprime se prueba con
+>   un solo ticket por espera (10 s, 20 s y después cada 30 s), haya los
+>   que haya en su cola, y el log lo dice una vez y después cada 5 minutos. Tras
+>   el primer fallo se prueba enseguida con otro ticket, por si el problema era
+>   de ese ticket y no de la impresora; las pruebas van rotando entre los
+>   tickets que esperan. Cuando la impresora vuelve, sale todo sin más espera.
+>   Las esperas usan el reloj monotónico: un cambio de hora del equipo no las
+>   altera. Reemplaza al circuit breaker por impresora, que ya no existe.
 > - **ErrorPublisher no bloqueante** (`common/rabbitmq/error_publisher.py`):
 >   `publish_error()` encola y retorna de inmediato; un worker de fondo publica a
 >   `fiscalberry/errors/{tenant}`. Nunca bloquea impresión, **sanea** datos
