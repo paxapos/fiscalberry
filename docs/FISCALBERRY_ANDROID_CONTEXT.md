@@ -45,10 +45,11 @@ fiscalberry/
 │   └── fiscalberry/
 │       ├── version.py             # VERSION = "2.0.1"
 │       ├── android/               # ← CÓDIGO ESPECÍFICO ANDROID
-│       │   ├── permissions.py     # Sistema de permisos runtime
+│       │   ├── permissions.py     # Permisos que se piden al usuario
+│       │   ├── salud.py           # Batería, segundo plano y notificaciones
 │       │   ├── app/               # Android UI (Kivy)
 │       │   │   ├── main.py        # Entry real UI
-│       │   │   └── service.py     # Foreground service UI
+│       │   │   └── service.py     # Servicio de impresión (otro proceso)
 │       │   └── headless/          # Android CLI
 │       │       ├── main.py        # Entry CLI
 │       │       ├── service.py     # Foreground service CLI
@@ -56,9 +57,7 @@ fiscalberry/
 │       ├── ui/                    # UI Kivy (compartida Desktop/Android)
 │       │   ├── fiscalberry_app.py # FiscalberryApp (846 líneas)
 │       │   ├── adopt_screen.py
-│       │   ├── login_screen.py
 │       │   ├── main_screen.py
-│       │   ├── permissions_screen.py
 │       │   ├── log_screen.py
 │       │   ├── kv/                # Archivos .kv
 │       │   └── assets/
@@ -149,35 +148,44 @@ runpy.run_module('fiscalberry.android.app.main', run_name='__main__')
 runpy.run_module('fiscalberry.android.headless.main', run_name='__main__')
 ```
 
-### 2. Sistema de Permisos
+### 2. Permisos que se piden al usuario
 
 #### [permissions.py](src/fiscalberry/android/permissions.py)
 
-Maneja permisos runtime según versión de Android:
+Qué permisos hacen falta depende de la versión de Android, y solo se piden los
+que el APK instalado declara (la variante de Play no declara almacenamiento,
+y el Bluetooth viejo solo hasta Android 11). La ubicación no se pide en
+ninguna versión: Fiscalberry usa impresoras Bluetooth ya emparejadas, no busca
+equipos nuevos.
 
-| API Level | Permisos Especiales                     |
-| --------- | --------------------------------------- |
-| < 29      | `READ/WRITE_EXTERNAL_STORAGE`           |
-| 31+       | `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`   |
-| 23+       | `ACCESS_COARSE_LOCATION` (para BT scan) |
+| Android          | Permisos                                |
+| ---------------- | --------------------------------------- |
+| todos            | `BLUETOOTH`, `BLUETOOTH_ADMIN` y los de red, que no abren diálogo |
+| hasta 12 (< 33)  | `READ/WRITE_EXTERNAL_STORAGE`           |
+| 12+ (31)         | `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`   |
+| 13+ (33)         | `POST_NOTIFICATIONS`                    |
 
-**Funciones principales**:
+- `get_required_permissions()`: la lista para este equipo.
+- `check_all_permissions()`: `{'all_granted': bool, 'missing': [...]}`.
+- `request_all_permissions(callback_on_complete=None)`: abre un solo diálogo
+  con los que faltan. Devuelve `True` si lo abrió. El callback recibe `True` o
+  `False` cuando el usuario contestó, en el hilo de la pantalla.
 
-- `get_required_permissions()` - Lista según API level
-- `check_all_permissions()` - Verifica otorgados
-- `request_all_permissions(callback)` - Solicita con callback
-- `request_bluetooth_permissions()` - Específico BT
+Los permisos solo se pueden pedir desde la pantalla. El servicio no puede:
+cuando le falta uno lo informa (ver "Salud" más abajo y, para Bluetooth, el
+problema 3).
 
-### 3. Servicio Foreground
+### 3. Servicio de impresión
 
-#### [android/app/service.py](src/fiscalberry/android/app/service.py) - UI
+#### [android/app/service.py](src/fiscalberry/android/app/service.py)
 
-**Funciones críticas**:
+Corre en otro proceso (`com.paxapos.fiscalberry:service_fiscalberryservice`),
+como servicio en primer plano, y es el dueño de Socket.IO y de MQTT. La
+pantalla no abre conexiones: lee el estado que el servicio publica en
+`service_status.json` (ver
+[conexion-y-estado-del-servicio.md](conexion-y-estado-del-servicio.md)).
 
-- `create_notification_channel()` - API 26+ (Android 8.0+)
-- `show_foreground_notification()` - Mantiene servicio vivo
-- `request_battery_exemption()` - Evita Doze mode
-- `run_service_logic()` - Loop principal con `ServiceController`
+Cómo se mantiene vivo está en "El servicio en segundo plano", más abajo.
 
 #### [android/headless/service.py](src/fiscalberry/android/headless/service.py) - CLI
 
@@ -222,11 +230,9 @@ flowchart TD
     B --> C[android.app.main.py]
     C --> D[desktop.main → FiscalberryApp]
 
-    D --> E{Permisos OK?}
-    E -->|No| F[PermissionsScreen]
-    E -->|Sí| G[MainScreen]
+    D --> G[MainScreen]
 
-    D --> H[Inicia foreground service]
+    D --> H[Equipo vinculado: inicia el servicio]
     H --> I[service.py]
     I --> J[ServiceController]
 
@@ -258,8 +264,8 @@ NotificationBuilder = autoclass('android.app.Notification$Builder')
 NotificationManager = autoclass('android.app.NotificationManager')
 NotificationChannel = autoclass('android.app.NotificationChannel')  # API 26+
 
-# Power
-PowerManager = autoclass('android.os.PowerManager')
+# Los servicios del sistema se piden por nombre; el objeto ya viene con su tipo
+energia = PythonService.mService.getSystemService("power")
 
 # Bluetooth
 BluetoothAdapter = autoclass('android.bluetooth.BluetoothAdapter')
@@ -297,6 +303,10 @@ rm -rf .buildozer/android/platform/build-*
 adb logcat | grep -E "(python|fiscalberry|kivy)"
 ```
 
+Los logs de la app están en su carpeta privada
+(`shared_prefs/Fiscalberry/logs/`); se ven desde la pantalla "Ver Logs". Ver
+"Logs" más abajo.
+
 ---
 
 ## 🐛 Problemas Conocidos y Soluciones
@@ -307,10 +317,14 @@ adb logcat | grep -E "(python|fiscalberry|kivy)"
 - **Solución**: Removidas todas las imágenes, UI usa colores sólidos
 - **Archivos afectados**: `fiscalberry_app.py`, archivos `.kv`
 
-### 2. Servicio muerto por Doze mode
+### 2. El servicio deja de imprimir con la pantalla apagada
 
-- **Causa**: Android mata servicios después de 30 min en Doze
-- **Solución**: `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` + solicitud runtime
+- **Causa**: casi nunca es el reposo de Android (Doze): un servicio en primer
+  plano conserva la red. Lo que pasa es que el proceso muere (falta de
+  memoria, un limpiador del fabricante, un error) y Android no lo deja volver
+  a primer plano sin "sin restricciones de batería"; o que la CPU o el WiFi se
+  duermen y las conexiones se caen
+- **Solución**: ver "El servicio en segundo plano"
 
 ### 3. Bluetooth no funciona en Android 12+
 
@@ -333,6 +347,154 @@ adb logcat | grep -E "(python|fiscalberry|kivy)"
 
 - **Documentado en**: [PROBLEMA_KIVY_PYTHON312_ANDROID.md](docs/PROBLEMA_KIVY_PYTHON312_ANDROID.md)
 - **Solución**: Recipes customizados en `my_recipes/`
+
+---
+
+## El servicio en segundo plano
+
+Todo lo que sigue es de `android/app/service.py`, salvo donde dice otra cosa.
+
+### Cuándo corre y cuándo se detiene
+
+- **Sin vincular no corre.** Lo inicie quien lo inicie (la app, el arranque
+  del equipo, una actualización, el vigía), si el equipo no está vinculado el
+  servicio se detiene (`stopSelf`) y no queda ninguna notificación. La
+  pantalla lo inicia cuando el equipo queda vinculado.
+- **Vinculado no sale nunca.** Arma el `ServiceController` y lo vuelve a armar
+  cada vez que termina:
+  - si pidieron reiniciarlo (el comando remoto `restart`), enseguida;
+  - si terminó por un error, después de la espera de `Reintentos` (de 1 a
+    30 s, la misma regla que usan las conexiones). La espera vuelve a empezar
+    de abajo cuando los servicios anduvieron más de un minuto. El mismo error
+    repetido deja la traza una sola vez y después una línea cada 10 intentos.
+- **Si lo desvinculan**, lo nota en alrededor de medio minuto, corta las
+  conexiones, suelta la CPU y el WiFi y se detiene.
+
+### CPU y WiFi retenidos
+
+| Qué  | Cómo                                           | Cuándo                          |
+| ---- | ---------------------------------------------- | ------------------------------- |
+| CPU  | `PARTIAL_WAKE_LOCK`, sin cuenta de referencias | mientras el equipo esté vinculado |
+| WiFi | `WIFI_MODE_FULL_HIGH_PERF`, sin cuenta         | lo mismo                        |
+
+Los dos quedan en el log al tomarlos ("CPU retenida: sí").
+
+**Por qué se retiene la CPU.** Los keepalive de MQTT y de Socket.IO son
+temporizadores del proceso. Con la pantalla apagada Android suspende la CPU,
+los temporizadores no corren, el servidor da la conexión por muerta y los
+tickets no llegan hasta que alguien prende la pantalla. Estar en primer plano
+no lo evita.
+
+**El costo.** Google Play mide cuánto tiempo cada app retiene la CPU (Android
+vitals, "excessive partial wake locks": más de 2 horas por día en más del 5 %
+de las sesiones) y desde marzo de 2026 puede bajar la visibilidad de la app en
+la tienda. Un servidor de impresión que recibe tickets a toda hora lo supera
+siempre. Se decidió que la conexión va primero. Si Play lo marca, la
+alternativa es soltar la CPU y aceptar que con la pantalla apagada los tickets
+lleguen tarde; no hay forma de tener las dos cosas sin mensajes push (FCM), que
+se descartaron.
+
+**El modo del WiFi.** `WIFI_MODE_FULL_HIGH_PERF` es el único que vale con la
+pantalla apagada o la app en segundo plano. `WIFI_MODE_FULL_LOW_LATENCY`
+(Android 10+) solo vale con la pantalla prendida y la app al frente. Desde
+Android 14 el sistema trata al primero como si fuera el segundo: ahí ningún
+modo evita el ahorro de energía del WiFi con la pantalla apagada, y la
+conexión depende de los keepalive y de reconectar rápido cuando vuelve la red
+(`monitor_de_red.py`). En un local conviene dejar la tablet enchufada y con la
+pantalla prendida.
+
+### La notificación fija
+
+El servicio pasa a primer plano en el Java (`FiscalberryService`, canal
+`fiscalberry_service`, número 1) con el texto "Iniciando el servicio de
+impresión…". Python no vuelve a pedir el primer plano: cuando cambia el estado
+publica otra notificación con el mismo número.
+
+| Título                        | Cuándo                                                   |
+| ----------------------------- | -------------------------------------------------------- |
+| Listo para imprimir           | MQTT conectado (por ahí llegan los tickets)              |
+| Conectando…                   | primer intento, todavía no falló nada                    |
+| Sin conexión, reintentando…   | hubo un error de conexión, no hay red, o los servicios están entre un intento y el siguiente |
+| No está imprimiendo           | una impresora con problemas; abajo va cuál (lo mismo que la pantalla principal) |
+
+Si hay un problema de salud (ver abajo), el segundo renglón dice "Falta un
+permiso: tocá para abrir". Tocarla abre la app como lo hace su ícono.
+
+El estado sale de `service_status.json`, que un hilo relee cada 5 segundos;
+solo se publica cuando el texto cambia. En Android 7 (sin canales) la
+notificación se arma sin canal y con prioridad baja. En el APK de GitHub, que
+no trae `FiscalberryService.java`, el canal lo crea Python si no existe.
+
+### Salud: lo que le deja a Android cortar el servicio
+
+[salud.py](src/fiscalberry/android/salud.py) lee del sistema:
+
+| Clave                        | Qué es                                              | Android |
+| ---------------------------- | --------------------------------------------------- | ------- |
+| `sin_restriccion_de_bateria` | el usuario dejó a la app "sin restricciones"        | todos   |
+| `segundo_plano_restringido`  | batería "Restringida" en los ajustes de la app      | 9+      |
+| `notificaciones`             | la app puede mostrar notificaciones                 | todos   |
+| `arranque_rechazado`         | Android se negó a iniciar el servicio (lo anota el Java) | -  |
+
+Cada valor es `True`, `False` o `None` (no se pudo saber; nunca cuenta como
+problema). `problemas(salud)` devuelve los códigos de lo que está mal, del más
+grave al menos: `segundo_plano`, `bateria`, `arranque_rechazado`,
+`notificaciones`. `abrir_ajuste(problema)` abre la pantalla de Android donde
+se arregla (solo desde la pantalla de la app).
+
+- El servicio la publica en `service_status.json` (clave `salud`) y deja una
+  línea en el log al arrancar y cada vez que cambia: "Salud en Android: …
+  Android puede cortar el servicio: …".
+- La pantalla la lee al abrirse y al volver al frente, y muestra el aviso.
+- Cuando el servicio ya corre borra `arranque_rechazado.json`: el rechazo
+  queda en el log y deja de mostrarse como pendiente.
+
+### Logs
+
+Cada proceso escribe su archivo, en `shared_prefs/Fiscalberry/logs/`:
+
+| Archivo               | Quién                                          |
+| --------------------- | ---------------------------------------------- |
+| `fiscalberry.log`     | el servicio de impresión                       |
+| `fiscalberry-ui.log`  | la pantalla                                    |
+| `crash-servicio.log`  | errores nativos del servicio (ver abajo)       |
+
+Antes los dos procesos escribían el mismo archivo y, cuando uno lo rotaba, lo
+del otro se perdía. "Ver Logs", "Compartir" y el diagnóstico para soporte leen
+los dos y los muestran juntos, ordenados por hora
+(`fiscalberry_logger.readLogTail`). En el escritorio sigue habiendo un solo
+`fiscalberry.log`.
+
+### Por qué se cayó
+
+- **Excepciones sin atajar** del servicio (en el hilo principal o en
+  cualquier otro, incluido un import que falla después de una actualización):
+  van a `fiscalberry.log` con su traza.
+- **Errores nativos** (una librería que revienta): `faulthandler` deja la pila
+  de cada hilo en `crash-servicio.log`. El arranque siguiente la copia al log
+  ("El proceso anterior del servicio se cayó y dejó este rastro") y vacía el
+  archivo.
+- **Cuando lo mata Android** (Android 11+): al arrancar, el servicio le
+  pregunta al sistema por qué terminó la vez anterior
+  (`ActivityManager.getHistoricalProcessExitReasons`) y lo deja en el log: "La
+  vez anterior el servicio terminó el …: Android lo cerró por falta de
+  memoria". En Android 7 a 10 ese dato no existe.
+
+Con eso, para un "dejó de imprimir a la noche" hay que buscar en "Ver Logs":
+la línea de la vez anterior, la de salud, y si la CPU y el WiFi quedaron
+retenidos.
+
+### Lo que el código no puede resolver
+
+"Forzar detención", los limpiadores de batería de cada fabricante (Xiaomi,
+Huawei, Oppo, Vivo, algunos Samsung), la batería "Restringida" y el bloqueo
+con PIN después de un corte de luz están explicados en
+[android-google-play.md](android-google-play.md) ("Lo que ningún código de la
+app resuelve"). La app solo puede avisar: la salud detecta la batería
+restringida y la falta de "sin restricciones"; los ajustes propios de cada
+fabricante (inicio automático, apps protegidas) no se pueden leer ni abrir de
+una forma que sirva en todos los equipos, y hay que configurarlos a mano al
+instalar.
 
 ---
 
@@ -361,6 +523,7 @@ Al trabajar en Fiscalberry Android, estos son los archivos más importantes:
 - [android/app/service.py](src/fiscalberry/android/app/service.py)
 - [android/headless/service.py](src/fiscalberry/android/headless/service.py)
 - [android/permissions.py](src/fiscalberry/android/permissions.py)
+- [android/salud.py](src/fiscalberry/android/salud.py)
 
 ### UI (Kivy)
 
