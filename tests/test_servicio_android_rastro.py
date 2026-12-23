@@ -404,6 +404,8 @@ def lecturas(monkeypatch):
     monkeypatch.setattr(service.salud, "leer_salud", lambda: dict(equipo.actual))
     monkeypatch.setattr(service.salud, "borrar_arranque_rechazado",
                         lambda: equipo.borrados.append(True))
+    equipo.primer_plano = True
+    monkeypatch.setattr(service, "en_primer_plano", lambda: equipo.primer_plano)
     return equipo
 
 
@@ -509,6 +511,30 @@ def test_un_rechazo_que_aparece_con_el_servicio_corriendo_tambien_se_borra(lectu
         del_servicio.leer()
 
     assert len(_de_salud(caplog)) == 2
+    assert lecturas.borrados == [True]
+
+
+def test_un_arranque_que_android_no_dejo_en_primer_plano_no_se_da_por_bueno(lecturas):
+    """Con la batería en "Restringido" Android ignora el paso a primer plano:
+    el Java deja arrancar el servicio (imprime mientras la app se vea) y anota
+    el rechazo a propósito. Que el servicio corra no lo vuelve historia."""
+    lecturas.primer_plano = False
+    lecturas.actual["arranque_rechazado"] = dict(RECHAZO, origen="servicio")
+    del_servicio = service.SaludDelServicio()
+
+    publicado = del_servicio.leer()
+
+    assert lecturas.borrados == []
+    assert publicado["arranque_rechazado"] == lecturas.actual["arranque_rechazado"]
+    assert service.salud.ARRANQUE_RECHAZADO in service.salud.problemas(del_servicio.ultima)
+
+
+def test_si_no_se_sabe_si_esta_en_primer_plano_la_marca_se_borra(lecturas):
+    lecturas.primer_plano = None
+    lecturas.actual["arranque_rechazado"] = dict(RECHAZO)
+
+    service.SaludDelServicio().leer()
+
     assert lecturas.borrados == [True]
 
 

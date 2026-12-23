@@ -175,7 +175,9 @@ class _Gestor:
     def __init__(self, canales):
         self.canales = dict(canales)
         self.publicadas = []
+        self.quitadas = []
         self.falla = None
+        self.al_publicar = None
 
     def getNotificationChannel(self, canal):
         return self.canales.get(canal)
@@ -187,6 +189,11 @@ class _Gestor:
         if self.falla:
             raise self.falla
         self.publicadas.append((numero, notificacion))
+        if self.al_publicar:
+            self.al_publicar()
+
+    def cancel(self, numero):
+        self.quitadas.append(numero)
 
 
 class _Canal:
@@ -241,6 +248,10 @@ def android(monkeypatch):
         "android.app.PendingIntent": _PendingIntent,
     }
     monkeypatch.setattr(service, "autoclass", lambda nombre: clases[nombre])
+    equipo = type("Equipo", (), {})()
+    equipo.primer_plano = True
+    monkeypatch.setattr(service, "en_primer_plano", lambda: equipo.primer_plano)
+    return equipo
 
 
 def _con_canal():
@@ -377,6 +388,146 @@ def test_si_publicar_falla_no_rompe_y_reintenta_en_la_vuelta_siguiente(android, 
     assert len(servicio.gestor.publicadas) == 1
     assert len([r for r in caplog.records if "notificación" in r.getMessage()]) == 1, \
         "el mismo error no se repite en el log cada 5 segundos"
+
+
+# Con la batería de la app en "Restringido" Android no deja al servicio en
+# primer plano, o se lo saca: ya no hay notificación fija con el número 1.
+# Publicar con ese número creaba una notificación común, fija, que quedaba en
+# la bandeja diciendo "Listo para imprimir" después de que Android cerraba el
+# servicio.
+
+def test_sin_primer_plano_no_publica_nada(android, caplog):
+    android.primer_plano = False
+    servicio = _con_canal()
+    notificacion = service.Notificacion(servicio, api=36)
+
+    with caplog.at_level("WARNING", logger="AndroidService"):
+        for _ in range(3):
+            notificacion.mostrar("Listo para imprimir", "Falta un permiso: tocá para abrir")
+
+    assert servicio.gestor.publicadas == []
+    assert servicio.gestor.quitadas == [1], "y saca la que pudo haber quedado, una vez"
+    assert len([r for r in caplog.records if "primer plano" in r.getMessage()]) == 1
+
+
+def test_si_android_no_contesta_se_publica_igual(android):
+    """Lo normal es que esté en primer plano: sin respuesta no se da por perdido."""
+    android.primer_plano = None
+    servicio = _con_canal()
+
+    service.Notificacion(servicio, api=36).mostrar("Listo para imprimir", "")
+
+    assert len(servicio.gestor.publicadas) == 1
+    assert servicio.gestor.quitadas == []
+
+
+def test_si_pierde_el_primer_plano_justo_al_publicar_la_saca(android):
+    servicio = _con_canal()
+    servicio.gestor.al_publicar = lambda: setattr(android, "primer_plano", False)
+    notificacion = service.Notificacion(servicio, api=36)
+
+    notificacion.mostrar("Listo para imprimir", "")
+
+    assert servicio.gestor.quitadas == [1]
+
+
+def test_cuando_vuelve_al_primer_plano_publica_lo_que_habia_que_decir(android):
+    """Android vuelve a iniciar el servicio con la app a la vista."""
+    android.primer_plano = False
+    servicio = _con_canal()
+    notificacion = service.Notificacion(servicio, api=36)
+    notificacion.mostrar("Listo para imprimir", "")
+
+    android.primer_plano = True
+    notificacion.mostrar("Listo para imprimir", "")
+
+    assert [n.campos["setContentTitle"] for _, n in servicio.gestor.publicadas] == [
+        "Listo para imprimir"]
+
+
+def test_al_terminar_el_servicio_saca_la_notificacion_y_no_publica_mas(android):
+    servicio = _con_canal()
+    notificacion = service.Notificacion(servicio, api=36)
+    notificacion.mostrar("Listo para imprimir", "")
+
+    notificacion.quitar()
+    notificacion.mostrar("Sin conexión, reintentando…", "")
+
+    assert servicio.gestor.quitadas == [1]
+    assert len(servicio.gestor.publicadas) == 1
+
+
+def test_si_no_se_puede_sacar_la_notificacion_no_rompe(android):
+    servicio = _con_canal()
+    notificacion = service.Notificacion(servicio, api=36)
+    servicio.gestor.cancel = lambda numero: (_ for _ in ()).throw(RuntimeError("jni"))
+
+    notificacion.quitar()
+
+
+# ---------------------------------------------------------------------------
+# Si el servicio está en primer plano se le pregunta a Android
+# ---------------------------------------------------------------------------
+
+class _ServicioCorriendo:
+    def __init__(self, pid, foreground):
+        self.pid, self.foreground = pid, foreground
+
+
+class _ListaDeJava:
+    def __init__(self, elementos):
+        self._elementos = elementos
+
+    def size(self):
+        return len(self._elementos)
+
+    def get(self, i):
+        return self._elementos[i]
+
+
+def _android_con_servicios(monkeypatch, servicios):
+    pedidos = []
+
+    class Actividad:
+        def getRunningServices(self, cuantos):
+            pedidos.append(cuantos)
+            if isinstance(servicios, Exception):
+                raise servicios
+            return None if servicios is None else _ListaDeJava(servicios)
+
+    class Servicio:
+        def getSystemService(self, nombre):
+            assert nombre == "activity"
+            return Actividad()
+
+    monkeypatch.setattr(service, "_servicio", lambda: Servicio())
+    return pedidos
+
+
+def test_en_primer_plano_es_lo_que_dice_android_de_este_proceso(monkeypatch):
+    pedidos = _android_con_servicios(monkeypatch, [
+        _ServicioCorriendo(os.getpid() + 1, False), _ServicioCorriendo(os.getpid(), True)])
+
+    assert service.en_primer_plano() is True
+    assert pedidos == [2147483647], "todos los servicios (Integer.MAX_VALUE)"
+
+
+def test_sin_primer_plano_segun_android(monkeypatch):
+    _android_con_servicios(monkeypatch, [_ServicioCorriendo(os.getpid(), False)])
+
+    assert service.en_primer_plano() is False
+
+
+@pytest.mark.parametrize("servicios", [[], None, RuntimeError("jni"),
+                                        [_ServicioCorriendo(1, False)]])
+def test_si_android_no_lo_informa_no_se_sabe(monkeypatch, servicios):
+    _android_con_servicios(monkeypatch, servicios)
+
+    assert service.en_primer_plano() is None
+
+
+def test_fuera_de_android_no_se_sabe_si_esta_en_primer_plano():
+    assert service.en_primer_plano() is None
 
 
 def test_fuera_de_android_no_hay_notificacion_que_actualizar():

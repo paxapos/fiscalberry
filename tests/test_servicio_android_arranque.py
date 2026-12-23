@@ -30,6 +30,14 @@ class _Config:
         return self._respuestas[0]
 
 
+class _Notificacion:
+    def __init__(self, pasos):
+        self._pasos = pasos
+
+    def quitar(self):
+        self._pasos.append("quitar la notificación")
+
+
 class _Seguimiento:
     def __init__(self, pasos):
         self._pasos = pasos
@@ -74,7 +82,7 @@ def servicio(monkeypatch):
     monkeypatch.setattr(service, "Configberry", lambda: _Config(estado["adoptado"]))
     monkeypatch.setattr(service, "ServiceController", Controlador)
     monkeypatch.setattr(service, "Seguimiento", lambda *a, **k: _Seguimiento(pasos))
-    monkeypatch.setattr(service, "crear_notificacion", lambda api: None)
+    monkeypatch.setattr(service, "crear_notificacion", lambda api: _Notificacion(pasos))
     monkeypatch.setattr(service, "informar_caida_anterior", lambda: None)
     monkeypatch.setattr(service.salud, "leer_salud", lambda: {
         "sin_restriccion_de_bateria": None, "segundo_plano_restringido": None,
@@ -181,6 +189,28 @@ def test_avisarle_a_android_es_lo_ultimo_que_hace(servicio):
     pasos = servicio["pasos"]
     assert pasos.index("soltar") < pasos.index("detenido")
     assert pasos[-1] == "detenido"
+
+
+def test_al_desvincularse_no_deja_ninguna_notificacion(servicio):
+    """Si Android no tenía al servicio en primer plano, la que haya publicado
+    Python es una notificación común: stopSelf no se la lleva."""
+    servicio["adoptado"] = [True, False]
+
+    service.run_service_logic()
+
+    pasos = servicio["pasos"]
+    assert pasos.index("fin del seguimiento") < pasos.index("quitar la notificación"), \
+        "primero se frena a quien la publica"
+    assert pasos.index("quitar la notificación") < pasos.index("detenido")
+
+
+def test_si_termina_por_un_error_tampoco_la_deja(servicio):
+    servicio["adoptado"] = [True]
+
+    service.run_service_logic()
+
+    assert "quitar la notificación" in servicio["pasos"]
+    assert "detenido" not in servicio["pasos"]
 
 
 def test_un_error_al_arrancar_no_es_una_desvinculacion(servicio, monkeypatch):

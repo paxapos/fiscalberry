@@ -161,6 +161,7 @@ _IMPORTANCE_LOW = 2                 # NotificationManager
 _PRIORITY_LOW = -1                  # Notification
 _FLAG_UPDATE_CURRENT = 0x08000000   # PendingIntent
 _FLAG_IMMUTABLE = 0x04000000        # PendingIntent
+_TODOS = 2147483647                 # Integer.MAX_VALUE
 
 # Los textos de la notificación.
 LISTO = "Listo para imprimir"
@@ -220,6 +221,35 @@ def _nivel_de_api():
     except Exception as e:
         logger.warning(f"No se pudo leer la versión de Android: {e}")
         return 0
+
+
+def en_primer_plano():
+    """
+    Si Android tiene a este servicio en primer plano: True, False, o None si no
+    lo informa.
+
+    Que el Java lo haya pedido no alcanza: con la batería de la app en
+    "Restringido" Android ignora el pedido sin dar error, y si el usuario la
+    restringe con el servicio corriendo le saca el primer plano y la
+    notificación. Se le pregunta a Android, igual que hace el Java
+    (FiscalberryService.androidIgnoroElPrimerPlano).
+    """
+    try:
+        servicio = _servicio()
+        if servicio is None:
+            return None
+        # Desde Android 8 solo trae los servicios de la propia app. El de
+        # impresión es el único que corre en este proceso.
+        corriendo = servicio.getSystemService("activity").getRunningServices(_TODOS)
+        if corriendo is None:
+            return None
+        for i in range(corriendo.size()):
+            informe = corriendo.get(i)
+            if informe.pid == os.getpid():
+                return bool(informe.foreground)
+    except Exception as e:
+        logger.debug(f"No se pudo ver si el servicio está en primer plano: {e}")
+    return None
 
 
 def detener_servicio():
@@ -400,10 +430,12 @@ class SaludDelServicio:
                 f"Salud en Android: {salud.describir(leida)}. "
                 + ("Android puede cortar el servicio: " + "; ".join(explicaciones)
                    if explicaciones else "Sin problemas."))
-        if leida.get("arranque_rechazado"):
+        if leida.get("arranque_rechazado") and en_primer_plano() is not False:
             # Quien lee es el servicio, o sea que ya está corriendo: el rechazo
             # quedó en el log y dejó de ser un problema. La marca no la borra
-            # nadie más.
+            # nadie más. Salvo que Android no lo tenga en primer plano: ahí el
+            # arranque no fue bueno (lo cierra apenas la app deja de verse), el
+            # Java dejó la marca a propósito y la pantalla la tiene que mostrar.
             salud.borrar_arranque_rechazado()
             leida = dict(leida, arranque_rechazado=None)
         self.ultima = leida
@@ -468,6 +500,10 @@ class Notificacion:
         self._abrir = self._pedido_para_abrir_la_app()
         self._mostrado = None
         self._ultimo_error = None
+        self._sin_primer_plano = False
+        self._quitada = False
+        # La publica el hilo de seguimiento y la quita el del servicio.
+        self._candado = threading.Lock()
         self._asegurar_canal()
 
     def _asegurar_canal(self):
@@ -496,30 +532,75 @@ class Notificacion:
 
     def mostrar(self, titulo, texto):
         """Cambia el texto de la notificación, si es distinto del que tiene."""
-        if (titulo, texto) == self._mostrado:
+        with self._candado:
+            if self._quitada or (titulo, texto) == self._mostrado:
+                return
+            try:
+                self._publicar(titulo, texto)
+                self._ultimo_error = None
+            except Exception as e:
+                # Se reintenta en la vuelta siguiente; al log va una sola vez.
+                if str(e) != self._ultimo_error:
+                    self._ultimo_error = str(e)
+                    logger.warning(f"No se pudo actualizar la notificación: {e}")
+
+    def quitar(self):
+        """
+        El servicio termina: no se publica más y se saca de la bandeja lo que
+        haya. Con el servicio en primer plano Android no hace caso (esa
+        notificación se va sola con el servicio); si no lo estaba, lo que quedó
+        es una notificación común y esto es lo único que la saca.
+        """
+        with self._candado:
+            self._quitada = True
+            try:
+                self._gestor.cancel(ID_DEL_SERVICIO)
+            except Exception as e:
+                logger.warning(f"No se pudo quitar la notificación del servicio: {e}")
+
+    def _publicar(self, titulo, texto):
+        if en_primer_plano() is False:
+            self._quedo_sin_primer_plano(recien_publicada=False)
             return
-        try:
-            if self._api >= 26:
-                notificacion = self._Builder(self._servicio, CANAL_DEL_SERVICIO)
-            else:
-                notificacion = self._Builder(self._servicio)
-                notificacion.setPriority(_PRIORITY_LOW)
-            notificacion.setSmallIcon(self._servicio.getApplicationInfo().icon)
-            notificacion.setContentTitle(titulo)
-            if texto:
-                notificacion.setContentText(texto)
-            notificacion.setOngoing(True)
-            notificacion.setOnlyAlertOnce(True)
-            if self._abrir is not None:
-                notificacion.setContentIntent(self._abrir)
-            self._gestor.notify(ID_DEL_SERVICIO, notificacion.build())
-            self._mostrado = (titulo, texto)
-            self._ultimo_error = None
-        except Exception as e:
-            # Se reintenta en la vuelta siguiente; al log va una sola vez.
-            if str(e) != self._ultimo_error:
-                self._ultimo_error = str(e)
-                logger.warning(f"No se pudo actualizar la notificación: {e}")
+        notificacion = self._armar(titulo, texto)
+        self._gestor.notify(ID_DEL_SERVICIO, notificacion)
+        if en_primer_plano() is False:
+            # Lo perdió entre la consulta y la publicación.
+            self._quedo_sin_primer_plano(recien_publicada=True)
+            return
+        self._mostrado = (titulo, texto)
+        self._sin_primer_plano = False
+
+    def _quedo_sin_primer_plano(self, recien_publicada):
+        """
+        Sin primer plano no hay notificación fija que actualizar: publicar con
+        su número crea una común, que queda en la bandeja diciendo "Listo para
+        imprimir" cuando Android cierra el servicio. No se publica, y se saca
+        la que haya quedado. Se vuelve a mirar en cada vuelta.
+        """
+        self._mostrado = None
+        if recien_publicada or not self._sin_primer_plano:
+            self._gestor.cancel(ID_DEL_SERVICIO)
+        if not self._sin_primer_plano:
+            self._sin_primer_plano = True
+            logger.warning("Android no tiene al servicio en primer plano (pasa con la batería "
+                           "de la app en \"Restringido\"): no se actualiza su notificación.")
+
+    def _armar(self, titulo, texto):
+        if self._api >= 26:
+            notificacion = self._Builder(self._servicio, CANAL_DEL_SERVICIO)
+        else:
+            notificacion = self._Builder(self._servicio)
+            notificacion.setPriority(_PRIORITY_LOW)
+        notificacion.setSmallIcon(self._servicio.getApplicationInfo().icon)
+        notificacion.setContentTitle(titulo)
+        if texto:
+            notificacion.setContentText(texto)
+        notificacion.setOngoing(True)
+        notificacion.setOnlyAlertOnce(True)
+        if self._abrir is not None:
+            notificacion.setContentIntent(self._abrir)
+        return notificacion.build()
 
 
 def crear_notificacion(api):
@@ -716,6 +797,7 @@ def run_service_logic():
     informar_salida_anterior(api)
 
     seguimiento = None
+    notificacion = None
     desvinculado = False
     try:
         configberry = Configberry()
@@ -727,7 +809,8 @@ def run_service_logic():
             retener_cpu()
             retener_wifi()
 
-            seguimiento = Seguimiento(crear_notificacion(api), configberry, salud_del_servicio,
+            notificacion = crear_notificacion(api)
+            seguimiento = Seguimiento(notificacion, configberry, salud_del_servicio,
                                       _detener_los_servicios_por_desvinculacion)
             seguimiento.iniciar()
 
@@ -749,6 +832,8 @@ def run_service_logic():
     finally:
         if seguimiento is not None:
             seguimiento.detener()
+        if notificacion is not None:
+            notificacion.quitar()
         _detener_servicios()
         soltar_cpu_y_wifi()
         logger.info("=== Finalizando Fiscalberry Android Service ===")
