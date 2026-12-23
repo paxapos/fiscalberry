@@ -433,9 +433,15 @@ def test_muchos_configurar_seguidos_dejan_un_solo_hilo(handler):
     for n in range(15):
         handler.configurar(_del_servidor(password=f"clave-{n}"))
 
-    assert _esperar(lambda: len(_hilos_del_consumer()) == 1
-                    and ConsumerFalso.creados[-1].atendiendo.is_set(), plazo=5)
-    assert ConsumerFalso.creados[-1].password == "clave-14"
+    # Un solo hilo vivo no alcanza para dejar de esperar: es el de la última
+    # corrida desde antes de que arme su conexión, y hasta ahí la última
+    # conexión creada es una de las que reemplazó.
+    def quedo_la_ultima():
+        ultima = ConsumerFalso.creados[-1] if ConsumerFalso.creados else None
+        return (len(_hilos_del_consumer()) == 1 and ultima is not None
+                and ultima.password == "clave-14" and ultima.atendiendo.is_set())
+
+    assert _esperar(quedo_la_ultima, plazo=5)
     assert [c for c in ConsumerFalso.creados
             if c.atendiendo.is_set() and not c.termino.is_set()] == [ConsumerFalso.creados[-1]]
 
