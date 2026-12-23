@@ -347,11 +347,86 @@ def test_en_android_la_pantalla_nunca_arma_nada_del_servicio(armar, android, mon
     _pasar_el_tiempo()
     app.on_toggle_service()
     app.restart_service()
-    servicio.esperar_inicio()
+    _esperar_los_pedidos_a_android()
     app.on_stop()
 
     assert armados == []
     assert pedidos, "lo único que hace la pantalla es pedirle el servicio a Android"
+
+
+def _esperar_los_pedidos_a_android():
+    from fiscalberry.ui import servicio_de_impresion
+
+    for hilo in threading.enumerate():
+        if hilo.name == servicio_de_impresion.HILO_DEL_PEDIDO:
+            hilo.join(timeout=5)
+
+
+@pytest.fixture
+def equipo(monkeypatch):
+    """
+    pyjnius buscando las clases como en un equipo real: las propias de la app
+    solo aparecen en el hilo principal (ver soporte_jnius_android).
+    """
+    import types
+
+    from soporte_jnius_android import Jnius
+
+    pedidos = []
+
+    class Actividad:
+        def getPackageName(self):
+            return "com.paxapos.fiscalberry"
+
+    class ClaseDelServicio:
+        def start(self, actividad, argumento):
+            pedidos.append(threading.current_thread())
+
+    jnius = Jnius({
+        "org.kivy.android.PythonActivity": types.SimpleNamespace(mActivity=Actividad()),
+        "com.paxapos.fiscalberry.ServiceFiscalberryservice": ClaseDelServicio(),
+    }).instalar(monkeypatch)
+    return types.SimpleNamespace(jnius=jnius, pedidos=pedidos)
+
+
+def test_en_un_equipo_real_la_app_inicia_el_servicio(armar, android, equipo):
+    """El pedido corre en otro hilo y llega a Android: al abrir la app y en
+    cada vuelta al frente."""
+    from fiscalberry.ui import servicio_de_impresion
+
+    servicio = servicio_de_impresion.ServicioAndroid(leer=lambda: None)
+
+    app, _, _ = armar(android=True, vinculado=True, servicio=servicio)
+    _esperar_los_pedidos_a_android()
+    assert len(equipo.pedidos) == 1, "al abrir la app"
+
+    app.on_resume()
+    _pasar_el_tiempo(1)
+    _esperar_los_pedidos_a_android()
+    assert len(equipo.pedidos) == 2, "al volver al frente"
+
+    assert all(hilo is not threading.current_thread() for hilo in equipo.pedidos)
+    assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
+
+
+def test_en_un_equipo_real_vincular_con_la_app_tapada_inicia_el_servicio(
+        armar, android, equipo):
+    """El aviso llega en el hilo que escribió el config, con el de la pantalla
+    detenido: el pedido tiene que estar preparado desde que arrancó la app."""
+    from fiscalberry.ui import servicio_de_impresion
+
+    servicio = servicio_de_impresion.ServicioAndroid(leer=lambda: None)
+    app, _, config = armar(android=True, vinculado=False, servicio=servicio)
+    assert equipo.pedidos == []
+
+    config.vinculado = True
+    hilo = threading.Thread(target=config.listeners[0], args=({},))
+    hilo.start()
+    hilo.join(timeout=5)
+    _esperar_los_pedidos_a_android()
+
+    assert len(equipo.pedidos) == 1
+    assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
 
 
 def test_en_android_cada_vuelta_al_frente_pide_el_servicio(armar, android):

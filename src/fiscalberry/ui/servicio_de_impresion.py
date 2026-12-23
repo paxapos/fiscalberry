@@ -137,21 +137,38 @@ class ServicioLocal:
         return hilo
 
 
-def _lanzar_servicio_android():
+HILO_DEL_PEDIDO = "servicio-android-inicio"
+
+
+def _preparar_el_pedido_a_android():
     """
-    Le pide a Android que inicie el servicio en primer plano.
+    Devuelve la función que le pide a Android el servicio en primer plano.
 
     El servicio está declarado en buildozer como `fiscalberryservice`, y
     python-for-android le genera la clase `<paquete>.ServiceFiscalberryservice`.
-    Pedirlo con el servicio ya corriendo no hace nada.
+
+    Solo desde el hilo principal. pyjnius busca cada clase la primera vez que
+    se la nombra, y Android solo encuentra las propias de la app en un hilo
+    suyo, como el principal: en uno creado por Python la búsqueda falla
+    siempre. Una vez encontradas pyjnius las recuerda, así que la función que
+    se devuelve se puede llamar desde cualquier hilo.
     """
     from jnius import autoclass
 
-    actividad = autoclass("org.kivy.android.PythonActivity").mActivity
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+    actividad = PythonActivity.mActivity
     if actividad is None:
         raise RuntimeError("todavía no hay una pantalla de Android desde la cual iniciarlo")
-    clase = autoclass(f"{actividad.getPackageName()}.ServiceFiscalberryservice")
-    clase.start(actividad, "")
+    Servicio = autoclass(f"{actividad.getPackageName()}.ServiceFiscalberryservice")
+
+    def lanzar():
+        actividad = PythonActivity.mActivity
+        if actividad is None:
+            raise RuntimeError("no hay una pantalla de Android desde la cual iniciarlo")
+        # Pedirlo con el servicio ya corriendo no hace nada.
+        Servicio.start(actividad, "")
+
+    return lanzar
 
 
 def _leer_estado_publicado():
@@ -174,9 +191,9 @@ class ServicioAndroid:
     ESPERA_MINIMA_SECONDS = 30
     ESPERA_MAXIMA_SECONDS = 300
 
-    def __init__(self, reloj=time.monotonic, lanzar=_lanzar_servicio_android,
-                 leer=None, jitter=0.2):
+    def __init__(self, reloj=time.monotonic, lanzar=None, leer=None, jitter=0.2):
         self._reloj = reloj
+        # La función que le hace el pedido a Android; None hasta `preparar`.
         self._lanzar = lanzar
         self._leer = leer or _leer_estado_publicado
         self._esperas = Reintentos(minimo=self.ESPERA_MINIMA_SECONDS,
@@ -188,6 +205,27 @@ class ServicioAndroid:
 
     def corriendo(self):
         return self._sin_estado_desde is None
+
+    def preparar(self):
+        """
+        Deja listo el pedido de inicio. Devuelve True si quedó listo.
+
+        Solo lo prepara en el hilo principal, que es donde Android encuentra
+        las clases de la app (ver `_preparar_el_pedido_a_android`). De paso
+        queda resuelta la clase de la pantalla de Android, que usan los demás
+        hilos de la app: los márgenes, los avisos y compartir el registro.
+        """
+        with self._lock:
+            if self._lanzar is not None:
+                return True
+            if threading.current_thread() is not threading.main_thread():
+                return False
+            try:
+                self._lanzar = _preparar_el_pedido_a_android()
+            except Exception as e:
+                logger.error(f"No se pudo preparar el inicio del servicio de impresión: {e}")
+                return False
+            return True
 
     def leer_estado(self):
         """Lo que publicó el servicio, o None si no hay nada reciente."""
@@ -237,12 +275,16 @@ class ServicioAndroid:
 
     def _pedir(self):
         """Pide el inicio en otro hilo. Con un pedido en curso, no hace otro."""
+        if not self.preparar():
+            logger.warning("El inicio del servicio de impresión no está preparado: "
+                           "se vuelve a pedir desde el hilo de la pantalla.")
+            return
         with self._lock:
             if self._hilo is not None and self._hilo.is_alive():
                 return
             # Con target: ver segundo_plano.en_segundo_plano.
             self._hilo = threading.Thread(target=self._pedir_inicio, daemon=True,
-                                          name="servicio-android-inicio")
+                                          name=HILO_DEL_PEDIDO)
             self._hilo.start()
 
     def _pedir_inicio(self):
@@ -251,11 +293,6 @@ class ServicioAndroid:
             logger.debug("Se le pidió a Android que inicie el servicio de impresión")
         except Exception as e:
             logger.warning(f"Android no inició el servicio de impresión: {e}")
-
-    def esperar_inicio(self, timeout=5):
-        hilo = self._hilo
-        if hilo is not None:
-            hilo.join(timeout)
 
     def detener(self):
         """Desde la pantalla no se detiene: el servicio maneja su propia vida."""

@@ -132,11 +132,12 @@ class FiscalberryApp(App):
 
         self.updatePropertiesWithConfig()
 
+        # Acá, en el hilo principal: en escritorio el controlador instala sus
+        # manejadores de señales (y después van los de la app, que son los que
+        # tienen que quedar); en Android es el único hilo donde se encuentran
+        # las clases de Java de la app.
+        self._servicio.preparar()
         if not self._is_android:
-            # Antes de los manejadores de señales de la app: los del
-            # controlador se instalan al armarlo, y tienen que quedar los de
-            # la app.
-            self._servicio.preparar()
             self._setup_signal_handlers()
 
     def build(self):

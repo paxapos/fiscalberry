@@ -13,12 +13,14 @@ y volvía a entrar.
 """
 
 import threading
+import types
 
 import pytest
 
 from fiscalberry.ui import estado_en_pantalla as pantalla
 from fiscalberry.ui import servicio_de_impresion as modulo
 from fiscalberry.ui.servicio_de_impresion import ServicioAndroid, ServicioLocal
+from soporte_jnius_android import Jnius
 
 ESTADO = {"ts": 1.0, "sio_connected": True, "mqtt_connected": True}
 
@@ -52,8 +54,15 @@ class Android:
 
     def revisar(self, vinculado=True):
         resultado = self.servicio.revisar(self.servicio.leer_estado(), vinculado)
-        self.servicio.esperar_inicio()
+        _esperar_los_pedidos()
         return resultado
+
+
+def _esperar_los_pedidos():
+    """El pedido a Android corre en su propio hilo: se espera a que termine."""
+    for hilo in threading.enumerate():
+        if hilo.name == modulo.HILO_DEL_PEDIDO:
+            hilo.join(timeout=5)
 
 
 @pytest.fixture
@@ -154,7 +163,7 @@ def test_cuando_la_pantalla_pide_el_servicio_el_plazo_empieza_de_nuevo(android):
     assert android.revisar(vinculado=False) == (pantalla.CAIDO, None)
 
     android.servicio.iniciar()
-    android.servicio.esperar_inicio()
+    _esperar_los_pedidos()
 
     assert android.inicios == 1
     assert android.revisar() == (pantalla.INICIANDO, None)
@@ -163,7 +172,7 @@ def test_cuando_la_pantalla_pide_el_servicio_el_plazo_empieza_de_nuevo(android):
     assert android.inicios == 1
 
 
-def test_iniciar_no_corre_en_el_hilo_que_lo_pide():
+def test_el_pedido_a_android_no_corre_en_el_hilo_que_lo_hace():
     """Hablarle a Android puede tardar: el hilo de la pantalla no espera."""
     hilos = []
     soltar = threading.Event()
@@ -176,7 +185,7 @@ def test_iniciar_no_corre_en_el_hilo_que_lo_pide():
     servicio.iniciar()
     servicio.iniciar()          # con uno en curso, no lanza otro
     soltar.set()
-    servicio.esperar_inicio()
+    _esperar_los_pedidos()
 
     assert len(hilos) == 1
     assert hilos[0] is not threading.current_thread()
@@ -203,6 +212,139 @@ def test_en_android_el_estado_sale_del_archivo_que_publica_el_servicio(monkeypat
     monkeypatch.setattr(service_status, "read_status", lambda: dict(ESTADO))
 
     assert ServicioAndroid(lanzar=lambda: None).leer_estado() == ESTADO
+
+
+# ---------------------------------------------------------------------------
+# En un equipo real: en qué hilo se busca cada clase de Java
+#
+# El pedido se hace en otro hilo, y ahí Android no encuentra las clases propias
+# de la app (ver soporte_jnius_android). Cuando la clase del servicio se
+# buscaba recién en ese hilo, la app no podía iniciar el servicio nunca: ni al
+# vincular el equipo, ni al volver al frente, ni cuando se caía.
+# ---------------------------------------------------------------------------
+
+PAQUETE = "com.paxapos.fiscalberry"
+
+
+class _Actividad:
+    def getPackageName(self):
+        return PAQUETE
+
+
+class _ClaseDelServicio:
+    """La que genera python-for-android: `ServiceFiscalberryservice`."""
+
+    def __init__(self):
+        self.pedidos = []
+
+    def start(self, actividad, argumento):
+        self.pedidos.append((actividad, argumento, threading.current_thread()))
+
+
+@pytest.fixture
+def equipo(monkeypatch):
+    """Un equipo con la app instalada, como lo ve pyjnius."""
+    actividad = _Actividad()
+    clase = _ClaseDelServicio()
+    jnius = Jnius({
+        "org.kivy.android.PythonActivity": types.SimpleNamespace(mActivity=actividad),
+        PAQUETE + ".ServiceFiscalberryservice": clase,
+    }).instalar(monkeypatch)
+    return types.SimpleNamespace(jnius=jnius, actividad=actividad, clase=clase)
+
+
+def _en_otro_hilo(funcion):
+    hilo = threading.Thread(target=funcion)
+    hilo.start()
+    hilo.join(timeout=5)
+
+
+def test_en_un_equipo_real_el_pedido_de_la_pantalla_llega_a_android(equipo):
+    servicio = ServicioAndroid(leer=lambda: None)
+
+    assert servicio.preparar() is True
+    servicio.iniciar()
+    _esperar_los_pedidos()
+
+    assert [(a, arg) for a, arg, _ in equipo.clase.pedidos] == [(equipo.actividad, "")]
+    assert equipo.clase.pedidos[0][2] is not threading.current_thread()
+    assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
+
+
+def test_el_pedido_llega_aunque_lo_haga_otro_hilo(equipo):
+    """Al vincular con la app tapada, el aviso llega en el hilo que escribió
+    el config, no en el de la pantalla."""
+    servicio = ServicioAndroid(leer=lambda: None)
+    servicio.preparar()
+
+    _en_otro_hilo(servicio.iniciar)
+    _esperar_los_pedidos()
+
+    assert len(equipo.clase.pedidos) == 1
+    assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
+
+
+def test_al_preparar_queda_resuelta_la_pantalla_de_android_para_los_demas_hilos(equipo):
+    """Los márgenes, los avisos y compartir el registro la usan desde hilos."""
+    from fiscalberry.common.android_context import get_android_context
+
+    ServicioAndroid(leer=lambda: None).preparar()
+    contextos = []
+
+    _en_otro_hilo(lambda: contextos.append(get_android_context()))
+
+    assert contextos == [equipo.actividad]
+    assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
+
+
+def test_sin_preparar_un_pedido_hecho_en_otro_hilo_no_busca_clases_ahi(equipo, caplog):
+    """No llega a Android, queda en el log y el siguiente pedido desde la
+    pantalla (el sondeo lo repite) sí llega."""
+    servicio = ServicioAndroid(leer=lambda: None)
+
+    with caplog.at_level("WARNING"):
+        _en_otro_hilo(servicio.iniciar)
+        _esperar_los_pedidos()
+
+    assert equipo.clase.pedidos == []
+    assert equipo.jnius.busquedas == []
+    assert "hilo de la pantalla" in caplog.text
+
+    servicio.iniciar()
+    _esperar_los_pedidos()
+
+    assert len(equipo.clase.pedidos) == 1
+    assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
+
+
+def test_si_el_apk_no_trae_la_clase_del_servicio_queda_en_el_log_y_la_pantalla_sigue(
+        equipo, caplog):
+    del equipo.jnius.clases[PAQUETE + ".ServiceFiscalberryservice"]
+    servicio = ServicioAndroid(leer=lambda: None)
+
+    with caplog.at_level("ERROR"):
+        assert servicio.preparar() is False
+        servicio.iniciar()
+        _esperar_los_pedidos()
+
+    assert "ServiceFiscalberryservice" in caplog.text
+    assert equipo.clase.pedidos == []
+
+
+def test_si_android_todavia_no_armo_la_pantalla_se_prepara_en_el_pedido_siguiente(
+        equipo, caplog):
+    clase_de_la_pantalla = equipo.jnius.clases["org.kivy.android.PythonActivity"]
+    clase_de_la_pantalla.mActivity = None
+    servicio = ServicioAndroid(leer=lambda: None)
+
+    with caplog.at_level("ERROR"):
+        assert servicio.preparar() is False
+
+    clase_de_la_pantalla.mActivity = equipo.actividad
+    servicio.iniciar()
+    _esperar_los_pedidos()
+
+    assert len(equipo.clase.pedidos) == 1
 
 
 # ---------------------------------------------------------------------------
