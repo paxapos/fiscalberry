@@ -24,8 +24,11 @@ from fiscalberry.android.app import service
 class _Config:
     def __init__(self):
         self.vinculado = True
+        self.falla = None
 
     def is_comercio_adoptado(self):
+        if self.falla:
+            raise self.falla
         return self.vinculado
 
 
@@ -102,7 +105,7 @@ def bucle(monkeypatch):
 
     def correr():
         try:
-            service.mantener_servicios(equipo.config, equipo.salud,
+            service.mantener_servicios(service.Vinculacion(equipo.config), equipo.salud,
                                        reloj=lambda: equipo.reloj)
         except _Corte:
             return "seguía"
@@ -204,6 +207,65 @@ def test_cuando_el_equipo_se_desvincula_el_bucle_termina(bucle):
     assert "espera" not in bucle.pasos
 
 
+def test_si_no_se_puede_consultar_la_vinculacion_el_bucle_no_sale(bucle, caplog, monkeypatch):
+    """La consulta relee el config.ini, que puede quedar ilegible (un % suelto
+    en un valor, bytes inválidos). Eso no dice que el equipo se desvinculó:
+    antes la excepción se escapaba del bucle y el servicio terminaba con el
+    equipo vinculado."""
+    import configparser
+
+    class Controlador(service.ServiceController):
+        def start(self):
+            bucle.config.falla = configparser.InterpolationSyntaxError(
+                "tenant", "Paxaprinter", "'%' must be followed by '%' or '('")
+            super().start()
+
+    monkeypatch.setattr(service, "ServiceController", Controlador)
+    bucle.libreto = ["error"] * 5
+    caplog.set_level(logging.ERROR, logger="AndroidService")
+
+    assert bucle.correr() == "seguía"
+
+    assert bucle.pasos.count("servicios") == 5
+    de_la_consulta = [r for r in caplog.records if "vinculado" in r.getMessage()]
+    assert len(de_la_consulta) == 1, "el mismo error de la consulta, una sola vez"
+    assert "InterpolationSyntaxError" in de_la_consulta[0].getMessage()
+
+
+def test_cuando_el_config_se_vuelve_a_leer_vale_lo_que_dice(bucle):
+    bucle.config.falla = RuntimeError("disco")
+    vinculacion = service.Vinculacion(bucle.config)
+    assert vinculacion.consultar() is None, "nunca se supo"
+
+    bucle.config.falla = None
+    assert vinculacion.consultar() is True
+
+    bucle.config.falla = RuntimeError("disco")
+    assert vinculacion.consultar() is True, "la última respuesta conocida"
+
+    bucle.config.falla = None
+    bucle.config.vinculado = False
+    assert vinculacion.consultar() is False
+
+
+def test_al_desvincular_el_log_no_dice_que_los_servicios_arrancan_de_nuevo(bucle, caplog):
+    bucle.libreto = ["desvinculan"]
+    caplog.set_level(logging.INFO, logger="AndroidService")
+
+    assert bucle.correr() == "terminó"
+
+    assert "arrancan de nuevo" not in caplog.text
+
+
+def test_un_reinicio_pedido_queda_en_el_log(bucle, caplog):
+    bucle.libreto = ["reinicio"]
+    caplog.set_level(logging.INFO, logger="AndroidService")
+
+    bucle.correr()
+
+    assert "arrancan de nuevo" in caplog.text
+
+
 def test_sin_vincular_no_arma_nada(bucle):
     bucle.config.vinculado = False
     bucle.libreto = ["error"]
@@ -229,7 +291,7 @@ def test_avisa_cada_vez_que_los_servicios_terminan(bucle):
     avisos = []
 
     try:
-        service.mantener_servicios(bucle.config, bucle.salud,
+        service.mantener_servicios(service.Vinculacion(bucle.config), bucle.salud,
                                    al_terminar=lambda: avisos.append(len(bucle.pasos)))
     except _Corte:
         pass
@@ -248,7 +310,8 @@ def test_el_servicio_le_avisa_al_seguimiento_cuando_los_servicios_terminan(monke
     monkeypatch.setattr(service, "detener_servicio", lambda: None)
     monkeypatch.setattr(service, "service_controller", None)
     monkeypatch.setattr(service, "mantener_servicios",
-                        lambda config, salud, al_terminar: recibido.update(aviso=al_terminar))
+                        lambda vinculacion, salud, al_terminar: recibido.update(
+                            aviso=al_terminar))
 
     service.run_service_logic()
 

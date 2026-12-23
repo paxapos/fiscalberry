@@ -488,6 +488,56 @@ class SaludDelServicio:
         return leida
 
 
+# --- vinculación ---------------------------------------------------------------------
+
+class Vinculacion:
+    """
+    Si el equipo está vinculado, según el config.ini.
+
+    La consulta relee el archivo, que puede quedar ilegible (un valor que
+    configparser no sabe interpretar, bytes inválidos). Eso no es una
+    respuesta: no dice que el equipo se desvinculó. Vale la última que hubo.
+    """
+
+    def __init__(self, configberry):
+        self._config = configberry
+        self._ultima = None
+        self._ultimo_error = None
+        # La consultan el bucle del servicio y el hilo de seguimiento.
+        self._candado = threading.Lock()
+
+    def consultar(self):
+        """True, False, o None si todavía no se pudo saber ni una vez."""
+        with self._candado:
+            try:
+                self._ultima = bool(self._config.is_comercio_adoptado())
+                self._ultimo_error = None
+            except Exception as e:
+                if repr(e) != self._ultimo_error:
+                    self._ultimo_error = repr(e)
+                    logger.error(
+                        f"No se pudo consultar si el equipo está vinculado "
+                        f"({type(e).__name__}: {e}); "
+                        + ("se sigue como estaba." if self._ultima is not None
+                           else "se vuelve a consultar."), exc_info=True)
+            return self._ultima
+
+
+def esperar_a_saber_si_esta_vinculado(vinculacion):
+    """
+    Al arrancar no hay una respuesta anterior a la que volver: se insiste
+    hasta que la haya. Terminar el proceso lo dejaría a merced de que Android
+    quiera reiniciar el servicio, y con la app cerrada puede no querer.
+    """
+    reintentos = Reintentos()
+    nunca = threading.Event()
+    while True:
+        vinculado = vinculacion.consultar()
+        if vinculado is not None:
+            return vinculado
+        reintentos.esperar(nunca)
+
+
 # --- notificación -----------------------------------------------------------------
 
 def recibe_tickets(estado):
@@ -672,10 +722,10 @@ class Seguimiento:
     # is_comercio_adoptado() relee el config.ini.
     VINCULACION_CADA_SEGUNDOS = 30.0
 
-    def __init__(self, notificacion, config, salud_del_servicio, al_desvincular,
+    def __init__(self, notificacion, vinculacion, salud_del_servicio, al_desvincular,
                  leer_estado=read_status, reloj=time.monotonic):
         self._notificacion = notificacion
-        self._config = config
+        self._vinculacion = vinculacion
         self._salud = salud_del_servicio
         self._al_desvincular = al_desvincular
         self._leer_estado = leer_estado
@@ -683,6 +733,7 @@ class Seguimiento:
         self._arrancando = True
         self._recibia = reloj()
         self._ultima_revision = reloj()
+        self._errores = {}
         self._parar = threading.Event()
         self._hilo = None
 
@@ -704,8 +755,13 @@ class Seguimiento:
         for paso in (self._actualizar_notificacion, self._revisar_vinculacion):
             try:
                 paso()
+                self._errores.pop(paso.__name__, None)
             except Exception as e:
-                logger.debug(f"Error en el seguimiento del servicio ({paso.__name__}): {e}")
+                # Al log, pero una vez por error: esto corre cada 5 segundos.
+                if self._errores.get(paso.__name__) != repr(e):
+                    self._errores[paso.__name__] = repr(e)
+                    logger.warning(
+                        f"Error en el seguimiento del servicio ({paso.__name__}): {e!r}")
 
     def _actualizar_notificacion(self):
         if self._notificacion is None:
@@ -737,7 +793,7 @@ class Seguimiento:
         if ahora - self._ultima_revision < self.VINCULACION_CADA_SEGUNDOS:
             return
         self._ultima_revision = ahora
-        if not self._config.is_comercio_adoptado():
+        if self._vinculacion.consultar() is False:
             self._al_desvincular()
 
 
@@ -788,12 +844,13 @@ def _en_palabras(segundos):
     return f"{minutos // 60} h {minutos % 60} min"
 
 
-def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None,
+def mantener_servicios(vinculacion, salud_del_servicio, al_terminar=lambda: None,
                        reloj=time.monotonic):
     """
     Corre los servicios mientras el equipo siga vinculado; vuelve recién
-    cuando se desvinculó. No hay error que lo haga salir: un servicio que
-    termina deja la notificación a la vista y nada imprimiendo detrás.
+    cuando se desvinculó. No hay error que lo haga salir, tampoco el de no
+    poder consultar la vinculación: un servicio que termina deja la
+    notificación a la vista y nada imprimiendo detrás.
     `al_terminar()` se llama cada vez que los servicios terminan, por lo que sea.
 
     - Si los servicios terminan porque pidieron reiniciarlos, arrancan de
@@ -809,7 +866,7 @@ def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None
     ultimo_error = None
     ultima_traza = None
 
-    while configberry.is_comercio_adoptado():
+    while vinculacion.consultar() is not False:
         inicio = reloj()
         error = None
         try:
@@ -824,6 +881,8 @@ def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None
         al_terminar()
 
         if reinicio_pedido:
+            if vinculacion.consultar() is False:
+                break
             logger.info("Servicios detenidos a pedido: arrancan de nuevo.")
             continue
 
@@ -865,8 +924,8 @@ def run_service_logic():
     notificacion = None
     desvinculado = False
     try:
-        configberry = Configberry()
-        if configberry.is_comercio_adoptado():
+        vinculacion = Vinculacion(Configberry())
+        if esperar_a_saber_si_esta_vinculado(vinculacion):
             salud_del_servicio = SaludDelServicio()
             salud_del_servicio.leer()
 
@@ -875,12 +934,12 @@ def run_service_logic():
             retener_wifi()
 
             notificacion = crear_notificacion(api)
-            seguimiento = Seguimiento(notificacion, configberry, salud_del_servicio,
+            seguimiento = Seguimiento(notificacion, vinculacion, salud_del_servicio,
                                       _detener_los_servicios_por_desvinculacion)
             seguimiento.iniciar()
 
             logger.info("Comercio adoptado. Iniciando servicios...")
-            mantener_servicios(configberry, salud_del_servicio,
+            mantener_servicios(vinculacion, salud_del_servicio,
                                seguimiento.los_servicios_terminaron)
 
         # Nunca se vinculó, o lo desvincularon: no hay nada que imprimir.

@@ -25,9 +25,12 @@ class _Config:
         self._respuestas = list(respuestas)
 
     def is_comercio_adoptado(self):
+        respuesta = self._respuestas[0]
         if len(self._respuestas) > 1:
-            return self._respuestas.pop(0)
-        return self._respuestas[0]
+            self._respuestas.pop(0)
+        if isinstance(respuesta, Exception):
+            raise respuesta
+        return respuesta
 
 
 class _Notificacion:
@@ -224,6 +227,27 @@ def test_un_error_al_arrancar_no_es_una_desvinculacion(servicio, monkeypatch):
 
     assert "detenido" not in servicio["pasos"]
     assert "soltar" in servicio["pasos"]
+
+
+def test_si_al_arrancar_no_se_puede_saber_si_esta_vinculado_insiste(servicio, monkeypatch):
+    """Con el config.ini ilegible no hay respuesta, ni una anterior a la que
+    volver. Terminar el proceso lo dejaba a merced de que Android quiera
+    reiniciar el servicio, y con la app cerrada y sin el permiso de batería no
+    quiere."""
+    esperas = []
+
+    class Reintentos:
+        def esperar(self, parar):
+            esperas.append(parar.is_set())
+            return False
+
+    monkeypatch.setattr(service, "Reintentos", Reintentos)
+    servicio["adoptado"] = [RuntimeError("config.ini ilegible")] * 3 + [False]
+
+    service.run_service_logic()
+
+    assert esperas == [False] * 3
+    assert servicio["pasos"][-1] == "detenido", "recién cuando contestó que no"
 
 
 def test_la_salud_de_android_se_publica_en_el_estado_del_servicio(servicio):

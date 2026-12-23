@@ -571,9 +571,12 @@ class _Config:
     def __init__(self):
         self.vinculado = True
         self.consultas = 0
+        self.falla = None
 
     def is_comercio_adoptado(self):
         self.consultas += 1
+        if self.falla:
+            raise self.falla
         return self.vinculado
 
 
@@ -591,7 +594,7 @@ def seguimiento():
     equipo.ahora = 1000.0
     equipo.desvinculaciones = []
     equipo.seguimiento = service.Seguimiento(
-        equipo.notificacion, equipo.config, equipo.salud,
+        equipo.notificacion, service.Vinculacion(equipo.config), equipo.salud,
         lambda: equipo.desvinculaciones.append(equipo.ahora),
         leer_estado=lambda: equipo.estado, reloj=lambda: equipo.ahora)
     return equipo
@@ -689,7 +692,7 @@ def test_los_problemas_de_salud_salen_de_la_ultima_lectura_del_servicio(seguimie
 
 def test_sin_notificacion_igual_vigila_la_vinculacion(seguimiento):
     seguimiento.seguimiento = service.Seguimiento(
-        None, seguimiento.config, seguimiento.salud,
+        None, service.Vinculacion(seguimiento.config), seguimiento.salud,
         lambda: seguimiento.desvinculaciones.append(seguimiento.ahora),
         leer_estado=lambda: _estado(), reloj=lambda: seguimiento.ahora)
     seguimiento.config.vinculado = False
@@ -732,6 +735,68 @@ def test_un_error_en_una_vuelta_no_frena_las_siguientes(seguimiento):
     seguimiento.seguimiento.dar_una_vuelta()
 
     assert seguimiento.desvinculaciones == [1030.0], "el otro paso corrió igual"
+
+
+def test_un_error_del_seguimiento_queda_en_el_log_una_vez(seguimiento, caplog):
+    """El log en archivo guarda de INFO para arriba: a DEBUG, una notificación
+    congelada o un equipo desvinculado que sigue con el servicio corriendo no
+    dejaban ni una línea que lo explicara. Y da una vuelta cada 5 segundos."""
+    def leer_roto():
+        raise RuntimeError("disco")
+
+    seguimiento.seguimiento._leer_estado = leer_roto
+
+    with caplog.at_level("INFO", logger="AndroidService"):
+        for _ in range(4):
+            seguimiento.seguimiento.dar_una_vuelta()
+
+    (aviso,) = [r for r in caplog.records if "seguimiento" in r.getMessage()]
+    assert aviso.levelname == "WARNING"
+    assert "disco" in aviso.getMessage()
+
+
+def test_un_error_que_vuelve_despues_de_andar_bien_se_anota_de_nuevo(seguimiento, caplog):
+    estados = [RuntimeError("disco"), _estado(), RuntimeError("disco")]
+
+    def leer():
+        estado = estados.pop(0)
+        if isinstance(estado, Exception):
+            raise estado
+        return estado
+
+    seguimiento.seguimiento._leer_estado = leer
+
+    with caplog.at_level("INFO", logger="AndroidService"):
+        for _ in range(3):
+            seguimiento.seguimiento.dar_una_vuelta()
+
+    assert len([r for r in caplog.records if "seguimiento" in r.getMessage()]) == 2
+
+
+def test_si_no_se_puede_cortar_los_servicios_al_desvincular_queda_en_el_log(seguimiento, caplog):
+    def cortar():
+        raise RuntimeError("no se pudo detener")
+
+    seguimiento.seguimiento._al_desvincular = cortar
+    seguimiento.config.vinculado = False
+    seguimiento.ahora += 30
+
+    with caplog.at_level("INFO", logger="AndroidService"):
+        seguimiento.seguimiento.dar_una_vuelta()
+
+    assert "no se pudo detener" in caplog.text
+
+
+def test_una_consulta_de_vinculacion_que_falla_no_corta_los_servicios(seguimiento):
+    seguimiento.config.vinculado = True
+    seguimiento.ahora += 30
+    seguimiento.seguimiento.dar_una_vuelta()
+
+    seguimiento.config.falla = RuntimeError("config.ini ilegible")
+    seguimiento.ahora += 30
+    seguimiento.seguimiento.dar_una_vuelta()
+
+    assert seguimiento.desvinculaciones == []
 
 
 def test_el_hilo_da_vueltas_solo_y_se_detiene_enseguida(seguimiento, monkeypatch):
