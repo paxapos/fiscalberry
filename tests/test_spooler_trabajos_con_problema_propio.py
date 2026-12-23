@@ -267,7 +267,8 @@ def test_el_plazo_para_darlo_por_perdido_no_depende_de_cuanto_tarda_cada_intento
         # dos: 6 intentos reales y ~1,2 s, no 12 intentos y ~2,4 s.
         assert len(intentos) <= 8, intentos
         assert time.monotonic() - t0 < 1.9
-        assert sorted(finales) == ["a", "b", "c"]
+        # El aviso de cada ticket sale después de anotarlo como perdido.
+        assert _wait_until(lambda: sorted(finales) == ["a", "b", "c"], timeout=2.0), finales
     finally:
         sp.stop()
 
