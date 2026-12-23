@@ -162,11 +162,12 @@ def describir(salud):
     ]
     rechazo = salud.get("arranque_rechazado")
     if rechazo:
-        partes.append(_describir_rechazo(rechazo))
+        partes.append(describir_rechazo(rechazo))
     return " | ".join(partes)
 
 
-def _describir_rechazo(rechazo):
+def describir_rechazo(rechazo):
+    """El `arranque_rechazado` de una lectura, en una línea."""
     try:
         cuando = datetime.fromtimestamp(rechazo["ts"]).strftime("%Y-%m-%d %H:%M:%S")
     except Exception:

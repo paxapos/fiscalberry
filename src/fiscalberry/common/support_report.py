@@ -6,8 +6,9 @@ para reproducir el paso exacto donde falló, sin exponer nada que no haga
 falta:
 
 - **Se arma solo con campos permitidos** (nada de volcar el config.ini): la
-  versión, el sistema, el comercio, el estado del servicio, las redes de la
-  PC, lo que encontró la búsqueda, la última prueba (conexión, DLE EOT, LPT),
+  versión, el sistema, el comercio, el estado del servicio (en Android, además,
+  qué le deja a Android cortarlo y por qué terminó la vez anterior), las redes
+  de la PC, lo que encontró la búsqueda, la última prueba (conexión, DLE EOT, LPT),
   la dirección escrita y su diagnóstico, las impresoras configuradas y el
   recorrido paso a paso.
 - **Se reduce lo identificable**: de una MAC queda el fabricante
@@ -55,6 +56,14 @@ _LOG_LINE = re.compile(r"\b(WARNING|ERROR|CRITICAL)\s+(" +
                        "|".join(re.escape(n) for n in _WIZARD_LOGGERS) + r")\b")
 MAX_LOG_LINES = 20
 MAX_LINE = 300
+
+# Cómo empiezan las líneas que el servicio de Android deja en su log sobre su
+# proceso anterior (fiscalberry/android/app/service.py): tienen que coincidir.
+_SALIDA_ANTERIOR = "La vez anterior el servicio terminó"
+_CAIDA_ANTERIOR = "El proceso anterior del servicio se cayó y dejó este rastro"
+# Del rastro de una caída entra el comienzo: la señal y dónde estaba el hilo
+# que se cayó. El resto está en el log.
+LINEAS_DEL_RASTRO = 8
 
 # Qué claves de una impresora configurada se muestran.
 _PRINTER_KEYS = ("driver", "host", "port", "printer_name", "devfile", "baudrate",
@@ -171,30 +180,106 @@ def _sistema():
         return sys.platform
 
 
-def _servicio():
+def _lineas_del_servicio():
+    """
+    El renglón "Servicio:" y, en Android, lo que explica por qué el servicio
+    pudo haberse detenido: qué le deja a Android cortarlo, el último arranque
+    que Android rechazó y cómo terminó su proceso anterior.
+    """
     try:
         from fiscalberry.common.service_status import read_status
         estado = read_status()
     except Exception:
         estado = None
-    if not estado:
-        return "sin datos recientes del servicio"
-    return (("conectado al servidor" if estado.get("sio_connected") else "sin conexión al servidor")
-            + f" (MQTT: {'sí' if estado.get('mqtt_connected') else 'no'})"
-            + _cortes_de_android(estado.get("salud")))
+    if estado:
+        conexion = (("conectado al servidor" if estado.get("sio_connected")
+                     else "sin conexión al servidor")
+                    + f" (MQTT: {'sí' if estado.get('mqtt_connected') else 'no'})")
+    else:
+        conexion = "sin datos recientes del servicio"
+    salud = _salud_de_android(estado)
+    return (["Servicio: " + conexion + _cortes_de_android(salud)]
+            + _arranque_rechazado(salud) + _proceso_anterior_del_servicio())
 
 
-def _cortes_de_android(salud_publicada):
-    """Lo que el servicio de Android publicó sobre batería, segundo plano y
-    notificaciones, si algo de eso deja a Android cortarlo."""
-    if not salud_publicada:
+def _salud_de_android(estado):
+    """
+    La que publicó el servicio. Si no hay servicio que la publique, que es
+    justo cuando soporte pide el diagnóstico, la que se puede leer desde acá.
+    """
+    publicada = (estado or {}).get("salud")
+    if publicada:
+        return publicada
+    try:
+        from fiscalberry.android import salud
+        return salud.leer_salud()
+    except Exception:
+        return None
+
+
+def _cortes_de_android(salud_leida):
+    """Lo que hay sobre batería, segundo plano y notificaciones, si algo de
+    eso deja a Android cortar el servicio."""
+    if not salud_leida:
         return ""
     try:
         from fiscalberry.android.salud import problemas
-        codigos = problemas(salud_publicada)
+        codigos = problemas(salud_leida)
     except Exception:
         return ""
     return "; Android puede cortarlo: " + ", ".join(codigos) if codigos else ""
+
+
+def _arranque_rechazado(salud_leida):
+    try:
+        rechazo = (salud_leida or {}).get("arranque_rechazado")
+        if not rechazo:
+            return []
+        from fiscalberry.android.salud import describir_rechazo
+        return ["Arranque rechazado: " + describir_rechazo(rechazo)[:MAX_LINE]]
+    except Exception:
+        return []
+
+
+def _proceso_anterior_del_servicio(max_bytes=262144):
+    """
+    Lo último que el servicio de Android dejó en su log sobre su proceso
+    anterior: por qué terminó según Android y, si se cayó, el comienzo del
+    rastro. Son líneas que el filtro de errores del asistente no deja pasar.
+    """
+    try:
+        from fiscalberry.common import fiscalberry_logger
+
+        ruta = fiscalberry_logger.getServiceLogFilePath()
+        if not ruta or not os.path.exists(ruta):
+            return []
+        registro = fiscalberry_logger.readLogTail(max_bytes=max_bytes, path=ruta).splitlines()
+        es_comienzo = fiscalberry_logger.comienzo_de_registro
+    except Exception:
+        return []
+
+    salida = caida = None
+    for numero, linea in enumerate(registro):
+        if not es_comienzo(linea):
+            continue
+        if _SALIDA_ANTERIOR in linea:
+            salida = numero
+        elif _CAIDA_ANTERIOR in linea:
+            caida = numero
+
+    lineas = []
+    if salida is not None:
+        lineas.append("Última salida del servicio: " + registro[salida].strip()[:MAX_LINE])
+    if caida is not None:
+        lineas.append("Última caída del servicio: " + registro[caida].strip()[:MAX_LINE])
+        rastro = []
+        for linea in registro[caida + 1:]:
+            if es_comienzo(linea) or len(rastro) == LINEAS_DEL_RASTRO:
+                break
+            if linea.strip():
+                rastro.append("    " + linea.strip()[:MAX_LINE])
+        lineas += rastro
+    return lineas
 
 
 def _lineas_de_log(ruta=None, max_bytes=65536):
@@ -312,7 +397,7 @@ def collect_lines(wizard=None, config_data=None, now=None, version=None, install
     uuid = str(servidor.get("uuid", "")).strip()
     if uuid:
         lineas.append(f"Equipo: id {redact_serial(uuid)}")
-    lineas.append(f"Servicio: {service or _servicio()}")
+    lineas += [f"Servicio: {service}"] if service else _lineas_del_servicio()
 
     # -- dónde quedó
     lineas += ["", "== Dónde quedó"]

@@ -41,6 +41,12 @@ TOPE_DEL_ARCHIVO_DE_CAIDAS = 512 * 1024
 MAXIMO_DEL_RASTRO = 30000
 _COMIENZO_DEL_RASTRO = 20000
 
+# Cómo empiezan las dos líneas que deja el arranque sobre el proceso anterior.
+# El diagnóstico para soporte las busca en el log (common/support_report.py):
+# tienen que coincidir.
+CAIDA_ANTERIOR = "El proceso anterior del servicio se cayó y dejó este rastro"
+SALIDA_ANTERIOR = "La vez anterior el servicio terminó"
+
 # Abierto mientras viva el proceso: faulthandler escribe ahí directamente
 # desde C, justo cuando Python ya no puede loguear nada.
 _archivo_de_caidas = None
@@ -161,8 +167,8 @@ def informar_caida_anterior(carpeta=None):
         with open(ruta, "r+", encoding="utf-8", errors="replace") as archivo:
             rastro = archivo.read()
             archivo.truncate(0)
-        registro.error(f"El proceso anterior del servicio se cayó y dejó este rastro "
-                       f"(entero en {ARCHIVO_DE_CAIDAS_ANTERIOR}):\n{_recortado(rastro)}")
+        registro.error(f"{CAIDA_ANTERIOR} (entero en {ARCHIVO_DE_CAIDAS_ANTERIOR}):\n"
+                       f"{_recortado(rastro)}")
     except Exception as e:
         registro.warning(f"No se pudo leer el archivo de caídas: {e}")
 
@@ -447,7 +453,7 @@ def informar_salida_anterior(api):
             motivo = _MOTIVOS_DE_SALIDA.get(salida.getReason(), "motivo desconocido")
             detalle = salida.getDescription()
             logger.info(
-                f"La vez anterior el servicio terminó el {cuando}: {motivo} "
+                f"{SALIDA_ANTERIOR} el {cuando}: {motivo} "
                 f"(motivo {salida.getReason()}, estado {salida.getStatus()}"
                 + (f", {detalle}" if detalle else "") + ")")
             return

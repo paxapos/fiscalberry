@@ -311,10 +311,19 @@ def test_en_android_entran_los_errores_de_los_dos_procesos(tmp_path, monkeypatch
         "2026-09-25 14:00:03 [service:7] ERROR UsbPrint: sin permiso sobre el dispositivo"]
 
 
-def _con_estado(monkeypatch, estado):
-    from fiscalberry.common import service_status
+SANO = {"sin_restriccion_de_bateria": True, "segundo_plano_restringido": False,
+        "notificaciones": True, "arranque_rechazado": None}
+
+
+def _con_estado(monkeypatch, estado, salud_del_equipo=None):
+    """`estado`: lo que publicó el servicio. `salud_del_equipo`: lo que se lee
+    de Android desde el proceso que arma el diagnóstico."""
+    from fiscalberry.android import salud
+    from fiscalberry.common import fiscalberry_logger, service_status
 
     monkeypatch.setattr(service_status, "read_status", lambda: estado)
+    monkeypatch.setattr(salud, "leer_salud", lambda: dict(salud_del_equipo or SANO))
+    monkeypatch.setattr(fiscalberry_logger, "getServiceLogFilePath", lambda: None)
 
 
 def test_el_servicio_dice_si_android_lo_puede_cortar(monkeypatch):
@@ -325,8 +334,9 @@ def test_el_servicio_dice_si_android_lo_puede_cortar(monkeypatch):
         "salud": {"sin_restriccion_de_bateria": False, "segundo_plano_restringido": True,
                   "notificaciones": True, "arranque_rechazado": None}})
 
-    assert sr._servicio() == ("conectado al servidor (MQTT: sí); "
-                              "Android puede cortarlo: segundo_plano, bateria")
+    assert sr._lineas_del_servicio() == [
+        "Servicio: conectado al servidor (MQTT: sí); "
+        "Android puede cortarlo: segundo_plano, bateria"]
 
 
 @pytest.mark.parametrize("salud", [
@@ -342,7 +352,131 @@ def test_sin_problemas_de_android_el_servicio_se_informa_como_siempre(monkeypatc
         estado["salud"] = salud
     _con_estado(monkeypatch, estado)
 
-    assert sr._servicio() == "conectado al servidor (MQTT: no)"
+    assert sr._lineas_del_servicio() == ["Servicio: conectado al servidor (MQTT: no)"]
+
+
+RECHAZO = {"ts": 1797984000.0, "origen": "vigia",
+           "motivo": "ForegroundServiceStartNotAllowedException: no permitido"}
+
+
+def test_con_el_servicio_muerto_la_salud_se_lee_del_equipo(monkeypatch):
+    """Soporte pide el diagnóstico justo cuando la tablet dejó de imprimir:
+    Android cortó el servicio y no lo dejó volver. No hay estado publicado, y
+    el diagnóstico decía "sin datos" sin nada de lo que lo explica, aunque la
+    pantalla lo puede leer ella misma."""
+    _con_estado(monkeypatch, None, salud_del_equipo={
+        "sin_restriccion_de_bateria": False, "segundo_plano_restringido": False,
+        "notificaciones": True, "arranque_rechazado": dict(RECHAZO)})
+
+    servicio, rechazo = sr._lineas_del_servicio()
+
+    assert servicio == ("Servicio: sin datos recientes del servicio; "
+                        "Android puede cortarlo: bateria, arranque_rechazado")
+    assert rechazo.startswith("Arranque rechazado: ")
+    assert "origen: vigia" in rechazo
+    assert "ForegroundServiceStartNotAllowedException" in rechazo
+
+
+def test_un_estado_que_no_trae_la_salud_tambien_se_completa_con_la_del_equipo(monkeypatch):
+    _con_estado(monkeypatch, {"sio_connected": True, "mqtt_connected": True},
+                salud_del_equipo=dict(SANO, notificaciones=False))
+
+    assert sr._lineas_del_servicio() == [
+        "Servicio: conectado al servidor (MQTT: sí); Android puede cortarlo: notificaciones"]
+
+
+def test_si_la_salud_no_se_puede_leer_el_servicio_se_informa_igual(monkeypatch):
+    from fiscalberry.android import salud
+
+    _con_estado(monkeypatch, None)
+    monkeypatch.setattr(salud, "leer_salud", lambda: 1 / 0)
+
+    assert sr._lineas_del_servicio() == ["Servicio: sin datos recientes del servicio"]
+
+
+@pytest.fixture
+def log_del_servicio(tmp_path, monkeypatch):
+    """El servicio de Android escribiendo su registro de verdad en una carpeta."""
+    import logging
+
+    from fiscalberry.common import fiscalberry_logger as registro
+
+    raiz = logging.getLogger()
+    nivel, antes = raiz.level, list(raiz.handlers)
+    _con_estado(monkeypatch, None)
+    monkeypatch.setattr(registro, "_file_handler", None)
+    monkeypatch.setattr(registro, "_motivo_sin_archivo", None)
+    monkeypatch.setattr(registro, "_log_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(registro, "getServiceLogFilePath",
+                        lambda: str(tmp_path / registro.LOG_FILE_NAME))
+    registro.setup_file_logging(role="service")
+    yield tmp_path
+    for handler in list(raiz.handlers):
+        if handler not in antes:
+            raiz.removeHandler(handler)
+            handler.close()
+    raiz.setLevel(nivel)
+
+
+def test_dice_por_que_termino_el_servicio_la_vez_anterior(log_del_servicio):
+    """Lo deja el servicio en su log al arrancar, pero a un nivel y con un
+    nombre que el filtro de "errores del asistente" nunca deja pasar."""
+    import logging
+
+    from fiscalberry.android.app import service
+
+    registro = logging.getLogger("AndroidService")
+    registro.info(f"{service.SALIDA_ANTERIOR} el 2026-12-19 03:00:00: el proceso terminó solo")
+    registro.info(f"{service.SALIDA_ANTERIOR} el 2026-12-20 03:12:01: "
+                  "Android lo cerró por falta de memoria (motivo 3, estado 0)")
+    registro.info("Comercio adoptado. Iniciando servicios...")
+
+    servicio, salida = sr._lineas_del_servicio()
+
+    assert salida.startswith("Última salida del servicio: ")
+    assert "2026-12-20 03:12:01: Android lo cerró por falta de memoria" in salida
+
+
+def test_trae_el_comienzo_del_rastro_de_la_ultima_caida(log_del_servicio):
+    """Con el rastro que el servicio copia de verdad a su log."""
+    from fiscalberry.android.app import service
+
+    (log_del_servicio / service.ARCHIVO_DE_CAIDAS).write_text(
+        "Fatal Python error: Segmentation fault\n\n"
+        "Current thread 0x00007f (most recent call first):\n"
+        '  File "bluetooth_printer.py", line 80 in write\n'
+        + "".join('  File "relleno.py", line %d in f\n' % i for i in range(40)),
+        encoding="utf-8")
+    service.informar_caida_anterior(str(log_del_servicio))
+
+    lineas = sr._lineas_del_servicio()
+
+    assert lineas[1].startswith("Última caída del servicio: ")
+    assert service.CAIDA_ANTERIOR in lineas[1]
+    assert lineas[2:5] == ["    Fatal Python error: Segmentation fault",
+                           "    Current thread 0x00007f (most recent call first):",
+                           '    File "bluetooth_printer.py", line 80 in write']
+    assert len(lineas) <= 2 + sr.LINEAS_DEL_RASTRO, "solo el comienzo: el resto está en el log"
+
+
+def test_lo_que_dejo_el_servicio_entra_al_diagnostico_completo(log_del_servicio):
+    import logging
+
+    from fiscalberry.android.app import service
+
+    logging.getLogger("AndroidService").info(
+        f"{service.SALIDA_ANTERIOR} el 2026-12-20 03:12:01: error nativo")
+
+    texto = sr.build_report(None, {}, now=datetime(2026, 12, 23), version="3.9.9",
+                            installation="android", system="Android", log_lines=[],
+                            adapters=[])
+
+    assert "Servicio: sin datos recientes del servicio" in texto
+    assert "Última salida del servicio: " in texto and "error nativo" in texto
+
+
+def test_sin_nada_del_proceso_anterior_no_se_agrega_nada(log_del_servicio):
+    assert sr._lineas_del_servicio() == ["Servicio: sin datos recientes del servicio"]
 
 
 # ---------------------------------------------------------------------------
