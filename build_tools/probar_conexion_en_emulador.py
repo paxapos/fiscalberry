@@ -635,7 +635,7 @@ class EquipoAndroid:
 
     def resuelve_nombres_de_internet(self):
         """`ping` muestra la dirección en su primera línea solo si pudo resolver el nombre."""
-        salida = self.adb.shell(f"ping -c 1 -W 3 {NOMBRE_DE_INTERNET} 2>&1", limite=30)
+        salida = self.adb.shell(f"ping -c 1 -W 3 {NOMBRE_DE_INTERNET} 2>&1", limite=90)
         return bool(re.search(r"^PING ", salida, re.M))
 
     def tiene_nc(self):
@@ -878,6 +878,17 @@ class EtapaAndroid(Etapa):
             inicio = time.monotonic()
             respuesta = adb.shell(f"cmd jobscheduler run -f {PKG} {ID_DEL_VIGIA}").strip()
             if "Running job" not in respuesta:
+                # Lo que haría quien nota que no imprime: abrir la app.
+                equipo.abrir_la_app()
+                if equipo.api <= 24:
+                    # Android 7.0 no tiene el comando para correr un trabajo a
+                    # mano (llegó en 7.1): ahí el vigía no se puede adelantar.
+                    informe.aviso("este Android no deja correr el vigía a mano "
+                                  f"(`cmd jobscheduler run` dijo {respuesta!r}): no se prueba")
+                    self.esperar("que al abrir la app el servicio vuelva a conectarse",
+                                 lambda: len(banco.conexiones_mqtt_del_equipo()) > presentaciones,
+                                 self.plazos.vuelta_del_servicio)
+                    return
                 raise Falla(f"Android no corrió el vigía: {respuesta!r}")
 
             def actuo():
@@ -948,15 +959,15 @@ class EtapaAndroid(Etapa):
 
 # ---------------------------------------------------------------------------
 
-def correr(opciones):
+def correr(opciones, adb=None, plazos=None):
     informe = Informe()
-    plazos = Plazos()
+    plazos = plazos or Plazos()
     if not hay_broker():
         informe.falla("mosquitto no está instalado en esta máquina "
                       "(sudo apt-get install -y mosquitto)")
         return informe
     os.makedirs(opciones.salida, exist_ok=True)
-    adb = Adb()
+    adb = adb or Adb()
 
     informe.paso("Servidores de prueba y red del emulador")
     banco = Banco(
