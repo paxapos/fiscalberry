@@ -195,30 +195,54 @@ Similar pero más simple, delega a `headless/main.py`.
 
 #### [fiscalberry_app.py](src/fiscalberry/ui/fiscalberry_app.py)
 
-**Propiedades reactivas** (StringProperty):
+En Android la pantalla solo muestra: no arma el servicio ni abre conexiones del
+camino de impresión, y no carga esas librerías. Qué muestra y cómo lo decide
+está en [conexion-y-estado-del-servicio.md](conexion-y-estado-del-servicio.md),
+sección "La pantalla".
 
-```python
-name, uuid, host, tenant, siteName, siteAlias
-# Estados de conexión
-sio_status, rabbit_status
-# Imágenes (vacías para optimizar resume):
-background_image, logo_image, connected_image, disconnected_image = ""
-```
+| Pieza | Qué hace |
+| ----- | -------- |
+| `ui/servicio_de_impresion.py` | `ServicioAndroid`: lee `service_status.json` y le pide a Android el servicio. `ServicioLocal`: el servicio dentro del proceso (escritorio). |
+| `ui/estado_en_pantalla.py` | Pasa el estado a color, frase, detalle y el estado de cada conexión. |
+| `ui/salud_en_pantalla.py` | La frase y el botón del aviso para cada problema de salud. |
+| `ui/permisos_android.py` | Pide los permisos una única vez. |
+| `ui/segundo_plano.py` | Corre un trabajo en otro hilo y devuelve el resultado al de Kivy. |
 
-**Métodos críticos**:
+**Métodos de `FiscalberryApp`**:
 | Método | Descripción |
 |--------|-------------|
-| `build()` | Construye UI, carga screens |
-| `on_start()` | Post-init, inicia servicios |
-| `on_pause()` | Background, retorna `True` |
-| `on_resume()` | **CRÍTICO**: Limpia caches OpenGL |
-| `_request_android_permissions()` | Solicita permisos |
-| `_start_android_service()` | Inicia foreground service |
+| `build()` | Arma las pantallas; con el equipo vinculado pide el servicio |
+| `on_start()` | Arranca el sondeo; en Android pide permisos y lee la salud |
+| `_sondear()` | Cada 2 s: relee el config y el estado del servicio y lo muestra |
+| `on_pause()` | Devuelve `True`: la app no se cierra al pasar a segundo plano |
+| `on_resume()` | Vuelve a pedir el servicio, relee la salud y limpia las cachés de OpenGL |
+| `resolver_problema_de_salud()` | El botón del aviso: abre el ajuste de Android que corresponde |
 
-**Problema conocido resuelto**:
+**Nada que tarde corre en el hilo de Kivy**: hablarle a Android (permisos,
+salud, márgenes del sistema, pedir el servicio), generar el QR, registrar el
+equipo y cargar la librería de Socket.IO van en otro hilo
+(`en_segundo_plano`). En Android la pantalla dibuja a 30 cuadros por segundo
+como mucho (`FPS_EN_ANDROID`): casi no cambia y queda abierta todo el día.
 
-- Las imágenes causaban crash en `on_resume()` por destrucción del contexto OpenGL
-- **Solución**: Se removieron imágenes (propiedades vacías), UI usa colores sólidos
+**Permisos y avisos al abrir la app**:
+
+1. Los permisos que faltan se piden en un solo diálogo, **una única vez**: en
+   `permisos_pedidos.json` (carpeta del `config.ini`) queda cuáles ya se
+   pidieron, y solo se vuelve a preguntar si falta uno que nunca se pidió.
+2. El permiso de batería **no se pide solo**. Si falta, la pantalla principal
+   (a la que se llega con el equipo vinculado) muestra arriba un aviso que
+   explica para qué es, con un botón; el diálogo del sistema aparece recién
+   cuando lo tocan. Así no hay dos diálogos encimados ni un pedido sin
+   explicación.
+3. El aviso sale de `salud.leer_salud()`, que se lee al abrir y en cada vuelta
+   al frente, y de la salud que publica el servicio en su estado. Muestra un
+   problema por vez, el más grave: batería "Restringido", falta el permiso de
+   batería, Android rechazó un arranque, notificaciones apagadas. El botón
+   llama a `salud.abrir_ajuste(problema)`.
+
+**`on_resume()` y OpenGL**: Android destruye el contexto gráfico cuando la app
+pasa a segundo plano; al volver se vacían las cachés de texturas de Kivy y se
+pide redibujar. La pantalla no usa imágenes propias, solo colores.
 
 ---
 
