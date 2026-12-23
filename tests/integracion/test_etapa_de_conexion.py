@@ -11,6 +11,7 @@ error de la prueba misma no se descubra recién allá.
 Quien vuelve a levantar al servicio muerto es este test, que hace de Android.
 """
 
+import itertools
 import os
 import sys
 import threading
@@ -29,6 +30,9 @@ pytestmark = [
         not hay_broker(),
         reason="mosquitto no está instalado (sudo apt-get install -y mosquitto)"),
 ]
+
+
+_NUMERO_DE_BANCO = itertools.count(1)
 
 
 class EquipoQueVuelveSolo(Equipo):
@@ -50,8 +54,9 @@ class EquipoQueVuelveSolo(Equipo):
 @pytest.fixture
 def banco(tmp_path_factory):
     carpeta_pedida = os.environ.get("FISCALBERRY_CARPETA_DE_INTEGRACION")
-    # Corta: al lado del config.ini va un socket Unix (108 caracteres de tope).
-    carpeta = (os.path.join(carpeta_pedida, "etapa") if carpeta_pedida
+    # Una por test: el equipo recuerda en disco lo que ya imprimió. Y corta: al
+    # lado del config.ini va un socket Unix (108 caracteres de tope).
+    carpeta = (os.path.join(carpeta_pedida, f"etapa-{next(_NUMERO_DE_BANCO)}") if carpeta_pedida
                else str(tmp_path_factory.mktemp("etapa")))
     banco = Banco(carpeta, crear_equipo=lambda url, puerto: EquipoQueVuelveSolo(
         carpeta, url, puerto))
