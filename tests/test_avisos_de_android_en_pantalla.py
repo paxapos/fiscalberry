@@ -84,79 +84,135 @@ def test_un_problema_que_la_pantalla_no_conoce_no_rompe():
 # ---------------------------------------------------------------------------
 
 class Android:
+    """Lo que la pantalla usa de `fiscalberry.android.permissions`."""
+
     def __init__(self, faltan):
         self.faltan = list(faltan)
-        self.pedidos = 0
+        self.dialogos = 0
+        self.falla = False
+        self._al_contestar = None
 
     def verificar(self):
         return {"all_granted": not self.faltan, "missing": list(self.faltan)}
 
-    def pedir(self):
-        self.pedidos += 1
+    def pedir(self, al_contestar):
+        if self.falla:
+            al_contestar(False)
+            return False
+        if not self.faltan:
+            al_contestar(True)
+            return True
+        self.dialogos += 1
+        self._al_contestar = al_contestar
         return True
+
+    def contestar(self):
+        self._al_contestar(not self.faltan)
 
 
 BLUETOOTH = "android.permission.BLUETOOTH_CONNECT"
 AVISOS = "android.permission.POST_NOTIFICATIONS"
 
 
-def _pedir(android, ruta):
-    return permisos_android.pedir_una_vez(android.verificar, android.pedir, str(ruta))
+class Arranques:
+    """Lo que hace la app con los permisos cada vez que se abre."""
+
+    def __init__(self, android, ruta):
+        self.android = android
+        self.ruta = str(ruta)
+        self.contestados = 0
+
+    def abrir_la_app(self):
+        """Devuelve los permisos por los que se abrió el diálogo."""
+        faltan = permisos_android.sin_pedir(self.android.verificar, self.ruta)
+        if faltan:
+            permisos_android.pedir(lambda: self._contestaron(faltan), self.android.pedir)
+        return faltan
+
+    def _contestaron(self, permisos):
+        self.contestados += 1
+        permisos_android.anotar(permisos, self.ruta)
 
 
-def test_la_primera_vez_pide_los_permisos_que_faltan(tmp_path):
-    android = Android([BLUETOOTH, AVISOS])
-
-    assert _pedir(android, tmp_path / "p.json") is True
-    assert android.pedidos == 1
+@pytest.fixture
+def arranques(tmp_path):
+    return Arranques(Android([BLUETOOTH, AVISOS]), tmp_path / "p.json")
 
 
-def test_si_ya_se_pidieron_no_vuelve_a_preguntar_en_cada_arranque(tmp_path):
+def test_la_primera_vez_pide_los_permisos_que_faltan(arranques):
+    assert arranques.abrir_la_app() == [BLUETOOTH, AVISOS]
+    assert arranques.android.dialogos == 1
+
+
+def test_una_vez_contestado_no_vuelve_a_preguntar_en_cada_arranque(arranques):
     """El usuario dijo que no: el diálogo no puede volver cada vez que abre la app."""
-    android = Android([BLUETOOTH])
-    ruta = tmp_path / "p.json"
-    _pedir(android, ruta)
+    arranques.abrir_la_app()
+    arranques.android.contestar()
 
-    assert _pedir(android, ruta) is False
-    assert _pedir(android, ruta) is False
-    assert android.pedidos == 1
+    assert arranques.abrir_la_app() == []
+    assert arranques.abrir_la_app() == []
+    assert arranques.android.dialogos == 1
 
 
-def test_un_permiso_nuevo_si_se_pide(tmp_path):
+def test_si_la_app_se_cerro_con_el_dialogo_abierto_se_vuelve_a_preguntar(arranques):
+    """Nadie contestó nada: antes quedaba anotado como pedido apenas se abría
+    el diálogo, y el Bluetooth no se volvía a pedir nunca."""
+    arranques.abrir_la_app()
+
+    assert arranques.abrir_la_app() == [BLUETOOTH, AVISOS]
+    assert arranques.android.dialogos == 2
+
+
+def test_un_permiso_nuevo_si_se_pide(arranques):
     """Android se actualizó (o la app) y ahora hace falta uno que nunca se pidió."""
-    android = Android([BLUETOOTH])
-    ruta = tmp_path / "p.json"
-    _pedir(android, ruta)
+    arranques.android.faltan = [BLUETOOTH]
+    arranques.abrir_la_app()
+    arranques.android.contestar()
 
-    android.faltan = [BLUETOOTH, AVISOS]
+    arranques.android.faltan = [BLUETOOTH, AVISOS]
 
-    assert _pedir(android, ruta) is True
-    assert android.pedidos == 2
-    assert _pedir(android, ruta) is False
-
-
-def test_sin_permisos_faltantes_no_pide_nada(tmp_path):
-    android = Android([])
-
-    assert _pedir(android, tmp_path / "p.json") is False
-    assert android.pedidos == 0
+    assert arranques.abrir_la_app() == [AVISOS]
+    arranques.android.contestar()
+    assert arranques.abrir_la_app() == []
+    assert arranques.android.dialogos == 2
 
 
-def test_si_no_se_pudo_hacer_el_pedido_se_reintenta_en_el_proximo_arranque(tmp_path):
-    android = Android([BLUETOOTH])
-    ruta = tmp_path / "p.json"
-    android.pedir = lambda: False
+def test_sin_permisos_faltantes_no_pide_nada(arranques):
+    arranques.android.faltan = []
 
-    assert _pedir(android, ruta) is False
-
-    android.pedir = Android.pedir.__get__(android)
-    assert _pedir(android, ruta) is True
+    assert arranques.abrir_la_app() == []
+    assert arranques.android.dialogos == 0
 
 
-def test_una_marca_ilegible_no_impide_pedir(tmp_path):
-    ruta = tmp_path / "p.json"
-    ruta.write_text("{no es json")
-    android = Android([BLUETOOTH])
+def test_si_no_se_pudo_hacer_el_pedido_se_reintenta_en_el_proximo_arranque(arranques):
+    """`request_all_permissions` avisa también cuando falla: ahí nadie contestó."""
+    arranques.android.falla = True
 
-    assert _pedir(android, ruta) is True
-    assert json.loads(ruta.read_text()) == [BLUETOOTH]
+    arranques.abrir_la_app()
+
+    assert arranques.contestados == 0
+    arranques.android.falla = False
+    assert arranques.abrir_la_app() == [BLUETOOTH, AVISOS]
+    assert arranques.android.dialogos == 1
+
+
+def test_si_al_pedir_ya_no_faltaba_nada_no_se_da_por_contestado(arranques):
+    """Los dieron desde los ajustes entre la consulta y el pedido."""
+    faltan = permisos_android.sin_pedir(arranques.android.verificar, arranques.ruta)
+    arranques.android.faltan = []
+    contestados = []
+
+    permisos_android.pedir(lambda: contestados.append(faltan), arranques.android.pedir)
+
+    assert contestados == []
+
+
+def test_una_marca_ilegible_no_impide_pedir(arranques):
+    with open(arranques.ruta, "w") as marca:
+        marca.write("{no es json")
+    arranques.android.faltan = [BLUETOOTH]
+
+    assert arranques.abrir_la_app() == [BLUETOOTH]
+    arranques.android.contestar()
+    with open(arranques.ruta) as marca:
+        assert json.load(marca) == [BLUETOOTH]

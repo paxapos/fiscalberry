@@ -511,21 +511,43 @@ class FiscalberryApp(App):
 
     def _revisar_android(self, pedir_permisos=False):
         """
-        Lee cómo está el equipo para que el servicio siga vivo (y, al
-        arrancar, pide los permisos que falten una única vez). Le habla a
-        Android: corre en otro hilo.
+        Lee cómo está el equipo para que el servicio siga vivo y, al arrancar,
+        qué permisos falta pedir. Le habla a Android: corre en otro hilo.
         """
         def revisar():
             from fiscalberry.android import salud
 
+            faltan = []
             if pedir_permisos:
                 from fiscalberry.ui import permisos_android
 
-                permisos_android.pedir_una_vez()
-            return salud.leer_salud(), time.time()
+                faltan = permisos_android.sin_pedir()
+            return salud.leer_salud(), time.time(), faltan
 
-        self._hilo_de_android = en_segundo_plano(
-            revisar, lambda leido: self._mostrar_salud(*leido), "salud-android")
+        def revisado(leido):
+            lectura, cuando, faltan = leido
+            self._mostrar_salud(lectura, cuando)
+            if faltan:
+                self._pedir_permisos(faltan)
+
+        self._hilo_de_android = en_segundo_plano(revisar, revisado, "salud-android")
+
+    def _pedir_permisos(self, permisos):
+        """
+        Abre el diálogo de permisos del sistema. Corre en el hilo de la
+        pantalla, que es el único desde el que Android lo atiende (ver
+        permisos_android).
+        """
+        from fiscalberry.ui import permisos_android
+
+        def contestados():
+            en_segundo_plano(lambda: permisos_android.anotar(permisos),
+                             nombre="permisos-anotados")
+            # Lo que acaban de permitir (las notificaciones) saca su aviso.
+            self._revisar_android()
+
+        logger.info(f"Se piden los permisos que faltan: {permisos}")
+        permisos_android.pedir(contestados)
 
     def _mostrar_salud(self, lectura, cuando):
         from fiscalberry.ui import salud_en_pantalla

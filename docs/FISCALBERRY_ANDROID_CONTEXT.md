@@ -205,7 +205,7 @@ sección "La pantalla".
 | `ui/servicio_de_impresion.py` | `ServicioAndroid`: lee `service_status.json` y le pide a Android el servicio. `ServicioLocal`: el servicio dentro del proceso (escritorio). |
 | `ui/estado_en_pantalla.py` | Pasa el estado a color, frase, detalle y el estado de cada conexión. |
 | `ui/salud_en_pantalla.py` | La frase y el botón del aviso para cada problema de salud. |
-| `ui/permisos_android.py` | Pide los permisos una única vez. |
+| `ui/permisos_android.py` | Los permisos se piden una única vez: qué falta, abrir el diálogo y anotar lo contestado. |
 | `ui/segundo_plano.py` | Corre un trabajo en otro hilo y devuelve el resultado al de Kivy. |
 
 **Métodos de `FiscalberryApp`**:
@@ -224,11 +224,34 @@ equipo y cargar la librería de Socket.IO van en otro hilo
 (`en_segundo_plano`). En Android la pantalla dibuja a 30 cuadros por segundo
 como mucho (`FPS_EN_ANDROID`): casi no cambia y queda abierta todo el día.
 
+**Qué sí tiene que pasar en el hilo principal**: pyjnius busca cada clase de
+Java la primera vez que se la nombra, y Android solo encuentra las clases
+propias de la app (`PythonActivity`, `ServiceFiscalberryservice`, las de
+pyjnius) en un hilo suyo, como el principal. En un hilo creado por Python la
+búsqueda falla con `ClassNotFoundException`, y lo único que se ve es que "no
+pasa nada". Las clases de Android (`android.*`, `java.*`) se encuentran desde
+cualquier hilo, y una clase ya encontrada queda recordada para todos. Por eso:
+
+- `ServicioAndroid.preparar()` resuelve `PythonActivity` y la clase del
+  servicio al crear la app, en el hilo principal. El pedido de inicio corre
+  después en otro hilo, con esas referencias.
+- El diálogo de permisos se pide desde el hilo de Kivy: para recibir la
+  respuesta, python-for-android arma un objeto de Java (un proxy) con clases
+  de la app. Averiguar qué falta y anotar lo contestado van en otro hilo.
+- Código nuevo que le hable a Android desde un hilo solo puede nombrar
+  clases de Android o clases de la app que ya estén resueltas. Los tests de
+  la pantalla usan `tests/soporte_jnius_android.py`, un pyjnius de mentira que
+  aplica esta regla.
+
 **Permisos y avisos al abrir la app**:
 
 1. Los permisos que faltan se piden en un solo diálogo, **una única vez**: en
    `permisos_pedidos.json` (carpeta del `config.ini`) queda cuáles ya se
-   pidieron, y solo se vuelve a preguntar si falta uno que nunca se pidió.
+   pidieron, y solo se vuelve a preguntar si falta uno que nunca se pidió. Se
+   anotan cuando la persona contestó el diálogo, no al abrirlo: si la app se
+   cerró con el diálogo abierto, se vuelve a preguntar en el arranque
+   siguiente. Al contestar se relee la salud, así el aviso de notificaciones
+   se va enseguida.
 2. El permiso de batería **no se pide solo**. Si falta, la pantalla principal
    (a la que se llega con el equipo vinculado) muestra arriba un aviso que
    explica para qué es, con un botón; el diálogo del sistema aparece recién

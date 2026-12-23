@@ -182,15 +182,16 @@ def armar(monkeypatch):
 
 
 @pytest.fixture
-def android(monkeypatch):
-    """Lo que la pantalla le pregunta a Android, de mentira."""
+def salud_de_android(monkeypatch):
+    """Lo que la pantalla le pregunta a Android sobre su salud, de mentira."""
     from fiscalberry.android import salud
-    from fiscalberry.ui import permisos_android
 
     class Android:
         lectura = dict(SANO)
         lecturas_en = []
-        permisos_pedidos = 0
+        permisos_sin_pedir = []
+        consultas_de_permisos_en = []
+        dialogos_de_permisos = []
         ajustes = []
         se_abre = True
 
@@ -202,13 +203,29 @@ def android(monkeypatch):
         Android.ajustes.append((problema, threading.current_thread()))
         return Android.se_abre
 
-    def pedir():
-        Android.permisos_pedidos += 1
-        return True
-
     monkeypatch.setattr(salud, "leer_salud", leer)
     monkeypatch.setattr(salud, "abrir_ajuste", abrir)
-    monkeypatch.setattr(permisos_android, "pedir_una_vez", pedir)
+    return Android
+
+
+@pytest.fixture
+def android(salud_de_android, monkeypatch):
+    """Lo mismo, y además los permisos."""
+    from fiscalberry.ui import permisos_android
+
+    Android = salud_de_android
+
+    def sin_pedir():
+        Android.consultas_de_permisos_en.append(threading.current_thread())
+        return list(Android.permisos_sin_pedir)
+
+    def pedir(al_contestar):
+        Android.dialogos_de_permisos.append((al_contestar, threading.current_thread()))
+
+    monkeypatch.setattr(permisos_android, "sin_pedir", sin_pedir)
+    monkeypatch.setattr(permisos_android, "pedir", pedir)
+    monkeypatch.setattr(permisos_android, "anotar",
+                        lambda permisos: Android.permisos_sin_pedir.clear())
     return Android
 
 
@@ -650,7 +667,14 @@ def test_el_aviso_se_ve_en_la_pantalla_principal(armar, android):
     assert principal.ids.aviso_de_salud.opacity == 1
 
 
+def _esperar_el_hilo(nombre):
+    for hilo in threading.enumerate():
+        if hilo.name == nombre:
+            hilo.join(timeout=5)
+
+
 def test_los_permisos_se_piden_al_abrir_y_no_en_cada_vuelta_al_frente(armar, android):
+    android.permisos_sin_pedir = ["android.permission.BLUETOOTH_CONNECT"]
     app, _, _ = armar(android=True)
 
     app.on_start()
@@ -659,8 +683,119 @@ def test_los_permisos_se_piden_al_abrir_y_no_en_cada_vuelta_al_frente(armar, and
     _pasar_el_tiempo(1)
     _esperar_a_android(app)
 
-    assert android.permisos_pedidos == 1
+    assert len(android.dialogos_de_permisos) == 1
+    assert len(android.consultas_de_permisos_en) == 1
     assert len(android.lecturas_en) == 2, "la salud sí se relee en cada vuelta"
+
+
+def test_los_permisos_que_faltan_se_averiguan_en_otro_hilo_y_el_dialogo_sale_del_de_la_pantalla(
+        armar, android):
+    """Averiguarlo son varias consultas a Android. El pedido, en cambio, tiene
+    que salir del hilo de la pantalla: es el único desde el que Android lo
+    atiende (ver el test con el equipo real, más abajo)."""
+    android.permisos_sin_pedir = ["android.permission.BLUETOOTH_CONNECT"]
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+
+    assert android.consultas_de_permisos_en[0] is not threading.current_thread()
+    assert android.dialogos_de_permisos[0][1] is threading.current_thread()
+
+
+def test_sin_permisos_por_pedir_no_se_abre_ningun_dialogo(armar, android):
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+
+    assert android.dialogos_de_permisos == []
+
+
+def test_cuando_contestan_el_dialogo_queda_anotado_y_se_relee_la_salud(armar, android):
+    """Con las notificaciones recién permitidas, el aviso se va sin esperar a
+    que la app salga y vuelva al frente."""
+    android.permisos_sin_pedir = ["android.permission.POST_NOTIFICATIONS"]
+    android.lectura = {**SANO, "notificaciones": False}
+    app, _, _ = armar(android=True)
+    app.on_start()
+    _esperar_a_android(app)
+    assert "notificaciones" in app.salud_mensaje.lower()
+    assert android.permisos_sin_pedir, "todavía no contestaron"
+
+    android.lectura = dict(SANO)
+    al_contestar, _ = android.dialogos_de_permisos[0]
+    al_contestar()
+    _esperar_el_hilo("permisos-anotados")
+    _esperar_a_android(app)
+
+    assert android.permisos_sin_pedir == []
+    assert app.salud_mensaje == ""
+
+
+def test_en_un_equipo_real_el_dialogo_de_permisos_se_abre(
+        armar, salud_de_android, equipo, monkeypatch, tmp_path):
+    """
+    Para recibir la respuesta, python-for-android arma un objeto de Java con
+    clases propias de la app, y Android solo las encuentra en el hilo
+    principal. Cuando el pedido salía de otro hilo fallaba en silencio en cada
+    arranque: nunca se pedían las notificaciones ni el Bluetooth.
+    """
+    import json
+    import sys
+
+    from fiscalberry.android import permissions
+    from fiscalberry.ui import permisos_android, servicio_de_impresion
+
+    bluetooth = "android.permission.BLUETOOTH_CONNECT"
+    avisos = "android.permission.POST_NOTIFICATIONS"
+    otorgados = set()
+    dialogos = []
+    equipo.jnius.clases.update({
+        "java.lang.reflect.Proxy": object(),
+        "org.jnius.NativeInvocationHandler": object(),
+        "org.kivy.android.PythonActivity$PermissionsCallback": object(),
+    })
+
+    class AvisoDeRespuesta(sys.modules["jnius"].PythonJavaClass):
+        __javainterfaces__ = ["org/kivy/android/PythonActivity$PermissionsCallback"]
+
+    def request_permissions(permisos, al_responder=None):
+        """Como el de python-for-android: registra quién recibe la respuesta
+        y le pasa el pedido a la pantalla de Android."""
+        AvisoDeRespuesta()
+        dialogos.append((list(permisos), al_responder, threading.current_thread()))
+
+    monkeypatch.setattr(permissions, "ANDROID", True)
+    monkeypatch.setattr(permissions, "ANDROID_API_LEVEL", 34)
+    monkeypatch.setattr(permissions, "get_declared_permissions", lambda: [bluetooth, avisos])
+    monkeypatch.setattr(permissions, "check_permission", lambda p: p in otorgados,
+                        raising=False)
+    monkeypatch.setattr(permissions, "request_permissions", request_permissions,
+                        raising=False)
+    marca = tmp_path / "permisos_pedidos.json"
+    monkeypatch.setattr(permisos_android, "_ruta_de_la_marca", lambda: str(marca))
+
+    servicio = servicio_de_impresion.ServicioAndroid(leer=lambda: None)
+    app, _, _ = armar(android=True, servicio=servicio)
+    app.on_start()
+    _esperar_a_android(app)
+
+    assert [(permisos, hilo) for permisos, _, hilo in dialogos] == [
+        ([bluetooth, avisos], threading.current_thread())]
+    assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
+    assert not marca.exists(), "todavía no contestaron"
+
+    # Android contesta en su propio hilo.
+    otorgados.update([bluetooth, avisos])
+    permisos, al_responder, _ = dialogos[0]
+    hilo = threading.Thread(target=al_responder, args=(permisos, [True, True]))
+    hilo.start()
+    hilo.join(timeout=5)
+    _pasar_el_tiempo()
+    _esperar_el_hilo("permisos-anotados")
+
+    assert json.loads(marca.read_text()) == sorted([bluetooth, avisos])
 
 
 def test_el_permiso_de_bateria_solo_se_pide_cuando_tocan_el_boton(armar, android):
