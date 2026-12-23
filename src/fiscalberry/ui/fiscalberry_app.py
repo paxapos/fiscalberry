@@ -1,75 +1,93 @@
-# Escape NO cierra la app. Por defecto Kivy cierra la ventana con Escape
-# (exit_on_escape=1), y en un local la tecla se toca todo el tiempo para cerrar
-# diálogos del punto de venta: si la ventana de Fiscalberry quedó al frente, se
-# dejaban de imprimir comandas por un Escape. Va antes de importar la App.
 from kivy.config import Config
-Config.set("kivy", "exit_on_escape", "0")
 
-from kivy.app import App
-from kivy.uix.screenmanager import ScreenManager
-from fiscalberry.ui.main_screen import MainScreen
-from fiscalberry.ui.login_screen import LoginScreen
-from fiscalberry.ui.adopt_screen import AdoptScreen
-from kivy.clock import Clock, mainthread
-import threading
-import queue
-from fiscalberry.common.Configberry import Configberry
-from fiscalberry.common.service_controller import ServiceController
-from kivy.lang import Builder
-from kivy.properties import StringProperty, BooleanProperty, NumericProperty
-from fiscalberry.ui.log_screen import LogScreen
-from threading import Thread
-import time
-import sys
-import os
-import signal
+from fiscalberry.common.updater.install_kind import is_android
 
-from fiscalberry.common.fiscalberry_logger import getLogger, setup_file_logging
+# En Android la pantalla casi no cambia (un estado que se renueva cada 2 s) y
+# queda abierta todo el día en el mostrador. A 60 cuadros por segundo el bucle
+# de Kivy despierta al procesador 60 veces por segundo para no dibujar nada;
+# con este tope despierta la mitad y deslizar el registro se sigue viendo bien.
+FPS_EN_ANDROID = 30
 
-# Log a archivo también desde la UI (comparte archivo con el servicio).
+
+def configurar_kivy(en_android):
+    """Tiene que correr antes de que se importe el resto de Kivy."""
+    # Escape NO cierra la app. Por defecto Kivy cierra la ventana con Escape
+    # (exit_on_escape=1), y en un local la tecla se toca todo el tiempo para
+    # cerrar diálogos del punto de venta: si la ventana de Fiscalberry quedó al
+    # frente, se dejaban de imprimir comandas por un Escape.
+    Config.set("kivy", "exit_on_escape", "0")
+    if en_android:
+        Config.set("graphics", "maxfps", str(FPS_EN_ANDROID))
+
+
+configurar_kivy(is_android())
+
+from kivy.app import App  # noqa: E402
+from kivy.uix.screenmanager import ScreenManager  # noqa: E402
+from kivy.clock import Clock, mainthread  # noqa: E402
+from kivy.lang import Builder  # noqa: E402
+from kivy.properties import StringProperty, BooleanProperty, NumericProperty  # noqa: E402
+from threading import Thread  # noqa: E402
+import time  # noqa: E402
+import sys  # noqa: E402
+import os  # noqa: E402
+import signal  # noqa: E402
+
+from fiscalberry.common.Configberry import Configberry  # noqa: E402
+from fiscalberry.common.fiscalberry_logger import getLogger, setup_file_logging  # noqa: E402
+from fiscalberry.ui import estado_en_pantalla, servicio_de_impresion  # noqa: E402
+from fiscalberry.ui.adopt_screen import AdoptScreen  # noqa: E402
+from fiscalberry.ui.log_screen import LogScreen  # noqa: E402
+from fiscalberry.ui.main_screen import MainScreen  # noqa: E402
+from fiscalberry.ui.segundo_plano import en_segundo_plano  # noqa: E402
+
+# Log a archivo también desde la UI.
 setup_file_logging(role="app")
-from fiscalberry.version import VERSION
+from fiscalberry.version import VERSION  # noqa: E402
 
 logger = getLogger("GUI.App")
 
+# Cada cuánto la pantalla relee el estado del servicio.
+SONDEO_SECONDS = 2
+
+
 class FiscalberryApp(App):
+    """
+    La pantalla de Fiscalberry.
+
+    En escritorio el servicio de impresión corre en este mismo proceso. En
+    Android no: la pantalla solo muestra lo que publica el servicio (otro
+    proceso, dueño de Socket.IO y de MQTT) y nunca abre conexiones del camino
+    de impresión. Esa diferencia vive en `servicio_de_impresion`.
+    """
+
     name = StringProperty("Servidor de Impresión")
     uuid = StringProperty("")
     host = StringProperty("")
     tenant = StringProperty("")
     siteName = StringProperty("")
     siteAlias = StringProperty("")
-    version = StringProperty( VERSION )
+    version = StringProperty(VERSION)
 
-    
-    
     assetpath = os.path.join(os.path.dirname(__file__), "assets")
-    
+
     # Configurar el icono de la aplicación para la barra de tareas (solo Desktop)
     icon = os.path.join(assetpath, "fiscalberry.ico")
-    
-    # UI Minimalista - Propiedades de imágenes como strings vacíos
-    # Mantener las propiedades para compatibilidad con archivos KV
-    # pero con valores vacíos para no mostrar imágenes ni cargar texturas
-    background_image = StringProperty("")
-    logo_image = StringProperty("")
-    disconnected_image = StringProperty("")
-    connected_image = StringProperty("")
-    
-    sioConnected: bool = BooleanProperty(False)
-    rabbitMqConnected: bool = BooleanProperty(False)
 
-    # Estado del servicio local (Desktop) / foreground (Android).
-    # Reactivo para que el botón Iniciar/Detener refleje el estado real.
+    # El servicio está corriendo: es lo que dice el botón Iniciar/Detener.
     serviceRunning: bool = BooleanProperty(False)
 
-    # Nivel global de salud para la UI status-centric:
-    #   'ok'    -> ambos canales conectados (verde)
-    #   'warn'  -> solo uno conectado (ámbar)
-    #   'error' -> ningún canal conectado (rojo)
-    status_level = StringProperty("error")
-
-    status_message = StringProperty("Esperando conexión...")
+    # Lo que se ve del servicio, calculado por estado_en_pantalla:
+    #   'ok' verde, 'warn' ámbar, 'error' rojo.
+    status_level = StringProperty("warn")
+    status_message = StringProperty("Iniciando…")
+    status_detail = StringProperty("")
+    # Cada conexión por separado: con el servidor (Socket.IO) y la cola por la
+    # que llegan los trabajos (MQTT).
+    servidor_texto = StringProperty("")
+    servidor_nivel = StringProperty("warn")
+    impresion_texto = StringProperty("")
+    impresion_nivel = StringProperty("warn")
 
     # Problema de impresión activo, en palabras simples (vacío = todo bien).
     # Tiene prioridad sobre el estado de conexión: si no sale el ticket, eso
@@ -77,7 +95,12 @@ class FiscalberryApp(App):
     printer_problem_title = StringProperty("")
     printer_problem_message = StringProperty("")
     printer_problem_hint = StringProperty("")
-    logs = StringProperty("")  # Logs en tiempo real para MainScreen
+
+    # Aviso de que Android puede frenar la impresión (vacío = todo bien), con
+    # el texto del botón que lleva al ajuste que lo arregla.
+    salud_mensaje = StringProperty("")
+    salud_boton = StringProperty("")
+
     start_minimized = BooleanProperty(False)
 
     # Espacio que ocupan la barra de estado y la de navegación del sistema, en
@@ -91,177 +114,41 @@ class FiscalberryApp(App):
 
     # Botón "Iniciar/Detener servicio": solo en escritorio (ver _preparar_botonera).
     service_toggle_available = BooleanProperty(True)
-    
+
     def __init__(self, **kwargs):
-        logger.debug("Inicializando FiscalberryApp...")
         super().__init__(**kwargs)
-        
-        try:
-            # Inicializar variables básicas primero
-            self.message_queue = queue.Queue()
-            self._stopping = False
-            self._is_android = False
-            logger.debug("Variables básicas inicializadas")
-            
-            # Detectar si estamos en Android de forma segura
-            try:
-                self._is_android = self._detect_android()
-                logger.debug(f"Detección de Android: {self._is_android}")
-            except Exception as e:
-                logger.warning(f"Error detectando Android: {e}")
-                self._is_android = False
-            
-            # CRÍTICO: Resetear singletons en Android para evitar estado corrupto
-            # Cuando la app se cierra y reabre, el proceso Python puede sobrevivir
-            # y los singletons mantienen estado previo causando freeze
-            if self._is_android:
-                try:
-                    from fiscalberry.common import service_controller as sc_module
-                    sc_module.ServiceController.reset_singleton()
-                    logger.debug("Singletons reseteados para reinicio Android")
-                except Exception as e:
-                    logger.warning(f"Error reseteando singletons: {e}")
-            
-            # Solicitar permisos de Android de forma segura
-            if self._is_android:
-                logger.debug("✓ Ejecutando en Android")
-                try:
-                    self._request_android_permissions()
-                except Exception as e:
-                    logger.error(f"Error solicitando permisos Android: {e}")
-            
-            # Inicializar controladores de forma segura
-            try:
-                self._service_controller = ServiceController()
-                logger.debug("ServiceController inicializado")
-            except Exception as e:
-                logger.error(f"Error inicializando ServiceController: {e}")
-                self._service_controller = None
-            
-            try:
-                self._configberry = Configberry()
-                logger.debug("Configberry inicializado")
-            except Exception as e:
-                logger.error(f"Error inicializando Configberry: {e}")
-                self._configberry = None
+        self._stopping = False
+        self._is_android = is_android()
+        self._configberry = Configberry()
+        self._servicio = servicio_de_impresion.crear(self._is_android)
+        self._escucha = None
+        self._hilo_de_escucha = None
+        self._sondeo = None
+        self._estaba_vinculado = self._configberry.is_comercio_adoptado()
+        self._salud_problema = ""
+        # De cuándo es la lectura de salud que se muestra (epoch).
+        self._salud_al = 0.0
+        self._hilo_de_android = None
 
-            # Actualizar propiedades de configuración de forma segura
-            try:
-                self.updatePropertiesWithConfig()
-                logger.debug("Propiedades de configuración actualizadas")
-            except Exception as e:
-                logger.error(f"Error actualizando propiedades: {e}")
-            
-            # Programar verificación de estado de forma segura
-            try:
-                Clock.schedule_interval(self._check_sio_status, 5)
-                Clock.schedule_interval(self._check_rabbit_status, 5)
-                Clock.schedule_interval(self._check_printer_status, 3)
-                Clock.schedule_interval(self._update_logs, 1)  # Actualizar logs cada segundo
-                logger.debug("Schedulers de verificación de estado configurados")
-            except Exception as e:
-                logger.error(f"Error configurando schedulers: {e}")
+        self.updatePropertiesWithConfig()
 
-            # Configurar manejadores de señales (solo en escritorio)
-            if not self._is_android:
-                try:
-                    self._setup_signal_handlers()
-                    logger.debug("Manejadores de señales configurados")
-                except Exception as e:
-                    logger.warning(f"Error configurando manejadores de señales: {e}")
-            
-            # NOTA: El servicio Android se inicia en on_start() donde la Activity ya existe
-            # No iniciar aquí porque PythonActivity.mActivity es None durante __init__
-            
-            logger.info("FiscalberryApp inicializada exitosamente")
-            
-        except Exception as e:
-            logger.error(f"Error crítico durante inicialización de FiscalberryApp: {e}", exc_info=True)
-            # Inicializar valores mínimos para evitar errores adicionales
-            if not hasattr(self, 'message_queue'):
-                self.message_queue = queue.Queue()
-            if not hasattr(self, '_stopping'):
-                self._stopping = False
-            if not hasattr(self, '_is_android'):
-                self._is_android = False
-            # No re-lanzar la excepción para evitar crash total
-    
-    def _detect_android(self):
-        """Detecta si la app está corriendo en Android"""
-        try:
-            from jnius import autoclass
-            return True
-        except ImportError:
-            return False
-    
-    def _request_android_permissions(self):
-        """
-        No pide permisos: solo deja constancia.
+        if not self._is_android:
+            # Antes de los manejadores de señales de la app: los del
+            # controlador se instalan al armarlo, y tienen que quedar los de
+            # la app.
+            self._servicio.preparar()
+            self._setup_signal_handlers()
 
-        Los permisos se piden en on_start(), que es donde ya existe la Activity
-        (requestPermissions necesita una Activity en primer plano; desde
-        __init__ el pedido se pierde). Este método intentaba importar
-        fiscalberry.common.android_permissions, un módulo que NO EXISTE en el
-        repo: el ImportError se tragaba con un warning y nunca pedía nada, lo
-        que hacía parecer que el sistema de permisos estaba cubierto acá.
-        """
-        logger.debug("Permisos Android: se solicitan en on_start (con Activity disponible)")
-    
-    def _start_android_service(self):
-        """
-        Inicia el servicio Android en segundo plano.
-        
-        IMPORTANTE: El servicio está registrado en buildozer.spec como:
-        services = fiscalberryservice:fiscalberry/android/app/service.py:foreground:sticky
-        
-        p4a genera una clase de servicio con el nombre:
-        com.paxapos.fiscalberry.ServiceFiscalberryservice
-        
-        NO se puede usar android.start_service() porque ese método busca
-        org.kivy.android.PythonService que no existe cuando se usa un servicio nombrado.
-        """
-        try:
-            from jnius import autoclass
-            
-            PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            
-            activity = PythonActivity.mActivity
-            if activity is None:
-                logger.warning("mActivity es None")
-                return
-            
-            package_name = activity.getPackageName()
-            service_class_name = f"{package_name}.ServiceFiscalberryservice"
-            
-            ServiceClass = autoclass(service_class_name)
-            ServiceClass.start(activity, "")
-            
-            logger.debug("Servicio Android iniciado")
-                
-        except ImportError:
-            pass
-        except Exception as e:
-            logger.error(f"Error servicio Android: {e}")
-    
     def build(self):
-        """Construye la aplicación de forma optimizada."""
-        logger.debug("Construyendo interfaz de usuario...")
-        
-        # Detectar plataforma
-        is_android = 'ANDROID_STORAGE' in os.environ or 'ANDROID_ARGUMENT' in os.environ
-        logger.debug(f"Plataforma: {'Android' if is_android else 'Desktop'}")
-        
-        # Configurar título y icono
+        """Arma las pantallas y decide en cuál se empieza."""
         self.title = "Servidor de Impresión"
-        
+
         # Configurar el icono de la ventana de forma optimizada (solo Desktop)
-        if not is_android:
+        if not self._is_android:
             try:
                 icon_path = os.path.join(self.assetpath, "fiscalberry.ico")
                 if os.path.exists(icon_path):
                     self.icon = icon_path
-                    logger.debug(f"Icono configurado: {icon_path}")
-                    
                     # Configuración específica para Windows
                     if sys.platform == 'win32':
                         self._set_windows_icon(icon_path)
@@ -270,88 +157,61 @@ class FiscalberryApp(App):
                     png_icon = os.path.join(self.assetpath, "fiscalberry.png")
                     if os.path.exists(png_icon):
                         self.icon = png_icon
-                        logger.debug(f"Usando icono PNG fallback: {png_icon}")
             except Exception as e:
                 logger.error(f"Error configurando icono: {e}")
-        else:
-            logger.debug("Android detectado - configuración de icono omitida")
-        
-        # Cargar el archivo KV de forma optimizada
-        try:
-            kv_path = os.path.join(os.path.dirname(__file__), "kv", "main.kv")
-            if os.path.exists(kv_path):
-                Builder.load_file(kv_path)
-                logger.debug("Archivo KV cargado")
-        except Exception as e:
-            logger.error(f"Error cargando archivo KV: {e}")
 
-        self._preparar_botonera(is_android)
+        Builder.load_file(os.path.join(os.path.dirname(__file__), "kv", "main.kv"))
+
+        self._preparar_botonera(self._is_android)
 
         # Asistente de impresoras (#173): solo Windows; Linux y Android siguen
         # como siempre.
         try:
             from fiscalberry.common.onboarding import wizard_supported
-            self.printer_wizard_available = (not is_android) and wizard_supported()
+            self.printer_wizard_available = (not self._is_android) and wizard_supported()
             if self.printer_wizard_available:
                 Builder.load_file(os.path.join(os.path.dirname(__file__), "kv",
                                                "printer_setup.kv"))
         except Exception as e:
             logger.error(f"No se pudo preparar el asistente de impresoras: {e}")
             self.printer_wizard_available = False
-        
-        # Escuchar cambios en configberry
-        self._configberry.add_listener(self._on_config_change)
-        
-        # Crear el ScreenManager y las pantallas de forma optimizada
+
+        self._configberry.add_listener(self._al_cambiar_la_config)
+
         sm = ScreenManager()
-        
-        # Agregar pantallas en orden de uso más probable
-        sm.add_widget(AdoptScreen(name='adopt'))
+        vinculacion = AdoptScreen(name='adopt')
+        # Se escucha la vinculación recién cuando el servidor registró el
+        # equipo (discover). Los dos crean el registro del equipo si no existe
+        # y, lanzados a la vez, lo duplican (ver ServiceController.start).
+        vinculacion.al_registrar = self._escuchar_la_vinculacion
+        sm.add_widget(vinculacion)
         sm.add_widget(MainScreen(name='main'))
-        sm.add_widget(LoginScreen(name='login'))
-        sm.add_widget(LogScreen(name='logs'))  # Consistencia en naming
+        sm.add_widget(LogScreen(name='logs'))
         if self.printer_wizard_available:
             from fiscalberry.ui.printer_setup_screen import PrinterSetupScreen
             sm.add_widget(PrinterSetupScreen(name='printer_setup'))
-        
+
         # Configurar el cierre de ventana (solo Desktop)
-        if not is_android:
+        if not self._is_android:
             try:
                 from kivy.core.window import Window
                 Window.bind(on_request_close=self._on_window_close)
             except Exception as e:
                 logger.debug(f"No se pudo configurar cierre de ventana: {e}")
-        
-        # CRÍTICO: Determinar pantalla inicial basada en estado de adopción
-        # (Los permisos se solicitan automáticamente en __init__)
+
         if self._configberry.is_comercio_adoptado():
-            # Comercio YA adoptado → ir a main, salvo que sea una instalación
-            # nueva que todavía no configuró impresoras (#173).
+            # Ya vinculado: a la principal, salvo que sea una instalación nueva
+            # que todavía no configuró impresoras (#173).
             destino = self._pantalla_tras_adopcion()
             if destino == 'printer_setup':
                 sm.get_screen('printer_setup').open_fresh()
             sm.current = destino
-            logger.debug(f"Iniciando en '{destino}' (comercio adoptado)")
             self.on_start_service()
-            if self._is_android:
-                logger.debug("Iniciando servicio Android...")
-                Clock.schedule_once(lambda dt: self._start_android_service(), 0.5)
         else:
-            # Comercio NO adoptado → la pantalla de adopción registra el
-            # dispositivo (discover) en segundo plano y muestra el QR recién
-            # cuando el servidor lo confirma. SocketIO conecta después: los dos
-            # crean la Paxaprinter si no existe y a la vez la duplican (ver
-            # ServiceController.start).
-            logger.debug("Comercio no adoptado. Mostrando pantalla de adopción...")
-            sm.get_screen('adopt').al_registrar = self._start_socketio_for_adoption
-
-            # Ahora sí, mostrar pantalla de adopción
-            # NOTA: El servicio Android se iniciará DESPUÉS de adoptar en _go_to_main()
             sm.current = 'adopt'
-            logger.debug("Mostrando pantalla de adopción")
-        
+
         return sm
-    
+
     def _set_windows_icon(self, icon_path):
         """Configura el icono específicamente para Windows."""
         try:
@@ -385,59 +245,26 @@ class FiscalberryApp(App):
         except Exception as e:
             logger.error(f"Error configurando icono de Windows: {e}")
     
-    def _start_socketio_for_adoption(self):
-        """
-        Inicia solo SocketIO (sin RabbitMQ) para recibir el evento de adopción.
-        Solo inicia la conexión SocketIO para escuchar el evento start_rabbit.
-        """
-        try:
-            from fiscalberry.common.fiscalberry_sio import FiscalberrySio
-            
-            uuid_value = self._configberry.get("SERVIDOR", "uuid", fallback="")
-            sio_host = self._configberry.get("SERVIDOR", "sio_host", fallback="")
-            
-            if not uuid_value or not sio_host:
-                logger.error("UUID o sio_host no configurados")
-                return
-            
-            logger.debug(f"Conectando SocketIO para adopción - Host: {sio_host}")
-            
-            # Crear instancia de SocketIO
-            sio_client = FiscalberrySio(
-                server_url=sio_host,
-                uuid=uuid_value,
-                namespaces='/paxaprinter'
-            )
-            
-            # Iniciar en thread separado
-            Thread(target=sio_client.start, daemon=True).start()
-            
-            logger.debug("SocketIO iniciado para adopción")
-            
-        except Exception as e:
-            logger.error(f"Error iniciando SocketIO para adopción: {e}", exc_info=True)
-    
     def refresh_system_insets(self, *args):
         """
         Recalcula el espacio de las barras del sistema.
 
         Se llama al arrancar, al volver de background y al rotar: los valores
         cambian con la orientación y con el modo de navegación (gestos vs
-        botones).
+        botones). Se le pregunta a Android en otro hilo.
         """
-        try:
-            from fiscalberry.ui.android_insets import get_system_insets
+        if not self._is_android:
+            return
+        from fiscalberry.ui.android_insets import get_system_insets
 
-            margenes = get_system_insets()
-            self.inset_top = margenes.get("top", 0)
-            self.inset_bottom = margenes.get("bottom", 0)
-        except Exception as e:
-            logger.warning(f"No se pudieron aplicar los márgenes del sistema: {e}")
+        en_segundo_plano(get_system_insets, self._aplicar_margenes, "margenes-del-sistema")
+
+    def _aplicar_margenes(self, margenes):
+        self.inset_top = margenes.get("top", 0)
+        self.inset_bottom = margenes.get("bottom", 0)
 
     def on_start(self):
         """Se ejecuta después de que la aplicación inicie."""
-        logger.debug("Aplicación iniciada")
-
         # Dejar libre el espacio de la barra de estado / navegación. Android 15
         # dibuja la app debajo de ellas y taparían la primera y última fila.
         self.refresh_system_insets()
@@ -448,38 +275,12 @@ class FiscalberryApp(App):
         except Exception as e:
             logger.debug(f"No se pudo escuchar el resize de la ventana: {e}")
 
+        self._iniciar_sondeo()
 
-        # Detectar si estamos en Android
-        is_android = 'ANDROID_STORAGE' in os.environ or 'ANDROID_ARGUMENT' in os.environ
-        
-        if is_android:
-            logger.debug("Android detectado - configurando permisos y servicios...")
-            
-            # CRÍTICO: Verificar Battery Exemption PRIMERO (antes de permisos regulares)
-            # Sin esto, Doze mode matará el servicio en background
-            self._check_and_request_battery_exemption()
-            
-            # Verificar y solicitar permisos regulares en Android
-            try:
-                from fiscalberry.android.permissions import (
-                    check_all_permissions, 
-                    request_all_permissions
-                )
-                
-                perms = check_all_permissions()
-                if not perms['all_granted']:
-                    logger.warning("No todos los permisos están otorgados")
-                    request_all_permissions()
-            except Exception as e:
-                logger.error(f"Error gestionando permisos Android: {e}")
-            
-            # NOTA: El servicio Android YA NO se inicia aquí.
-            # Se inicia DESPUÉS de la adopción en:
-            # - build() si ya está adoptado
-            # - adopt_screen._go_to_main() después de adoptar
+        if self._is_android:
+            self._revisar_android(pedir_permisos=True)
         else:
             # Configuración de icono para Desktop (Windows)
-            logger.debug("Desktop detectado - configurando icono...")
             try:
                 icon_path = os.path.join(self.assetpath, "fiscalberry.ico")
                 if os.path.exists(icon_path) and sys.platform == 'win32':
@@ -576,9 +377,7 @@ class FiscalberryApp(App):
 
         def salir():
             try:
-                controlador = getattr(self, '_service_controller', None)
-                if controlador is not None:
-                    controlador._stop_services_only()
+                self._servicio.detener()
             except Exception as e:
                 logger.error(f"Error deteniendo los servicios al salir: {e}")
             try:
@@ -589,104 +388,189 @@ class FiscalberryApp(App):
                 self._immediate_force_exit_standalone()
 
         Thread(target=salir, daemon=True, name="fiscalberry-salida").start()
-    
-    def _check_and_request_battery_exemption(self):
+
+    # ------------------------------------------------------------------
+    # Estado del servicio en pantalla
+    # ------------------------------------------------------------------
+
+    def _iniciar_sondeo(self):
+        if self._sondeo is None:
+            self._sondeo = Clock.schedule_interval(self._sondear, SONDEO_SECONDS)
+        self._sondear()
+
+    def _sondear(self, *_):
         """
-        Verifica y solicita exclusión de optimización de batería.
-        
-        CRÍTICO: Esta es la defensa principal contra Doze mode.
-        Sin esto, Android cortará la red del servicio después de 30 minutos.
+        El único lugar que lee el estado del servicio y lo pasa a la pantalla.
+        Corre cada SONDEO_SECONDS, al arrancar y al volver al frente. Todo lo
+        que hace es barato: un `stat` del config y leer un archivo chico.
         """
         try:
-            from jnius import autoclass, cast
-            
-            PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            Settings = autoclass('android.provider.Settings')
-            PowerManager = autoclass('android.os.PowerManager')
-            Intent = autoclass('android.content.Intent')
-            Uri = autoclass('android.net.Uri')
-            Context = autoclass('android.content.Context')
-            
-            # NOTA: En jnius, clases internas de Java se acceden con $ (Build$VERSION)
-            BuildVersion = autoclass('android.os.Build$VERSION')
-            
-            # Solo necesario en API 23+ (Android 6.0+)
-            if BuildVersion.SDK_INT < 23:
-                logger.debug("API < 23 - Battery exemption no requerida")
-                return
-            
-            activity = PythonActivity.mActivity
-            if not activity:
-                logger.warning("Activity no disponible para battery exemption")
-                return
-            
-            package_name = activity.getPackageName()
-            
-            power_manager = activity.getSystemService(Context.POWER_SERVICE)
-            power_manager = cast(PowerManager, power_manager)
-            
-            if power_manager.isIgnoringBatteryOptimizations(package_name):
-                logger.debug("App ya excluida de optimización de batería")
-                return
-            
-            # Mostrar warning al usuario
-            logger.critical("⚠️ App NO excluida de optimización de batería")
-            logger.critical("⚠️ El servicio puede ser terminado por Android en background")
-            
-            # Solicitar exclusión via Intent del sistema
-            intent = Intent()
-            intent.setAction(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-            intent.setData(Uri.parse(f"package:{package_name}"))
-            
-            try:
-                activity.startActivity(intent)
-                logger.debug("Diálogo de exclusión de batería mostrado")
-            except Exception as e:
-                logger.error(f"Error mostrando diálogo de battery exemption: {e}")
-                # Mostrar popup manual como fallback
-                self._show_battery_exemption_warning()
-                
-        except ImportError:
-            logger.debug("jnius no disponible - no es Android")
+            # Lo que haya escrito el otro proceso (en Android, el servicio:
+            # desvincular el equipo, pasarlo a otro local).
+            self._configberry.refrescar()
+            vinculado = self._configberry.is_comercio_adoptado()
+
+            estado = self._servicio.leer_estado()
+            falta = self._servicio.revisar(estado, vinculado)
+            if falta is None:
+                self._mostrar(estado_en_pantalla.resumir(estado))
+            else:
+                self._mostrar(estado_en_pantalla.sin_servicio(*falta))
+            self.serviceRunning = self._servicio.corriendo()
+
+            if self._is_android:
+                self._mostrar_salud_publicada(estado)
+            self._atender_la_vinculacion(estado, vinculado)
         except Exception as e:
-            logger.error(f"Error verificando battery exemption: {e}", exc_info=True)
-    
-    def _show_battery_exemption_warning(self):
-        """Muestra advertencia sobre battery exemption si el Intent falla."""
+            # Corre en el reloj de Kivy: una excepción acá tumbaría la app.
+            logger.error(f"Error leyendo el estado del servicio: {e}", exc_info=True)
+
+    def _mostrar(self, resumen):
+        self.status_level = resumen.nivel
+        self.status_message = resumen.mensaje
+        self.status_detail = resumen.detalle
+        self.servidor_texto, self.servidor_nivel = resumen.servidor
+        self.impresion_texto, self.impresion_nivel = resumen.impresion
+        self.printer_problem_title = resumen.problema_titulo
+        self.printer_problem_message = resumen.problema_mensaje
+        self.printer_problem_hint = resumen.problema_aviso
+
+    # ------------------------------------------------------------------
+    # Vinculación
+    # ------------------------------------------------------------------
+
+    def _escuchar_la_vinculacion(self):
+        """La pantalla de vinculación avisa que el servidor ya conoce el equipo."""
+        self._atender_la_vinculacion(self._servicio.leer_estado(),
+                                     self._configberry.is_comercio_adoptado())
+
+    def _atender_la_vinculacion(self, estado, vinculado):
+        sm = self.root
+        if sm is None:
+            return
+        if vinculado:
+            # Un equipo vinculado no se queda en la pantalla de vincular: es
+            # lo que la saca de ahí cuando el aviso llegó estando en otra
+            # pantalla (el registro) o lo escribió el otro proceso.
+            if sm.current == "adopt":
+                self.after_adoption()
+            return
+        # Con el servicio publicando (en Android, un equipo que desvincularon
+        # con el servicio corriendo) es él quien recibe la vinculación, con
+        # este mismo uuid: una segunda conexión acá no hace falta.
+        if estado is None and sm.get_screen("adopt").registrado:
+            self._pedir_la_escucha()
+
+    def _pedir_la_escucha(self):
+        if self._escucha is not None:
+            # Si ya está escuchando no hace nada; si se cortó, vuelve a empezar.
+            self._escucha.iniciar()
+            return
+        if self._hilo_de_escucha is not None:
+            return
+
+        def cargar():
+            # Trae la librería de Socket.IO: en un equipo lento tarda, y no
+            # tiene por qué congelar la pantalla.
+            from fiscalberry.common.escucha_de_adopcion import EscuchaDeAdopcion
+
+            return EscuchaDeAdopcion()
+
+        def lista(escucha):
+            self._escucha = escucha
+            if not self._stopping and not self._configberry.is_comercio_adoptado():
+                escucha.iniciar()
+
+        self._hilo_de_escucha = en_segundo_plano(cargar, lista, "escucha-de-adopcion-carga")
+
+    def _dejar_de_escuchar_la_vinculacion(self):
+        escucha = getattr(self, "_escucha", None)
+        if escucha is not None:
+            escucha.detener()
+
+    def _al_cambiar_la_config(self, datos):
+        """Listener del config: llega en el hilo de quien lo escribió."""
         try:
-            from kivy.uix.popup import Popup
-            from kivy.uix.label import Label
-            from kivy.uix.button import Button
-            from kivy.uix.boxlayout import BoxLayout
-            
-            content = BoxLayout(orientation='vertical', padding=10, spacing=10)
-            content.add_widget(Label(
-                text='⚠️ CONFIGURACIÓN CRÍTICA REQUERIDA ⚠️\n\n'
-                     'Para que Fiscalberry funcione en segundo plano,\n'
-                     'debes desactivar la optimización de batería:\n\n'
-                     '1. Ir a Configuración → Apps → Fiscalberry\n'
-                     '2. Batería → Sin restricciones\n\n'
-                     'Sin esto, el servicio se detendrá automáticamente.',
-                size_hint_y=0.8,
-                halign='center'
-            ))
-            
-            btn = Button(text='Entendido', size_hint_y=0.2)
-            content.add_widget(btn)
-            
-            popup = Popup(
-                title='Configuración Requerida',
-                content=content,
-                size_hint=(0.9, 0.6),
-                auto_dismiss=False
-            )
-            
-            btn.bind(on_press=popup.dismiss)
-            popup.open()
-            
+            vinculado = self._configberry.is_comercio_adoptado()
+            recien_vinculado = vinculado and not self._estaba_vinculado
+            self._estaba_vinculado = vinculado
+            if recien_vinculado and self._is_android:
+                # Sin esperar al hilo de la pantalla, que está detenido si la
+                # persona se fue al navegador a vincular: si Android deja
+                # iniciarlo desde ahí, las comandas salen aunque no vuelva a la
+                # app. Si no deja, se inicia cuando vuelve.
+                self._servicio.iniciar()
         except Exception as e:
-            logger.error(f"Error mostrando warning de battery exemption: {e}")
-    
+            logger.error(f"Error atendiendo un cambio del config: {e}", exc_info=True)
+        self._on_config_change(datos)
+
+    # ------------------------------------------------------------------
+    # Android: permisos y avisos de salud
+    # ------------------------------------------------------------------
+
+    def _revisar_android(self, pedir_permisos=False):
+        """
+        Lee cómo está el equipo para que el servicio siga vivo (y, al
+        arrancar, pide los permisos que falten una única vez). Le habla a
+        Android: corre en otro hilo.
+        """
+        def revisar():
+            from fiscalberry.android import salud
+
+            if pedir_permisos:
+                from fiscalberry.ui import permisos_android
+
+                permisos_android.pedir_una_vez()
+            return salud.leer_salud(), time.time()
+
+        self._hilo_de_android = en_segundo_plano(
+            revisar, lambda leido: self._mostrar_salud(*leido), "salud-android")
+
+    def _mostrar_salud(self, lectura, cuando):
+        from fiscalberry.ui import salud_en_pantalla
+
+        aviso = salud_en_pantalla.aviso_para(lectura)
+        if aviso.problema != self._salud_problema:
+            if aviso.problema:
+                logger.warning(f"Aviso en pantalla: {aviso.mensaje}")
+            else:
+                logger.info("Ya no hay avisos de Android en pantalla.")
+        self._salud_problema = aviso.problema
+        self.salud_mensaje = aviso.mensaje
+        self.salud_boton = aviso.boton
+        self._salud_al = cuando
+
+    def _mostrar_salud_publicada(self, estado):
+        """
+        La salud que publica el servicio, si es más nueva que la última leída
+        acá. Es la que hace desaparecer el aviso de "Android frenó la
+        impresión" cuando el servicio logra arrancar.
+        """
+        if not estado:
+            return
+        publicada, ts = estado.get("salud"), estado.get("ts")
+        if isinstance(publicada, dict) and isinstance(ts, (int, float)) and ts > self._salud_al:
+            self._mostrar_salud(publicada, ts)
+
+    def resolver_problema_de_salud(self):
+        """Botón del aviso: abre el ajuste de Android que arregla el problema."""
+        problema = self._salud_problema
+        if not problema:
+            return
+
+        def abrir():
+            from fiscalberry.android import salud
+
+            return salud.abrir_ajuste(problema)
+
+        def abierto(se_abrio):
+            if not se_abrio and self._salud_problema == problema:
+                from fiscalberry.ui import salud_en_pantalla
+
+                self.salud_mensaje = salud_en_pantalla.NO_SE_PUDO_ABRIR
+
+        self._hilo_de_android = en_segundo_plano(abrir, abierto, "salud-ajuste")
+
     def on_pause(self):
         """
         Llamado cuando la app pasa a background en Android.
@@ -694,151 +578,66 @@ class FiscalberryApp(App):
         """
         logger.debug("App pausada (background)")
         return True
-    
+
     @mainthread
     def on_resume(self):
         """
         Llamado cuando la app vuelve de background en Android.
-        
+
         CRÍTICO: Android destruye el contexto OpenGL (surfaceDestroyed en SDL).
         Un simple canvas.ask_update() NO es suficiente - debemos limpiar caches.
-        
-        TAMBIÉN CRÍTICO: Cuando la app se cierra desde el menú de recents,
-        el proceso Python puede sobrevivir con _stopping=True y singletons
-        en estado corrupto. Debemos resetear todo para permitir reinicio.
-        
+
         El decorador @mainthread es OBLIGATORIO.
         """
         logger.debug("App resumida - recuperando contexto OpenGL")
-        
-        # CRÍTICO: Resetear estado de cierre si la app fue cerrada desde recents
-        # pero el proceso sigue vivo
-        if self._stopping:
-            logger.warning("App resumida después de cerrar desde recents - reseteando estado")
-            self._stopping = False
-            
-            # Resetear singletons para permitir reinicio de servicios
-            try:
-                from fiscalberry.common.service_controller import ServiceController
-                ServiceController.reset_singleton()
-                logger.debug("Singletons reseteados en on_resume")
-            except Exception as e:
-                logger.warning(f"Error reseteando singletons en on_resume: {e}")
-            
-            # Re-inicializar service controller si es necesario
-            try:
-                if hasattr(self, '_service_controller') and self._service_controller:
-                    # Limpiar eventos de stop
-                    if hasattr(self._service_controller, '_stop_event'):
-                        self._service_controller._stop_event.clear()
-                    if hasattr(self._service_controller, 'sio') and self._service_controller.sio:
-                        if hasattr(self._service_controller.sio, 'stop_event'):
-                            self._service_controller.sio.stop_event.clear()
-                    logger.debug("Stop events limpiados")
-            except Exception as e:
-                logger.warning(f"Error limpiando stop events: {e}")
-            
-            # Re-programar verificación de estado
-            try:
-                Clock.schedule_interval(self._check_sio_status, 5)
-                Clock.schedule_interval(self._check_rabbit_status, 5)
-                Clock.schedule_interval(self._check_printer_status, 3)
-                logger.debug("Schedulers re-programados")
-            except Exception as e:
-                logger.warning(f"Error re-programando schedulers: {e}")
-            
-            # Reiniciar servicio si el comercio está adoptado
-            try:
-                if self._configberry and self._configberry.is_comercio_adoptado():
-                    logger.debug("Reiniciando servicio después de resume desde recents...")
-                    self.on_start_service()
-            except Exception as e:
-                logger.warning(f"Error reiniciando servicio: {e}")
+        self._stopping = False
 
-        # Android: asegurar en CADA resume que el servicio foreground real esté
-        # vivo. on_start_service() en Android solo actualiza flags de UI (el
-        # ServiceController corre en el proceso separado del servicio), así que
-        # si Android mató el servicio mientras la app estaba en background /
-        # pantalla apagada, nadie lo relanzaba. _start_android_service() es
-        # idempotente: si el servicio ya corre, PythonService ignora el start.
         if self._is_android:
+            # En CADA vuelta al frente: si Android cerró el servicio mientras
+            # la app estaba en segundo plano o con la pantalla apagada, este es
+            # el momento en que el sistema deja iniciarlo. Con el servicio
+            # corriendo el pedido no hace nada.
             try:
-                if self._configberry and self._configberry.is_comercio_adoptado():
-                    self._start_android_service()
+                if self._configberry.is_comercio_adoptado():
+                    self._servicio.iniciar()
             except Exception as e:
                 logger.warning(f"Error relanzando servicio Android en on_resume: {e}")
 
-            # Pueden haber cambiado (rotación, modo de navegación) mientras la
-            # app estuvo en segundo plano.
+            # Pueden haber cambiado (rotación, modo de navegación, un permiso
+            # dado desde los ajustes) mientras la app estuvo en segundo plano.
             self.refresh_system_insets()
+            self._revisar_android()
+
+        self._iniciar_sondeo()
 
         try:
             from kivy.core.window import Window
             from kivy.cache import Cache
-            
-            # PASO 1: Limpiar caches de Kivy
-            # Cuando SDL destruye la surface, las texturas en cache apuntan a memoria inválida
-            logger.debug("Limpiando caches de Kivy...")
-            
-            try:
-                Cache.remove('kv.texture')
-                logger.debug("Cache kv.texture limpiada")
-            except:
-                pass
-            
-            try:
-                Cache.remove('kv.image')
-                logger.debug("Cache kv.image limpiada")
-            except:
-                pass
-            
-            try:
-                Cache.remove('kv.atlas')
-                logger.debug("Cache kv.atlas limpiada")
-            except:
-                pass
-            
-            # PASO 2: Forzar actualización de ventana
+
+            # Cuando SDL destruye la surface, las texturas en cache apuntan a
+            # memoria inválida.
+            for cache in ('kv.texture', 'kv.image', 'kv.atlas'):
+                try:
+                    Cache.remove(cache)
+                except Exception:
+                    pass
+
             Window.canvas.ask_update()
-            logger.debug("Canvas de ventana actualizado")
-            
-            # PASO 3: Programar refrescos diferidos para asegurar recreación
+
             def refresh_ui(dt):
                 try:
                     Window.canvas.ask_update()
                     if self.root and hasattr(self.root, 'canvas'):
                         self.root.canvas.ask_update()
-                    logger.debug("UI refrescada")
                 except Exception as e:
                     logger.error(f"Error refrescando UI: {e}")
-            
+
             # Múltiples refreshes para asegurar éxito
             Clock.schedule_once(refresh_ui, 0.1)
             Clock.schedule_once(refresh_ui, 0.3)
             Clock.schedule_once(refresh_ui, 0.5)
-            
-            # PASO 4: Lógica específica de adopción
-            if not hasattr(self, 'root') or not self.root:
-                logger.warning("on_resume: self.root no disponible")
-                return
-            
-            current_screen = self.root.current
-            logger.debug(f"Pantalla actual: {current_screen}")
-            
-            if current_screen == 'adopt':
-                logger.debug("Verificando adopción después de resumir...")
-                screen = self.root.get_screen('adopt')
-                if hasattr(screen, 'manual_check_adoption'):
-                    Clock.schedule_once(
-                        lambda dt: screen.manual_check_adoption(), 
-                        0.5
-                    )
-            
-            logger.debug("Recuperación de contexto OpenGL completada")
-            
         except Exception as e:
             logger.error(f"Error en on_resume: {e}", exc_info=True)
-    
 
     def _set_windows_icon_delayed(self, icon_path):
         """Configura el icono de Windows con un retraso para asegurar que la ventana esté lista."""
@@ -891,209 +690,29 @@ class FiscalberryApp(App):
             self.siteName = ""
             self.siteAlias = ""
 
-    def _on_permissions_result(self, success):
-        """Callback cuando se completa la solicitud de permisos"""
-        if success:
-            logger.debug("Todos los permisos otorgados")
-        else:
-            logger.warning("⚠️ Algunos permisos fueron denegados")
-            logger.warning("La aplicación puede tener funcionalidad limitada")
-            # Mostrar toast o notificación en la UI actual
-            self._show_permission_warning()
-    
-    def _show_permission_warning(self):
-        """Muestra advertencia sobre permisos faltantes en la UI actual"""
-        try:
-            from kivy.uix.popup import Popup
-            from kivy.uix.label import Label
-            from kivy.uix.button import Button
-            from kivy.uix.boxlayout import BoxLayout
-            
-            content = BoxLayout(orientation='vertical', padding=10, spacing=10)
-            content.add_widget(Label(
-                text='Algunos permisos no fueron otorgados.\n\n'
-                     'La aplicación puede tener funcionalidad limitada.\n\n'
-                     'Puedes otorgar los permisos desde:\n'
-                     'Configuración → Apps → Fiscalberry → Permisos',
-                size_hint_y=0.8
-            ))
-            
-            btn = Button(text='Entendido', size_hint_y=0.2)
-            content.add_widget(btn)
-            
-            popup = Popup(
-                title='Permisos Faltantes',
-                content=content,
-                size_hint=(0.9, 0.5),
-                auto_dismiss=False
-            )
-            
-            btn.bind(on_press=popup.dismiss)
-            popup.open()
-            
-        except Exception as e:
-            logger.error(f"Error mostrando advertencia de permisos: {e}")
-
-    def _on_permissions_denied(self, missing_permissions):
-        """Callback cuando el usuario deniega permisos (legacy - no usado)"""
-        logger.warning(f"Usuario denegó {len(missing_permissions)} permisos")
-        logger.warning(f"Permisos faltantes: {missing_permissions}")
-
-    def _service_status_snapshot(self):
-        """
-        Estado real del servicio. En Android vive en otro proceso, así que se lee
-        del archivo que publica (None = sin datos frescos ⇒ servicio caído).
-        En Desktop el ServiceController es local y se consulta directo.
-        """
-        if not self._is_android:
-            from fiscalberry.common.ComandosHandler import print_status_snapshot
-
-            snap = {
-                "sio_connected": self._service_controller.isSocketIORunning(),
-                "mqtt_connected": self._service_controller.isRabbitRunning(),
-            }
-            snap.update(print_status_snapshot())
-            return snap
-        from fiscalberry.common.service_status import read_status
-
-        return read_status() or {"sio_connected": False, "mqtt_connected": False}
-
-    def _check_sio_status(self, dt):
-        """Verifica el estado de la conexión SocketIO de forma optimizada."""
-        try:
-            previous_status = self.sioConnected
-            # Check más eficiente sin llamadas costosas innecesarias
-            new_status = bool(self._service_status_snapshot().get("sio_connected"))
-
-            if previous_status != new_status:
-                self.sioConnected = new_status
-                if new_status:
-                    logger.info("SocketIO conectado")
-                else:
-                    logger.warning("SocketIO desconectado")
-                self._recompute_status()
-
-        except Exception as e:
-            # Manejo de errores silencioso para evitar spam en logs
-            if self.sioConnected:  # Solo log si cambia de conectado a error
-                logger.error(f"Error verificando SocketIO: {e}")
-            self.sioConnected = False
-            self._recompute_status()
-
-    def _check_rabbit_status(self, dt):
-        """Verifica el estado de la conexión RabbitMQ de forma optimizada."""
-        try:
-            previous_status = self.rabbitMqConnected
-            new_status = bool(self._service_status_snapshot().get("mqtt_connected"))
-
-            if previous_status != new_status:
-                self.rabbitMqConnected = new_status
-                if new_status:
-                    logger.info("RabbitMQ conectado")
-                else:
-                    logger.warning("RabbitMQ desconectado")
-                self._recompute_status()
-
-        except Exception as e:
-            # Manejo de errores silencioso para evitar spam en logs
-            if self.rabbitMqConnected:  # Solo log si cambia de conectado a error
-                logger.error(f"Error verificando RabbitMQ: {e}")
-            self.rabbitMqConnected = False
-            self._recompute_status()
-
-    def _check_printer_status(self, dt):
-        """Muestra en grande si una impresora dejó de imprimir y qué hacer."""
-        try:
-            from fiscalberry.common.printer_health import resumen_para_pantalla
-
-            snap = self._service_status_snapshot()
-            resumen = resumen_para_pantalla(snap.get("printer_problems") or [],
-                                            snap.get("pending_jobs") or 0)
-        except Exception as e:
-            logger.debug(f"Error verificando impresoras: {e}")
-            return
-
-        titulo, mensaje, aviso = resumen or ("", "", "")
-        if (titulo, mensaje, aviso) != (self.printer_problem_title,
-                                        self.printer_problem_message,
-                                        self.printer_problem_hint):
-            self.printer_problem_title = titulo
-            self.printer_problem_message = mensaje
-            self.printer_problem_hint = aviso
-            self._recompute_status()
-
-    def _recompute_status(self):
-        """
-        Recalcula el nivel global de salud y el mensaje para la UI
-        status-centric, en base al estado de ambos canales (Socket.IO + RabbitMQ).
-        """
-        sio = self.sioConnected
-        rabbit = self.rabbitMqConnected
-
-        if self.printer_problem_title:
-            self.status_level = "error"
-            self.status_message = "No está imprimiendo"
-        elif sio and rabbit:
-            self.status_level = "ok"
-            self.status_message = "Listo para imprimir"
-        elif sio and not rabbit:
-            self.status_level = "warn"
-            self.status_message = "Conectado - esperando cola de impresión..."
-        elif rabbit and not sio:
-            self.status_level = "warn"
-            self.status_message = "Cola activa - reconectando con el servidor..."
-        else:
-            self.status_level = "error"
-            self.status_message = "Sin conexión - verificando..."
-    
-    def _update_logs(self, dt):
-        """
-        Actualiza la propiedad logs con el final del archivo.
-
-        Solo el final y solo si cambió: esto corre cada segundo en el hilo de la
-        UI, y asignar el archivo entero a la StringProperty hace que Kivy
-        recalcule una textura de texto gigante en cada vuelta.
-        """
-        try:
-            from fiscalberry.common.fiscalberry_logger import readLogTail
-
-            cola = readLogTail()
-            if cola and cola != self.logs:
-                self.logs = cola
-        except Exception:
-            pass  # Silenciar errores de lectura de logs
-    
-    @mainthread  # Decorar el método
+    @mainthread
     def _on_config_change(self, data):
         """
-        Callback que se llama cuando hay un cambio en la configuración.
-        hay que renderizar las pantallas de nuevo para que se vean los cambios.
+        Cambió el config: se actualiza lo que se muestra y, si el equipo quedó
+        vinculado o desvinculado, se pasa a la pantalla que corresponde.
         """
-
         self.updatePropertiesWithConfig()
-        
-        # Usar el ScreenManager existente (self.root)
+
         sm = self.root
-        if sm: # Verificar que self.root ya existe
-            current_screen = sm.current
-            
-            if self.tenant and self.tenant.strip():
-                # Recién vinculado: salir de la pantalla de vinculación. Solo
-                # desde ahí: cualquier otro cambio del config (guardar una
-                # impresora en el asistente, un `configure` del backend) sacaba
-                # a la persona de la pantalla en la que estaba.
-                if current_screen == "adopt":
-                    self.after_adoption()
-            else:
-                # Si no hay tenant, ir a la pantalla de adopción (solo si no estamos ya ahí)
-                if current_screen != "adopt" and sm.has_screen("adopt"):
-                    sm.current = "adopt"
-                    self.on_stop_service() # Detener servicio si se des-adopta
-                elif not sm.has_screen("adopt"):
-                    print("Advertencia: No se encontró la pantalla 'adopt'.")
-        else:
-            print("Error: self.root (ScreenManager) aún no está disponible.")
-        
+        if sm is None:
+            return
+
+        if self.tenant and self.tenant.strip():
+            # Recién vinculado: salir de la pantalla de vinculación. Solo
+            # desde ahí: cualquier otro cambio del config (guardar una
+            # impresora en el asistente, un `configure` del backend) sacaba
+            # a la persona de la pantalla en la que estaba.
+            if sm.current == "adopt":
+                self.after_adoption()
+        elif sm.current != "adopt" and sm.has_screen("adopt"):
+            # Lo desvincularon: a vincular de nuevo.
+            sm.current = "adopt"
+            self.on_stop_service()
 
     # -- Después de vincular y asistente de impresoras (#173) ---------------
 
@@ -1111,12 +730,12 @@ class FiscalberryApp(App):
 
     def after_adoption(self):
         """
-        El comercio se acaba de vincular: se arranca el servicio y, en una
+        El equipo se acaba de vincular: se arranca el servicio y, en una
         instalación nueva, se abre el asistente de impresoras. El servicio
         (MQTT incluido) queda activo aunque la persona esté en el asistente.
 
-        Lo disparan la pantalla de vinculación y el cambio de configuración:
-        solo el primero que llega hace algo.
+        Lo disparan la pantalla de vinculación, el cambio de configuración y el
+        sondeo: solo el primero que llega hace algo.
         """
         sm = self.root
         if sm is None or sm.current != "adopt":
@@ -1134,14 +753,9 @@ class FiscalberryApp(App):
         if destino == "printer_setup":
             sm.get_screen("printer_setup").open_fresh()
         sm.current = destino
-        logger.info(f"Comercio vinculado: se sigue en '{destino}'")
+        logger.info(f"Equipo vinculado: se sigue en '{destino}'")
 
         self.on_start_service()
-        if self._is_android:
-            try:
-                self._start_android_service()
-            except Exception as e:
-                logger.error(f"Error servicio Android: {e}")
 
     def open_printer_setup(self):
         """Botón "Impresoras" de la pantalla principal (y la bandeja)."""
@@ -1179,155 +793,55 @@ class FiscalberryApp(App):
         if self.root is not None:
             self.root.current = "main"
 
-    def _stop_local_sio(self):
-        """
-        Cierra la conexión SocketIO/MQTT del proceso de la UI (la que se abre
-        para escuchar la adopción). En Android las conexiones reales viven en el
-        proceso del servicio: dejar viva también la de la UI significa dos
-        clientes con el mismo client id MQTT peleándose contra el broker.
-        Idempotente: si no hay nada abierto, no hace nada.
-        """
-        try:
-            from fiscalberry.common.fiscalberry_sio import FiscalberrySio
-
-            instancia = FiscalberrySio._instance
-            if instancia is None:
-                return
-
-            logger.debug("Cerrando SocketIO local de la UI (lo maneja el servicio)")
-            FiscalberrySio._instance = None
-
-            def cerrar():
-                # En un hilo aparte: stop() joinea el consumer MQTT (hasta 5s) y
-                # el hilo de SIO (2s). Bloquear el hilo de la UI ese tiempo
-                # durante el arranque congela la app y Android puede matarla.
-                try:
-                    instancia.stop()
-                    FiscalberrySio.reset_singleton()
-                    FiscalberrySio._instance = None
-                except Exception as e:
-                    logger.warning(f"Error cerrando SocketIO local de la UI: {e}")
-
-            Thread(target=cerrar, daemon=True).start()
-        except Exception as e:
-            logger.warning(f"Error cerrando SocketIO local de la UI: {e}")
-
     def _preparar_botonera(self, is_android):
         """Decide qué botones de la pantalla principal tienen sentido acá.
 
         En Android la impresión corre en el servicio en primer plano, que es
-        otro proceso: desde la pantalla no se lo detiene (`on_stop_service`
-        solo cambiaba un texto). Un botón "Detener servicio" que no detiene
-        nada confunde, así que en Android no se muestra.
+        otro proceso: desde la pantalla no se lo detiene. Un botón "Detener
+        servicio" que no detiene nada confunde, así que en Android no se
+        muestra.
         """
         self.service_toggle_available = not is_android
 
+    # ------------------------------------------------------------------
+    # Iniciar y detener el servicio
+    # ------------------------------------------------------------------
+
     def on_toggle_service(self):
-        """Llamado desde la GUI para alternar el estado del servicio."""
-        if self._service_controller.is_service_running():
-            # Si el servicio está corriendo, detenerlo
+        """Botón Iniciar/Detener de la pantalla principal (escritorio)."""
+        if self._servicio.corriendo():
             self.on_stop_service()
         else:
-            # Si el servicio no está corriendo, iniciarlo
             self.on_start_service()
-        
 
     def on_start_service(self):
         """
-        Llamado desde la GUI para iniciar el servicio.
-        
-        CRÍTICO: En Android, las conexiones SocketIO/RabbitMQ deben ser manejadas
-        SOLO por el servicio foreground (proceso separado) que sobrevive cuando
-        la Activity se cierra. Si las iniciamos aquí en la UI, cuando Kivy cierra
-        desde el menú de recents, esas conexiones mueren y la app se traba al reabrir.
-        
-        En Desktop no hay servicio foreground, así que iniciamos el ServiceController aquí.
+        Inicia el servicio de impresión: en escritorio, en este proceso; en
+        Android, pidiéndole al sistema el servicio en primer plano. Con el
+        servicio ya corriendo no hace nada.
         """
-        if self._is_android:
-            # En Android: Solo iniciar el servicio foreground
-            # El servicio foreground (service.py) tiene su propio ServiceController
-            # que maneja SocketIO/RabbitMQ independientemente
-            logger.debug("Android: delegando a servicio foreground")
-            # Soltar la conexión que la UI abrió para la adopción: si sigue viva,
-            # este proceso y el del servicio quedan con dos clientes usando el
-            # mismo uuid (y el mismo client id MQTT), y el broker patea a uno
-            # cada vez que el otro conecta — parpadeo infinito de "conectado /
-            # esperando cola". Todo el tráfico va por el proceso del servicio.
-            self._stop_local_sio()
-            self.serviceRunning = True
-            self.status_message = "Servicio activo (foreground)"
-            # El servicio Android ya fue iniciado en build() o _go_to_main()
-            # No necesitamos hacer nada más aquí
-        else:
-            # En Desktop: Iniciar el ServiceController local
-            if not self._service_controller.is_service_running():
-                logger.debug("Desktop: Iniciando servicios desde GUI...")
-                self.serviceRunning = True
-                self.status_message = "Iniciando servicios..."
-                Thread(target=self._service_controller.start, daemon=True).start()
-            else:
-                self.serviceRunning = True
-                logger.debug("Desktop: Servicio ya en ejecución, omitiendo inicio")
-
+        # El servicio va a conectar con el mismo uuid: la conexión que
+        # esperaba la vinculación no tiene que convivir con la suya.
+        self._dejar_de_escuchar_la_vinculacion()
+        self._servicio.iniciar()
+        self._sondear()
 
     def on_stop_service(self):
-        """Llamado desde la GUI para detener el servicio de forma optimizada."""
-        # Evitar múltiples llamadas
-        if self._stopping:
+        """Detiene el servicio (solo donde corre en este proceso)."""
+        if self._stopping or not self._servicio.se_detiene_desde_la_pantalla:
             return
-        
-        if self._is_android:
-            # En Android: No podemos detener el servicio foreground desde la UI
-            # El servicio foreground maneja su propio ciclo de vida
-            logger.debug("Android: No se puede detener el servicio foreground desde UI")
-            self.status_message = "Servicio foreground activo"
-            return
+        logger.info("Se detiene el servicio de impresión desde la pantalla.")
+        self.status_message = "Deteniendo el servicio…"
+        self.status_detail = ""
+        # En otro hilo: espera al ticket que se esté imprimiendo.
+        en_segundo_plano(self._servicio.detener, lambda _nada: self._sondear(),
+                         "servicio-detener")
 
-        # Desktop: Detener el ServiceController local
-        logger.debug("Desktop: Deteniendo servicios desde GUI...")
-        self.status_message = "Deteniendo servicios..."
-
-        try:
-            # Usar el método específico para GUI que no causa problemas de cierre
-            if hasattr(self._service_controller, 'stop_for_gui'):
-                self._service_controller.stop_for_gui()
-            else:
-                # Fallback al método más seguro
-                self._service_controller._stop_services_only()
-
-            self.serviceRunning = False
-            self.status_message = "Servicios detenidos"
-            logger.debug("Servicios detenidos desde GUI")
-        except Exception as e:
-            logger.error(f"Error al detener servicios desde GUI: {e}")
-            self.status_message = "Error deteniendo servicios"
-    
     def restart_service(self):
-        """Reiniciar el servicio completamente."""
-        print("Reiniciando servicio...")
-        
-        def do_restart():
-            try:
-                # Primero detener el servicio
-                if hasattr(self._service_controller, 'stop_for_gui'):
-                    self._service_controller.stop_for_gui()
-                else:
-                    self._service_controller._stop_services_only()
-                
-                # Esperar un momento para que se detengan completamente
-                time.sleep(2)
-                
-                # Luego iniciarlo de nuevo
-                self._service_controller.start()
-                print("Servicio reiniciado correctamente")
-                
-            except Exception as e:
-                print(f"Error al reiniciar servicio: {e}")
-        
-        # Ejecutar en un hilo separado para no bloquear la UI
-        Thread(target=do_restart, daemon=True).start()
-    
-    
+        """Comando remoto `restart` con la ventana abierta (ver ComandosHandler)."""
+        logger.info("Reinicio del servicio de impresión pedido desde el servidor.")
+        self._servicio.reiniciar()
+
     def on_stop(self):
         """Este método se llama al cerrar la aplicación."""
         if self._stopping:
@@ -1336,44 +850,19 @@ class FiscalberryApp(App):
         logger.debug("App cerrándose...")
         self._stopping = True
 
-        try:
-            Clock.unschedule(self._check_sio_status)
-            Clock.unschedule(self._check_rabbit_status)
-            Clock.unschedule(self._check_printer_status)
-        except:
-            pass
+        if self._sondeo is not None:
+            self._sondeo.cancel()
+            self._sondeo = None
+        self._dejar_de_escuchar_la_vinculacion()
 
-        # CRÍTICO para Android: NO detener servicios aquí.
-        # El servicio Android foreground (fiscalberryservice) mantiene los servicios vivos.
-        # Si los detenemos aquí, al reabrir la app desde recents, los servicios 
-        # estarán en estado corrupto y la app se quedará trabada.
-        # Solo detener servicios en Desktop donde no hay servicio foreground.
-        if not self._is_android:
-            # Detener servicios en background sin bloquear (solo Desktop)
-            try:
-                def stop_services_background():
-                    try:
-                        if hasattr(self, '_service_controller') and self._service_controller:
-                            self._service_controller._stop_event.set()
-                            if hasattr(self._service_controller, 'sio') and self._service_controller.sio:
-                                self._service_controller.sio.stop()
-                    except:
-                        pass
-
-                thread = threading.Thread(target=stop_services_background, daemon=True)
-                thread.start()
-            except:
-                pass
-        else:
-            logger.debug("Android: servicios no detenidos (servicio foreground activo)")
+        # En Android el servicio de impresión es otro proceso y sigue
+        # corriendo con la pantalla cerrada: desde acá no se lo toca.
+        if self._servicio.se_detiene_desde_la_pantalla:
+            en_segundo_plano(self._servicio.detener, nombre="servicio-detener")
 
         logger.info("=== Finalizando Fiscalberry GUI ===")
         return True  # Dejar que Kivy maneje el cierre normalmente
-    
-    def _immediate_force_exit(self, dt):
-        """Solo se usa para cierre de emergencia."""
-        pass
-    
+
     def _setup_signal_handlers(self):
         """Configurar manejadores de señales para cierre limpio."""
         try:

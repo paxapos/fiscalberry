@@ -1,0 +1,695 @@
+# coding=utf-8
+"""
+La pantalla muestra lo que hace el servicio de impresión, y nada más.
+
+En Android el servicio es otro proceso. La pantalla armaba su propio
+controlador del servicio y, para esperar la vinculación, abría una conexión
+Socket.IO con el mismo identificador que la del servicio: se pisaban entre sí
+y el equipo "se desconectaba" cada tanto. Además había tres relojes leyendo el
+estado, y la pantalla quedaba en verde con la cola de impresión caída.
+
+Ahora hay un solo sondeo, que lee el estado una vez y lo muestra tal cual. En
+Android la pantalla nunca arma nada del servicio: si el servicio no publica,
+lo dice y le pide al sistema que lo inicie.
+
+Acá se arma la app real (sus pantallas incluidas) con un servicio de mentira.
+"""
+
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+pytest.importorskip("kivy")
+
+SANO = {"sin_restriccion_de_bateria": True, "segundo_plano_restringido": False,
+        "notificaciones": True, "arranque_rechazado": None}
+
+
+def _estado(sio=True, mqtt="conectado", **extra):
+    estado = {
+        "ts": time.time(), "pid": 1, "fase": "conectado" if sio else "conectando",
+        "sio_connected": sio, "mqtt_connected": mqtt == "conectado",
+        "sio": {"conectado": sio, "ultimo_error": None, "proximo_intento_en": None},
+        "mqtt": {"estado": mqtt, "ultimo_error": None, "proximo_intento_en": None},
+        "red": True, "printer_problems": {}, "pending_jobs": 0,
+    }
+    estado.update(extra)
+    return estado
+
+
+class ConfigFalso:
+    def __init__(self, vinculado):
+        self.vinculado = vinculado
+        self.refrescos = 0
+        self.listeners = []
+
+    def is_comercio_adoptado(self):
+        return self.vinculado
+
+    def get(self, seccion, clave, fallback=""):
+        if seccion == "Paxaprinter":
+            return {"tenant": "pizzeria", "site_name": "La Pizzería"}.get(clave, "") \
+                if self.vinculado else ""
+        return {"uuid": "0123456789abcdef", "sio_host": "https://beta.paxapos.com"}.get(
+            clave, fallback)
+
+    def get_actual_config(self):
+        return {}
+
+    def refrescar(self):
+        self.refrescos += 1
+        return False
+
+    def add_listener(self, listener):
+        self.listeners.append(listener)
+
+
+class ServicioFalso:
+    def __init__(self, android):
+        self.se_detiene_desde_la_pantalla = not android
+        self.estado = None
+        self.falta = ("iniciando", None)
+        self.lecturas = 0
+        self.inicios = 0
+        self.reinicios = 0
+        self.detenido_en = []
+        self.vinculado_visto = []
+
+    def preparar(self):
+        return True
+
+    def leer_estado(self):
+        self.lecturas += 1
+        return self.estado
+
+    def revisar(self, estado, vinculado):
+        self.vinculado_visto.append(vinculado)
+        return None if estado is not None else self.falta
+
+    def corriendo(self):
+        return self.estado is not None
+
+    def iniciar(self):
+        self.inicios += 1
+
+    def detener(self):
+        self.detenido_en.append(threading.current_thread())
+
+    def reiniciar(self):
+        self.reinicios += 1
+
+
+class EscuchaFalsa:
+    creadas = []
+
+    def __init__(self):
+        self.inicios = 0
+        self.detenciones = 0
+        EscuchaFalsa.creadas.append(self)
+
+    def iniciar(self):
+        self.inicios += 1
+
+    def detener(self):
+        self.detenciones += 1
+
+
+def _pasar_el_tiempo(veces=3):
+    from kivy.clock import Clock
+
+    for _ in range(veces):
+        Clock.tick()
+
+
+@pytest.fixture
+def armar(monkeypatch):
+    """Arma la app real con un servicio y un config de mentira."""
+    from kivy.app import App
+    from kivy.clock import Clock
+    from kivy.core.window import Window
+    from kivy.lang import Builder, global_idmap
+
+    from fiscalberry.common import escucha_de_adopcion
+    from fiscalberry.ui import adopt_screen, fiscalberry_app, servicio_de_impresion
+
+    kv = os.path.join(os.path.dirname(fiscalberry_app.__file__), "kv", "main.kv")
+    apps = []
+
+    def olvidar_app_anterior():
+        object.__setattr__(global_idmap["app"], "_obj", None)
+
+    monkeypatch.setattr(App, "_running_app", None)
+    monkeypatch.setattr(escucha_de_adopcion, "EscuchaDeAdopcion", EscuchaFalsa)
+    monkeypatch.setattr(EscuchaFalsa, "creadas", [])
+    monkeypatch.setattr(fiscalberry_app.FiscalberryApp, "_setup_signal_handlers",
+                        lambda self: None)
+    # Entrar a la pantalla de vinculación no sale a registrar nada por la red.
+    monkeypatch.setattr(adopt_screen.AdoptScreen, "_registrar_en_segundo_plano",
+                        lambda self: None)
+
+    def armar(android=True, vinculado=True, servicio=None):
+        config = ConfigFalso(vinculado)
+        servicio = servicio or ServicioFalso(android)
+        monkeypatch.setattr(fiscalberry_app, "is_android", lambda: android)
+        monkeypatch.setattr(fiscalberry_app, "Configberry", lambda: config)
+        monkeypatch.setattr(adopt_screen.configberry, "is_comercio_adoptado",
+                            config.is_comercio_adoptado)
+        monkeypatch.setattr(servicio_de_impresion, "crear", lambda en_android: servicio)
+        Builder.unload_file(kv)
+        olvidar_app_anterior()
+        app = fiscalberry_app.FiscalberryApp()
+        app.root = app.build()
+        apps.append(app)
+        return app, servicio, config
+
+    try:
+        yield armar
+    finally:
+        for app in apps:
+            app.on_stop()
+            Window.unbind(on_request_close=app._on_window_close,
+                          on_resize=app.refresh_system_insets)
+            Clock.unschedule(app._sondear)
+        # Lo que estas pantallas dejaron pendiente en el reloj se resuelve
+        # acá, mientras `app` todavía es la de este test.
+        _pasar_el_tiempo()
+        Builder.unload_file(kv)
+        olvidar_app_anterior()
+
+
+@pytest.fixture
+def android(monkeypatch):
+    """Lo que la pantalla le pregunta a Android, de mentira."""
+    from fiscalberry.android import salud
+    from fiscalberry.ui import permisos_android
+
+    class Android:
+        lectura = dict(SANO)
+        lecturas_en = []
+        permisos_pedidos = 0
+        ajustes = []
+        se_abre = True
+
+    def leer():
+        Android.lecturas_en.append(threading.current_thread())
+        return dict(Android.lectura)
+
+    def abrir(problema):
+        Android.ajustes.append((problema, threading.current_thread()))
+        return Android.se_abre
+
+    def pedir():
+        Android.permisos_pedidos += 1
+        return True
+
+    monkeypatch.setattr(salud, "leer_salud", leer)
+    monkeypatch.setattr(salud, "abrir_ajuste", abrir)
+    monkeypatch.setattr(permisos_android, "pedir_una_vez", pedir)
+    return Android
+
+
+def _esperar_a_android(app):
+    app._hilo_de_android.join(timeout=5)
+    _pasar_el_tiempo()
+
+
+def _esperar_la_escucha(app):
+    """La escucha se carga en otro hilo y arranca en el de la pantalla."""
+    if app._hilo_de_escucha is not None:
+        app._hilo_de_escucha.join(timeout=5)
+    _pasar_el_tiempo()
+
+
+# ---------------------------------------------------------------------------
+# El estado
+# ---------------------------------------------------------------------------
+
+def test_con_las_dos_conexiones_arriba_la_pantalla_esta_en_verde(armar):
+    app, servicio, _ = armar()
+    servicio.estado = _estado()
+
+    app._sondear()
+
+    assert app.status_level == "ok"
+    assert (app.servidor_texto, app.servidor_nivel) == ("conectado", "ok")
+    assert (app.impresion_texto, app.impresion_nivel) == ("conectada", "ok")
+
+
+def test_con_la_cola_de_impresion_caida_no_queda_en_verde(armar):
+    """Lo que pasaba: Socket.IO arriba, MQTT reintentando y un "OK" en pantalla."""
+    app, servicio, _ = armar()
+    servicio.estado = _estado(mqtt="esperando")
+    servicio.estado["mqtt"]["proximo_intento_en"] = 40
+
+    app._sondear()
+
+    assert app.status_level == "warn"
+    assert "impresión" in app.status_message
+    assert app.impresion_texto == "reintenta en 40 s"
+    assert app.impresion_nivel == "warn"
+    assert app.servidor_nivel == "ok"
+
+
+def test_si_el_servicio_no_publica_la_pantalla_lo_dice(armar):
+    """Antes se veía el último estado conocido, o "conectando" para siempre."""
+    from fiscalberry.ui import estado_en_pantalla
+
+    app, servicio, _ = armar()
+    servicio.estado = None
+    servicio.falta = (estado_en_pantalla.CAIDO, 42)
+
+    app._sondear()
+
+    assert app.status_level == "error"
+    assert "no está corriendo" in app.status_message
+    assert "42 s" in app.status_detail
+
+
+def test_cada_sondeo_lee_el_estado_una_sola_vez(armar):
+    app, servicio, config = armar()
+    servicio.estado = _estado()
+    antes, refrescos = servicio.lecturas, config.refrescos
+
+    app._sondear()
+
+    assert servicio.lecturas == antes + 1
+    assert config.refrescos == refrescos + 1, "para ver lo que escribió el servicio"
+
+
+def test_hay_un_solo_reloj_leyendo_el_estado(armar, android):
+    from kivy.clock import Clock
+
+    from fiscalberry.ui import fiscalberry_app
+
+    app, _, _ = armar()
+    app.on_start()
+    for _ in range(3):
+        app.on_resume()
+    _pasar_el_tiempo()
+
+    relojes = [e for e in Clock.get_events() if e.get_callback() == app._sondear]
+    assert len(relojes) == 1
+    assert relojes[0].timeout == fiscalberry_app.SONDEO_SECONDS
+
+
+def test_al_volver_al_frente_el_estado_se_lee_enseguida(armar, android):
+    app, servicio, _ = armar()
+    app.on_start()
+    antes = servicio.lecturas
+
+    app.on_resume()
+    _pasar_el_tiempo(1)
+
+    assert servicio.lecturas == antes + 1
+
+
+def test_un_error_leyendo_el_estado_no_tumba_la_app(armar, caplog):
+    app, servicio, _ = armar()
+
+    def roto():
+        raise OSError("disco lleno")
+
+    servicio.leer_estado = roto
+
+    with caplog.at_level("ERROR"):
+        app._sondear()
+
+    assert "disco lleno" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# En Android la pantalla no es el servicio
+# ---------------------------------------------------------------------------
+
+def test_en_android_la_pantalla_nunca_arma_nada_del_servicio(armar, android, monkeypatch):
+    from fiscalberry.common import fiscalberry_sio, service_controller
+    from fiscalberry.common.rabbitmq import process_handler
+    from fiscalberry.ui import servicio_de_impresion
+
+    armados = []
+    for modulo, clase in ((service_controller, "ServiceController"),
+                          (fiscalberry_sio, "FiscalberrySio"),
+                          (process_handler, "RabbitMQProcessHandler")):
+        monkeypatch.setattr(getattr(modulo, clase), "__init__",
+                            lambda self, *a, _clase=clase, **kw: armados.append(_clase))
+    pedidos = []
+    servicio = servicio_de_impresion.ServicioAndroid(
+        lanzar=lambda: pedidos.append(1), leer=lambda: None)
+
+    app, _, config = armar(android=True, vinculado=True, servicio=servicio)
+    app.on_start()
+    app._sondear()
+    app.on_resume()
+    _pasar_el_tiempo()
+    app.on_toggle_service()
+    app.restart_service()
+    servicio.esperar_inicio()
+    app.on_stop()
+
+    assert armados == []
+    assert pedidos, "lo único que hace la pantalla es pedirle el servicio a Android"
+
+
+def test_en_android_cada_vuelta_al_frente_pide_el_servicio(armar, android):
+    """Es el momento en que Android deja iniciarlo si lo había cerrado."""
+    app, servicio, _ = armar(android=True, vinculado=True)
+    antes = servicio.inicios
+
+    app.on_resume()
+    _pasar_el_tiempo(1)
+
+    assert servicio.inicios == antes + 1
+
+
+def test_en_android_sin_vincular_no_se_pide_el_servicio(armar, android):
+    app, servicio, _ = armar(android=True, vinculado=False)
+
+    app.on_start()
+    app.on_resume()
+    _pasar_el_tiempo(1)
+
+    assert servicio.inicios == 0
+    assert servicio.vinculado_visto and not any(servicio.vinculado_visto)
+
+
+def test_en_android_cerrar_la_app_no_toca_el_servicio(armar):
+    app, servicio, _ = armar(android=True)
+
+    app.on_stop_service()
+    app.on_stop()
+
+    assert servicio.detenido_en == []
+    assert app.service_toggle_available is False
+
+
+def test_en_escritorio_detener_no_congela_la_ventana(armar):
+    """Detener espera al ticket que se esté imprimiendo: va en otro hilo."""
+    app, servicio, _ = armar(android=False)
+    servicio.estado = _estado()
+
+    app.on_stop_service()
+
+    for _ in range(50):
+        if servicio.detenido_en:
+            break
+        time.sleep(0.01)
+    assert servicio.detenido_en and servicio.detenido_en[0] is not threading.current_thread()
+    assert "Deteniendo" in app.status_message
+
+
+def test_en_escritorio_el_boton_inicia_y_detiene(armar):
+    app, servicio, _ = armar(android=False)
+    antes = servicio.inicios
+
+    app.on_toggle_service()             # detenido -> iniciar
+    assert servicio.inicios == antes + 1
+
+    servicio.estado = _estado()
+    app.on_toggle_service()             # corriendo -> detener
+    for _ in range(50):
+        if servicio.detenido_en:
+            break
+        time.sleep(0.01)
+    assert servicio.detenido_en
+
+
+def test_el_reinicio_pedido_desde_el_servidor_reinicia_el_servicio(armar):
+    app, servicio, _ = armar(android=False)
+
+    app.restart_service()
+
+    assert servicio.reinicios == 1
+
+
+# ---------------------------------------------------------------------------
+# Vinculación
+# ---------------------------------------------------------------------------
+
+def test_sin_vincular_se_escucha_cuando_el_servidor_ya_conoce_el_equipo(armar):
+    app, _, _ = armar(vinculado=False)
+    vinculacion = app.root.get_screen("adopt")
+
+    app._sondear()
+    assert EscuchaFalsa.creadas == [], "antes del registro no se abre ninguna conexión"
+
+    vinculacion.marcar_registrado(True)
+    vinculacion.al_registrar()
+    _esperar_la_escucha(app)
+
+    assert len(EscuchaFalsa.creadas) == 1
+    assert EscuchaFalsa.creadas[0].inicios == 1
+
+
+def test_la_escucha_que_se_cayo_se_vuelve_a_pedir_en_cada_sondeo(armar):
+    """`iniciar` no hace nada si ya escucha; si terminó, arranca de nuevo."""
+    app, _, _ = armar(vinculado=False)
+    app.root.get_screen("adopt").marcar_registrado(True)
+
+    app._sondear()
+    app._sondear()
+    _esperar_la_escucha(app)
+    app._sondear()
+
+    assert len(EscuchaFalsa.creadas) == 1, "una sola escucha, no una por sondeo"
+    assert EscuchaFalsa.creadas[0].inicios == 2
+
+
+def test_si_se_vinculo_mientras_se_cargaba_la_escucha_no_se_abre_la_conexion(armar):
+    app, _, config = armar(vinculado=False)
+    app.root.get_screen("adopt").marcar_registrado(True)
+
+    app._sondear()
+    config.vinculado = True
+    _esperar_la_escucha(app)
+
+    assert [escucha.inicios for escucha in EscuchaFalsa.creadas] == [0]
+
+
+def test_con_el_servicio_publicando_la_pantalla_no_abre_otra_conexion(armar):
+    """Equipo desvinculado con el servicio vivo: el que escucha es el servicio.
+    Dos conexiones con el mismo identificador se desconectan una a la otra."""
+    app, servicio, _ = armar(android=True, vinculado=False)
+    app.root.get_screen("adopt").marcar_registrado(True)
+    servicio.estado = _estado(sio=True, mqtt="detenido")
+
+    app._sondear()
+    _esperar_la_escucha(app)
+
+    assert EscuchaFalsa.creadas == []
+
+
+def test_al_vincularse_se_pasa_a_la_principal_y_se_inicia_el_servicio(armar):
+    app, servicio, config = armar(vinculado=False)
+    app.root.get_screen("adopt").marcar_registrado(True)
+    app._sondear()
+    _esperar_la_escucha(app)
+    assert app.root.current == "adopt"
+
+    config.vinculado = True
+    app._sondear()
+
+    assert app.root.current == "main"
+    assert servicio.inicios == 1
+    assert EscuchaFalsa.creadas[0].detenciones >= 1, "el servicio conecta con el mismo uuid"
+    assert app.siteName == "La Pizzería"
+
+
+def test_vincularse_avisado_tres_veces_inicia_el_servicio_una_vez(armar):
+    """Avisan la pantalla de vinculación, el cambio del config y el sondeo."""
+    app, servicio, config = armar(vinculado=False)
+    config.vinculado = True
+
+    app.root.get_screen("adopt").manual_check_adoption()
+    app._on_config_change({})
+    app._sondear()
+    _pasar_el_tiempo()
+
+    assert servicio.inicios == 1
+    assert app.root.current == "main"
+
+
+def test_en_android_al_vincularse_con_la_app_tapada_se_pide_el_servicio_igual(armar):
+    """La persona está en el navegador: el hilo de la pantalla está detenido."""
+    app, servicio, config = armar(android=True, vinculado=False)
+    config.vinculado = True
+
+    hilo = threading.Thread(target=config.listeners[0], args=({},))
+    hilo.start()
+    hilo.join(timeout=5)
+
+    assert servicio.inicios == 1, "sin esperar al reloj de Kivy"
+    assert app.root.current == "adopt", "la pantalla cambia cuando vuelve a correr"
+    _pasar_el_tiempo()
+    assert app.root.current == "main"
+
+
+def test_en_escritorio_al_desvincular_se_vuelve_a_vincular_y_se_detiene(armar):
+    app, servicio, config = armar(android=False, vinculado=True)
+    servicio.estado = _estado()
+    assert app.root.current == "main"
+
+    config.vinculado = False
+    config.listeners[0]({})
+    _pasar_el_tiempo()
+
+    assert app.root.current == "adopt"
+    for _ in range(50):
+        if servicio.detenido_en:
+            break
+        time.sleep(0.01)
+    assert servicio.detenido_en
+
+
+# ---------------------------------------------------------------------------
+# Android: permisos y avisos
+# ---------------------------------------------------------------------------
+
+def test_al_abrir_la_app_se_avisa_lo_que_puede_frenar_la_impresion(armar, android):
+    android.lectura = {**SANO, "sin_restriccion_de_bateria": False, "notificaciones": False}
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+
+    assert "batería" in app.salud_mensaje
+    assert app.salud_boton == "Permitir"
+    assert android.lecturas_en and android.lecturas_en[0] is not threading.current_thread()
+
+
+def test_el_aviso_se_ve_en_la_pantalla_principal(armar, android):
+    from kivy.uix.label import Label
+
+    android.lectura = {**SANO, "segundo_plano_restringido": True}
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+
+    principal = app.root.get_screen("main")
+    textos = [w.text for w in principal.walk() if isinstance(w, Label)]
+    assert app.salud_mensaje in textos
+    assert principal.ids.aviso_de_salud.opacity == 1
+
+
+def test_los_permisos_se_piden_al_abrir_y_no_en_cada_vuelta_al_frente(armar, android):
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+    app.on_resume()
+    _pasar_el_tiempo(1)
+    _esperar_a_android(app)
+
+    assert android.permisos_pedidos == 1
+    assert len(android.lecturas_en) == 2, "la salud sí se relee en cada vuelta"
+
+
+def test_el_permiso_de_bateria_solo_se_pide_cuando_tocan_el_boton(armar, android):
+    """Nada de diálogos del sistema encimados al abrir la app."""
+    android.lectura = {**SANO, "sin_restriccion_de_bateria": False}
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+    assert android.ajustes == []
+
+    app.resolver_problema_de_salud()
+    _esperar_a_android(app)
+
+    assert [problema for problema, _ in android.ajustes] == ["bateria"]
+    assert android.ajustes[0][1] is not threading.current_thread()
+
+
+def test_al_volver_de_los_ajustes_con_el_problema_resuelto_el_aviso_se_va(armar, android):
+    android.lectura = {**SANO, "sin_restriccion_de_bateria": False}
+    app, _, _ = armar(android=True)
+    app.on_start()
+    _esperar_a_android(app)
+    assert app.salud_mensaje
+
+    android.lectura = dict(SANO)
+    app.on_resume()
+    _pasar_el_tiempo(1)
+    _esperar_a_android(app)
+
+    assert app.salud_mensaje == "" and app.salud_boton == ""
+
+
+def test_si_el_ajuste_no_se_pudo_abrir_la_pantalla_dice_donde_buscarlo(armar, android):
+    from fiscalberry.ui import salud_en_pantalla
+
+    android.lectura = {**SANO, "notificaciones": False}
+    android.se_abre = False
+    app, _, _ = armar(android=True)
+    app.on_start()
+    _esperar_a_android(app)
+
+    app.resolver_problema_de_salud()
+    _esperar_a_android(app)
+
+    assert app.salud_mensaje == salud_en_pantalla.NO_SE_PUDO_ABRIR
+    assert app.salud_boton, "se puede volver a intentar"
+
+
+def test_cuando_el_servicio_logra_arrancar_el_aviso_de_rechazo_se_va(armar, android):
+    """El servicio borra el rechazo al arrancar y publica su salud: la
+    pantalla no espera a la próxima vuelta al frente para sacar el aviso."""
+    android.lectura = {**SANO, "arranque_rechazado": {"ts": 1.0, "origen": "vigia",
+                                                    "motivo": "no permitido"}}
+    app, servicio, _ = armar(android=True)
+    app.on_start()
+    _esperar_a_android(app)
+    assert "frenó la impresión" in app.salud_mensaje
+
+    servicio.estado = _estado(salud=dict(SANO), ts=time.time() - 60)
+    app._sondear()
+    assert app.salud_mensaje, "una salud publicada antes de la lectura no la pisa"
+
+    servicio.estado = _estado(salud=dict(SANO), ts=time.time() + 1)
+    app._sondear()
+    assert app.salud_mensaje == ""
+
+
+def test_en_escritorio_no_hay_avisos_de_android(armar, android):
+    app, servicio, _ = armar(android=False)
+    servicio.estado = _estado(salud={**SANO, "sin_restriccion_de_bateria": False})
+
+    app.refresh_system_insets()
+    app._sondear()
+
+    assert app.salud_mensaje == ""
+    assert android.lecturas_en == []
+
+
+# ---------------------------------------------------------------------------
+# Lo que carga la pantalla en Android
+# ---------------------------------------------------------------------------
+
+def test_en_android_la_pantalla_no_carga_el_servicio_y_dibuja_a_30_cuadros(tmp_path):
+    """Un proceso aparte, como el de la pantalla en un teléfono."""
+    programa = (
+        "import sys\n"
+        "import fiscalberry.desktop.main\n"
+        "assert 'kivy.clock' not in sys.modules, 'el tope de cuadros llegaría tarde'\n"
+        "from fiscalberry.ui import fiscalberry_app\n"
+        "from kivy.clock import Clock\n"
+        "pesados = sorted(m for m in sys.modules if m.split('.')[0] in "
+        "('socketio', 'engineio', 'paho', 'escpos') or m in ("
+        "'fiscalberry.common.service_controller', 'fiscalberry.common.fiscalberry_sio', "
+        "'fiscalberry.common.ComandosHandler', 'fiscalberry.common.escucha_de_adopcion'))\n"
+        "print(Clock._max_fps, fiscalberry_app.FPS_EN_ANDROID, pesados)\n"
+    )
+    entorno = dict(os.environ, ANDROID_ARGUMENT=str(tmp_path), ANDROID_APP_PATH=str(tmp_path),
+                   HOME=str(tmp_path), XDG_CONFIG_HOME=str(tmp_path / "config"),
+                   PYTHONPATH=os.path.join(os.path.dirname(__file__), "..", "src"),
+                   KIVY_NO_ARGS="1", KIVY_NO_CONSOLELOG="1")
+
+    salida = subprocess.run([sys.executable, "-c", programa], env=entorno,
+                            capture_output=True, text=True, timeout=60)
+
+    assert salida.returncode == 0, salida.stderr[-2000:]
+    assert salida.stdout.strip().splitlines()[-1] == "30.0 30 []"

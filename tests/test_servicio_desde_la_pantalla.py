@@ -1,0 +1,377 @@
+# coding=utf-8
+"""
+Cómo la pantalla llega al servicio de impresión.
+
+En escritorio el servicio corre dentro del mismo proceso que la ventana. En
+Android es otro proceso: la pantalla solo lee el estado que publica y, si deja
+de publicarlo, lo vuelve a iniciar.
+
+Antes, con la app a la vista todo el día (una tablet en el mostrador), un
+servicio muerto se quedaba muerto: la pantalla decía "Sin conexión -
+verificando..." y nadie lo volvía a levantar hasta que alguien salía de la app
+y volvía a entrar.
+"""
+
+import threading
+
+import pytest
+
+from fiscalberry.ui import estado_en_pantalla as pantalla
+from fiscalberry.ui import servicio_de_impresion as modulo
+from fiscalberry.ui.servicio_de_impresion import ServicioAndroid, ServicioLocal
+
+ESTADO = {"ts": 1.0, "sio_connected": True, "mqtt_connected": True}
+
+
+class Reloj:
+    def __init__(self):
+        self.ahora = 1000.0
+
+    def __call__(self):
+        return self.ahora
+
+    def pasan(self, segundos):
+        self.ahora += segundos
+
+
+class Android:
+    """El servicio de Android de mentira: anota cada pedido de inicio."""
+
+    def __init__(self):
+        self.reloj = Reloj()
+        self.estado = None
+        self.inicios = 0
+        self.falla = None
+        self.servicio = ServicioAndroid(reloj=self.reloj, lanzar=self._lanzar,
+                                        leer=lambda: self.estado, jitter=0)
+
+    def _lanzar(self):
+        self.inicios += 1
+        if self.falla:
+            raise self.falla
+
+    def revisar(self, vinculado=True):
+        resultado = self.servicio.revisar(self.servicio.leer_estado(), vinculado)
+        self.servicio.esperar_inicio()
+        return resultado
+
+
+@pytest.fixture
+def android():
+    return Android()
+
+
+def test_con_estado_fresco_no_hay_nada_que_hacer(android):
+    android.estado = dict(ESTADO)
+
+    assert android.revisar() is None
+    assert android.inicios == 0
+
+
+def test_recien_abierta_la_app_le_da_tiempo_al_servicio_para_arrancar(android):
+    for _ in range(14):
+        assert android.revisar() == (pantalla.INICIANDO, None)
+        android.reloj.pasan(2)
+
+    assert android.inicios == 0
+
+
+def test_pasado_el_plazo_lo_da_por_caido_y_lo_vuelve_a_iniciar(android):
+    android.revisar()
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+
+    motivo, reinicio_en = android.revisar()
+
+    assert motivo == pantalla.CAIDO
+    assert android.inicios == 1
+    assert reinicio_en == pytest.approx(ServicioAndroid.ESPERA_MINIMA_SECONDS)
+
+
+def test_no_insiste_en_cada_sondeo_y_espacia_cada_vez_mas(android):
+    """Si Android no lo deja arrancar, pedirlo cada 2 s no ayuda a nadie."""
+    android.revisar()
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+
+    momentos = []
+    for _ in range(600):
+        antes = android.inicios
+        android.revisar()
+        if android.inicios != antes:
+            momentos.append(android.reloj.ahora)
+        android.reloj.pasan(2)
+
+    esperas = [b - a for a, b in zip(momentos, momentos[1:])]
+    assert esperas[:4] == [30, 60, 120, 240]
+    assert max(esperas) <= ServicioAndroid.ESPERA_MAXIMA_SECONDS + 2
+    assert esperas[-1] >= ServicioAndroid.ESPERA_MAXIMA_SECONDS
+
+
+def test_la_cuenta_regresiva_baja_entre_un_inicio_y_el_siguiente(android):
+    android.revisar()
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+    android.revisar()
+    android.reloj.pasan(10)
+
+    motivo, reinicio_en = android.revisar()
+
+    assert motivo == pantalla.CAIDO
+    assert reinicio_en == pytest.approx(ServicioAndroid.ESPERA_MINIMA_SECONDS - 10)
+    assert android.inicios == 1
+
+
+def test_en_un_equipo_sin_vincular_no_inicia_nada(android):
+    android.revisar(vinculado=False)
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS + 500)
+
+    assert android.revisar(vinculado=False) == (pantalla.CAIDO, None)
+    assert android.inicios == 0
+
+
+def test_cuando_el_servicio_vuelve_la_proxima_caida_empieza_de_cero(android):
+    android.revisar()
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+    android.revisar()
+    android.reloj.pasan(40)
+    android.revisar()
+    assert android.inicios == 2
+
+    android.estado = dict(ESTADO)
+    assert android.revisar() is None
+    android.estado = None
+
+    assert android.revisar() == (pantalla.INICIANDO, None)
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+    _, reinicio_en = android.revisar()
+    assert android.inicios == 3
+    assert reinicio_en == pytest.approx(ServicioAndroid.ESPERA_MINIMA_SECONDS)
+
+
+def test_cuando_la_pantalla_pide_el_servicio_el_plazo_empieza_de_nuevo(android):
+    """Recién vinculado, o al volver al frente: hay un pedido recién hecho y
+    todavía no es un servicio caído."""
+    android.revisar(vinculado=False)
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS * 10)
+    assert android.revisar(vinculado=False) == (pantalla.CAIDO, None)
+
+    android.servicio.iniciar()
+    android.servicio.esperar_inicio()
+
+    assert android.inicios == 1
+    assert android.revisar() == (pantalla.INICIANDO, None)
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS - 1)
+    assert android.revisar() == (pantalla.INICIANDO, None)
+    assert android.inicios == 1
+
+
+def test_iniciar_no_corre_en_el_hilo_que_lo_pide():
+    """Hablarle a Android puede tardar: el hilo de la pantalla no espera."""
+    hilos = []
+    soltar = threading.Event()
+
+    def lanzar():
+        hilos.append(threading.current_thread())
+        soltar.wait(5)
+
+    servicio = ServicioAndroid(lanzar=lanzar, leer=lambda: None)
+    servicio.iniciar()
+    servicio.iniciar()          # con uno en curso, no lanza otro
+    soltar.set()
+    servicio.esperar_inicio()
+
+    assert len(hilos) == 1
+    assert hilos[0] is not threading.current_thread()
+
+
+def test_si_android_no_deja_iniciarlo_queda_en_el_log_y_se_sigue(android, caplog):
+    android.falla = RuntimeError("ForegroundServiceStartNotAllowedException")
+    android.revisar()
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+
+    with caplog.at_level("WARNING"):
+        motivo, _ = android.revisar()
+
+    assert motivo == pantalla.CAIDO
+    assert "ForegroundServiceStartNotAllowedException" in caplog.text
+    android.reloj.pasan(ServicioAndroid.ESPERA_MINIMA_SECONDS)
+    android.revisar()
+    assert android.inicios == 2
+
+
+def test_en_android_el_estado_sale_del_archivo_que_publica_el_servicio(monkeypatch):
+    from fiscalberry.common import service_status
+
+    monkeypatch.setattr(service_status, "read_status", lambda: dict(ESTADO))
+
+    assert ServicioAndroid(lanzar=lambda: None).leer_estado() == ESTADO
+
+
+# ---------------------------------------------------------------------------
+# Escritorio
+# ---------------------------------------------------------------------------
+
+class ControladorFalso:
+    """Lo que la pantalla usa de ServiceController."""
+
+    def __init__(self):
+        self.llamadas = []
+        self._parar = threading.Event()
+        self.arrancado = threading.Event()
+
+    def start(self):
+        self.llamadas.append("start")
+        self._parar = threading.Event()
+        self.arrancado.set()
+        self._parar.wait(10)
+
+    def stop_for_gui(self):
+        self.llamadas.append("stop")
+        self._parar.set()
+        return True
+
+    def estado(self):
+        return {"sio_connected": True, "mqtt_connected": False, "fase": "conectado",
+                "sio": {"conectado": True}, "mqtt": {"estado": "conectando"}, "red": True}
+
+
+@pytest.fixture
+def local(monkeypatch):
+    controlador = ControladorFalso()
+    monkeypatch.setattr(modulo, "_estado_de_impresion",
+                        lambda: {"printer_problems": [], "pending_jobs": 3})
+    servicio = ServicioLocal(crear_controlador=lambda: controlador)
+    yield servicio, controlador
+    servicio.detener()
+
+
+def test_en_escritorio_sin_iniciar_no_hay_estado_y_figura_detenido(local):
+    servicio, _ = local
+
+    assert servicio.leer_estado() is None
+    assert servicio.corriendo() is False
+    assert servicio.revisar(None, True) == (pantalla.DETENIDO, None)
+
+
+def test_en_escritorio_iniciar_corre_el_servicio_en_otro_hilo(local):
+    servicio, controlador = local
+
+    servicio.iniciar()
+    assert controlador.arrancado.wait(5)
+
+    assert servicio.corriendo() is True
+    estado = servicio.leer_estado()
+    assert estado["mqtt"] == {"estado": "conectando"}
+    assert estado["pending_jobs"] == 3
+    assert servicio.revisar(estado, True) is None
+
+
+def test_en_escritorio_el_controlador_se_arma_una_vez_y_en_el_hilo_que_lo_pide():
+    """Instala manejadores de señales: Python solo lo permite en el hilo principal."""
+    hilos = []
+
+    def crear():
+        hilos.append(threading.current_thread())
+        return ControladorFalso()
+
+    servicio = ServicioLocal(crear_controlador=crear)
+
+    assert servicio.preparar() is True
+    servicio.iniciar()
+    servicio.reiniciar().join(timeout=5)
+    servicio.detener()
+
+    assert hilos == [threading.current_thread()]
+
+
+def test_en_escritorio_iniciar_dos_veces_no_lanza_dos_servicios(local):
+    servicio, controlador = local
+
+    servicio.iniciar()
+    assert controlador.arrancado.wait(5)
+    servicio.iniciar()
+
+    assert controlador.llamadas == ["start"]
+
+
+def test_en_escritorio_detener_deja_el_servicio_parado(local):
+    servicio, controlador = local
+    servicio.iniciar()
+    assert controlador.arrancado.wait(5)
+
+    servicio.detener()
+
+    assert controlador.llamadas == ["start", "stop"]
+    assert servicio.corriendo() is False
+    assert servicio.leer_estado() is None
+
+
+def test_en_escritorio_detener_sin_haber_iniciado_no_hace_nada(local):
+    servicio, controlador = local
+
+    servicio.detener()
+
+    assert controlador.llamadas == []
+
+
+def test_en_escritorio_reiniciar_lo_detiene_y_lo_vuelve_a_levantar(local):
+    servicio, controlador = local
+    servicio.iniciar()
+    assert controlador.arrancado.wait(5)
+    controlador.arrancado.clear()
+
+    servicio.reiniciar().join(timeout=5)
+
+    assert controlador.arrancado.wait(5)
+    assert controlador.llamadas == ["start", "stop", "start"]
+    assert servicio.corriendo() is True
+
+
+def test_si_el_servicio_no_se_puede_crear_la_pantalla_sigue_y_figura_detenido(caplog):
+    def sin_config():
+        raise RuntimeError("sio_host no configurado en config.ini")
+
+    servicio = ServicioLocal(crear_controlador=sin_config)
+
+    with caplog.at_level("ERROR"):
+        servicio.iniciar()
+
+    assert "sio_host" in caplog.text
+    assert servicio.corriendo() is False
+    assert servicio.revisar(None, True) == (pantalla.DETENIDO, None)
+
+
+def test_si_el_servicio_termina_con_un_error_queda_en_el_log_y_figura_detenido(caplog):
+    class Roto(ControladorFalso):
+        def start(self):
+            raise RuntimeError("Ya hay otro Fiscalberry corriendo en esta maquina")
+
+    servicio = ServicioLocal(crear_controlador=Roto)
+
+    with caplog.at_level("ERROR"):
+        servicio.iniciar()
+        servicio.esperar_fin(5)
+
+    assert "Ya hay otro Fiscalberry" in caplog.text
+    assert servicio.corriendo() is False
+
+
+def test_el_modulo_no_carga_el_servicio_hasta_que_se_lo_inicia():
+    """En Android la pantalla no usa nada de esto: importarlo demora el arranque."""
+    import subprocess
+    import sys
+
+    codigo = (
+        "import sys\n"
+        "import fiscalberry.ui.servicio_de_impresion\n"
+        "import fiscalberry.ui.estado_en_pantalla\n"
+        "cargados = [m for m in ('fiscalberry.common.service_controller', 'socketio',\n"
+        "                        'paho', 'fiscalberry.common.fiscalberry_sio',\n"
+        "                        'fiscalberry.common.ComandosHandler') if m in sys.modules]\n"
+        "print(cargados)\n")
+    import os
+
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    salida = subprocess.run([sys.executable, "-c", codigo], capture_output=True, text=True,
+                            timeout=60, env=dict(os.environ, PYTHONPATH=src))
+
+    assert salida.returncode == 0, salida.stderr
+    assert salida.stdout.strip().splitlines()[-1] == "[]"

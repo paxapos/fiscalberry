@@ -595,27 +595,32 @@ def test_snapshot_para_android_es_serializable(health):
 
 
 def test_pantalla_principal_muestra_el_problema_y_lo_saca_al_volver(health):
-    App = pytest.importorskip("fiscalberry.ui.fiscalberry_app").FiscalberryApp
-    app = types.SimpleNamespace(
-        _is_android=False, sioConnected=True, rabbitMqConnected=True,
-        status_level="", status_message="",
-        printer_problem_title="", printer_problem_message="", printer_problem_hint="",
-        _service_controller=types.SimpleNamespace(isSocketIORunning=lambda: True,
-                                                  isRabbitRunning=lambda: True))
-    app._service_status_snapshot = lambda: App._service_status_snapshot(app)
-    app._recompute_status = lambda: App._recompute_status(app)
+    import threading
 
-    health.reportar_falla("Ticketera", PrinterProblem(ph.SIN_PAPEL, "x"))
-    App._check_printer_status(app, 0)
+    from fiscalberry.ui import estado_en_pantalla
+    from fiscalberry.ui.servicio_de_impresion import ServicioLocal
 
-    assert app.status_level == "error"
-    assert app.status_message == "No está imprimiendo"
-    assert "Ticketera" in app.printer_problem_title
-    assert app.printer_problem_message == ph.MENSAJES[ph.SIN_PAPEL][1]
-    assert app.printer_problem_hint.startswith(ph.AVISO_REINTENTO)
+    conectado = {"ts": time.time(), "fase": "conectado",
+                 "sio": {"conectado": True}, "mqtt": {"estado": "conectado"}}
+    detener = threading.Event()
+    servicio = ServicioLocal(crear_controlador=lambda: types.SimpleNamespace(
+        estado=lambda: dict(conectado), start=detener.wait, stop_for_gui=detener.set))
+    servicio.iniciar()
 
-    health.reportar_ok("Ticketera")
-    App._check_printer_status(app, 0)
+    try:
+        health.reportar_falla("Ticketera", PrinterProblem(ph.SIN_PAPEL, "x"))
+        pantalla = estado_en_pantalla.resumir(servicio.leer_estado())
 
-    assert (app.printer_problem_title, app.printer_problem_message) == ("", "")
-    assert (app.status_level, app.status_message) == ("ok", "Listo para imprimir")
+        assert pantalla.nivel == "error"
+        assert pantalla.mensaje == "No está imprimiendo"
+        assert "Ticketera" in pantalla.problema_titulo
+        assert pantalla.problema_mensaje == ph.MENSAJES[ph.SIN_PAPEL][1]
+        assert pantalla.problema_aviso.startswith(ph.AVISO_REINTENTO)
+
+        health.reportar_ok("Ticketera")
+        pantalla = estado_en_pantalla.resumir(servicio.leer_estado())
+
+        assert (pantalla.problema_titulo, pantalla.problema_mensaje) == ("", "")
+        assert (pantalla.nivel, pantalla.mensaje) == ("ok", "Listo para imprimir")
+    finally:
+        servicio.detener()

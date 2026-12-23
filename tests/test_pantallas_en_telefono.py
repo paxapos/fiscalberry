@@ -67,8 +67,18 @@ def _con_contenido(pantalla):
 
 
 def _caja(w):
+    """La parte del elemento que se ve: lo que quedó deslizado fuera de una
+    zona deslizable no está en pantalla."""
+    from kivy.uix.scrollview import ScrollView
+
     x, y = w.to_window(w.x, w.y)
-    return x, y, x + w.width, y + w.height
+    x0, y0, x1, y1 = x, y, x + w.width, y + w.height
+    for zona in _ancestros(w):
+        if isinstance(zona, ScrollView):
+            zx, zy = zona.to_window(zona.x, zona.y)
+            x0, y0 = max(x0, zx), max(y0, zy)
+            x1, y1 = min(x1, zx + zona.width), min(y1, zy + zona.height)
+    return x0, y0, x1, y1
 
 
 def _nombre(w):
@@ -141,7 +151,6 @@ def test_vinculacion_mientras_registra_y_con_un_error(vinculacion, ancho, alto):
     """El peor caso: sin conexión, con el botón "Registrando..." y el aviso."""
     _, pantalla = vinculacion
     pantalla.registrando = True
-    pantalla.is_monitoring = True
     pantalla.linkError = ERROR_LARGO
 
     _acomodar(pantalla, ancho, alto)
@@ -155,7 +164,6 @@ def test_vinculacion_lista_para_escanear(vinculacion, ancho, alto):
 
     _, pantalla = vinculacion
     pantalla.registrando = False
-    pantalla.is_monitoring = True
     pantalla.qrCodeLink = os.path.join(os.path.dirname(main_screen.__file__),
                                        "assets", "fiscalberry.png")
 
@@ -194,8 +202,7 @@ def test_sin_logo_no_queda_un_rectangulo_blanco(vinculacion):
     """Una imagen sin archivo se dibuja como un bloque blanco."""
     from kivy.uix.image import Image
 
-    app, pantalla = vinculacion
-    app.logo_image = ""
+    _, pantalla = vinculacion
     _acomodar(pantalla, 360, 640)
 
     sin_archivo = [w for w in pantalla.walk()
@@ -249,23 +256,91 @@ def _ancestros(w):
 # Principal
 # ---------------------------------------------------------------------------
 
+# Lo más largo que puede decir cada conexión.
+CONEXIONES = [("conectado", "conectada", "ok"),
+              ("reintenta en 300 s", "esperando al servidor", "warn"),
+              ("sin servicio", "sin servicio", "error")]
+
+
 @pytest.mark.parametrize("ancho, alto", TELEFONOS + TABLETS)
-@pytest.mark.parametrize("conectado", [True, False])
-def test_en_la_principal_se_lee_que_canal_esta_conectado(pantalla_principal,  # noqa: F811
-                                                        ancho, alto, conectado):
+@pytest.mark.parametrize("servidor, impresion, nivel", CONEXIONES)
+def test_en_la_principal_se_lee_como_esta_cada_conexion(pantalla_principal,  # noqa: F811
+                                                       ancho, alto, servidor, impresion,
+                                                       nivel):
     """Dos "desconectado" sin nombre no le dicen nada a nadie."""
     from kivy.uix.label import Label
 
     app, pantalla = pantalla_principal
-    app.sioConnected = app.rabbitMqConnected = conectado
+    app.servidor_texto, app.impresion_texto = servidor, impresion
+    app.servidor_nivel = app.impresion_nivel = nivel
     app.service_toggle_available = False        # como en Android
     _acomodar(pantalla, ancho, alto)
 
-    canales = [w for w in pantalla.walk()
-               if isinstance(w, Label) and ("Socket.IO" in w.text or "RabbitMQ" in w.text)]
-    assert len(canales) == 2
-    assert _cortados(pantalla) == []
+    conexiones = [w.text for w in pantalla.walk() if isinstance(w, Label)
+                  and ("Servidor[" in w.text or "Cola de impresión" in w.text)]
+    assert len(conexiones) == 2
+    assert servidor in conexiones[0] + conexiones[1]
+    assert impresion in conexiones[0] + conexiones[1]
+    _revisar(pantalla)
+
+
+AVISO_LARGO = ("Este equipo tiene a Fiscalberry restringida y no la deja imprimir. "
+               "Tocá el botón, entrá a Batería y elegí «Sin restricciones».")
+
+
+def test_sin_aviso_de_android_no_queda_un_hueco_ni_un_boton_tocable(pantalla_principal):  # noqa: F811
+    from kivy.uix.button import Button
+
+    app, pantalla = pantalla_principal
+    app.salud_mensaje = app.salud_boton = ""
+    _acomodar(pantalla)
+
+    aviso = pantalla.ids.aviso_de_salud
+    assert aviso.height == 0 and aviso.opacity == 0
+    assert all(b.disabled for b in aviso.walk(restrict=True) if isinstance(b, Button))
+
+
+@pytest.mark.parametrize("ancho, alto", TELEFONOS + TABLETS)
+def test_el_aviso_de_android_se_ve_arriba_sin_deslizar(pantalla_principal,  # noqa: F811
+                                                      ancho, alto):
+    """Es lo que frena la impresión con la app cerrada: no puede quedar abajo."""
+    from kivy.uix.button import Button
+
+    app, pantalla = pantalla_principal
+    app.salud_mensaje, app.salud_boton = AVISO_LARGO, "Abrir ajustes"
+    app.status_level, app.status_message = "error", "El servicio de impresión no está corriendo"
+    app.status_detail = "Se vuelve a iniciar en 240 s."
+    app.service_toggle_available = False
+    _acomodar(pantalla, ancho, alto)
+
+    boton = next(w for w in pantalla.walk() if isinstance(w, Button)
+                 and w.text == "Abrir ajustes")
+    x0, abajo, x1, arriba = _caja(boton)
+    assert arriba - abajo >= 40, "se tiene que poder tocar con el dedo"
+    assert abajo >= alto / 2, "en la mitad de arriba de la pantalla"
+    assert not boton.disabled
+    _revisar(pantalla)
+
+
+def test_con_aviso_y_problema_de_impresora_en_un_telefono_chico_se_llega_a_los_botones(
+        pantalla_principal):  # noqa: F811
+    """Todo junto no entra en 320x480: se desliza, nada queda encimado."""
+    from kivy.uix.scrollview import ScrollView
+
+    app, pantalla = pantalla_principal
+    app.salud_mensaje, app.salud_boton = AVISO_LARGO, "Abrir ajustes"
+    app.status_level, app.status_message = "error", "No está imprimiendo"
+    app.printer_problem_title = "La impresora no responde"
+    app.printer_problem_message = "Fijate que esté prendida y con el cable puesto."
+    app.printer_problem_hint = "Impresora: Cocina · desde hace 3 min"
+    _acomodar(pantalla, 320, 480)
+
+    zona = next(w for w in pantalla.walk() if isinstance(w, ScrollView))
+    contenido = zona.children[0]
+    assert contenido.height > 480
+    assert all(contenido in _ancestros(w) for w in _con_contenido(pantalla))
     assert _encimados(pantalla) == []
+    assert _cortados(pantalla) == []
 
 
 # ---------------------------------------------------------------------------
