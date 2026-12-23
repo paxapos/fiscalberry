@@ -1,16 +1,16 @@
 # coding=utf-8
 """
-El servicio de Android cuando lo levanta el sistema y no la app.
+El servicio de Android en un equipo sin vincular, y lo que hace al arrancar.
 
 La variante de Google Play vuelve a iniciar el servicio de impresión al prender
 el equipo y después de una actualización (BootReceiver.java). Si el equipo
-nunca se vinculó a un comercio no hay nada que imprimir: sin este corte el
-servicio quedaba para siempre "esperando la vinculación", con su notificación
-fija y la CPU y el WiFi retenidos — en el teléfono de alguien que instaló la
-app, la abrió una vez y no la usó.
+nunca se vinculó no hay nada que imprimir: sin este corte el servicio quedaba
+para siempre "esperando la vinculación", con su notificación fija y la CPU y el
+WiFi retenidos, en el teléfono de alguien que instaló la app, la abrió una vez
+y no la usó.
 
-Y aun cuando la app lo inicia sin vincular, mientras espera no tiene por qué
-retener la CPU ni el WiFi: recién hacen falta cuando hay conexiones abiertas.
+Lo mismo vale lo inicie quien lo inicie: sin vincular, el servicio se detiene.
+La pantalla lo inicia cuando el equipo queda vinculado.
 """
 
 import pytest
@@ -30,6 +30,17 @@ class _Config:
         return self._respuestas[0]
 
 
+class _Seguimiento:
+    def __init__(self, pasos):
+        self._pasos = pasos
+
+    def iniciar(self):
+        self._pasos.append("seguimiento")
+
+    def detener(self):
+        self._pasos.append("fin del seguimiento")
+
+
 @pytest.fixture
 def servicio(monkeypatch):
     """El servicio con Android, la configuración y las conexiones de mentira."""
@@ -40,6 +51,9 @@ def servicio(monkeypatch):
         def __init__(self):
             pasos.append("controlador")
 
+        def agregar_al_estado(self, clave, proveedor):
+            pasos.append("estado:" + clave)
+
         def start(self):
             pasos.append("servicios")
             raise KeyboardInterrupt()   # corta el "para siempre" del servicio
@@ -47,23 +61,24 @@ def servicio(monkeypatch):
         def _stop_services_only(self):
             pasos.append("detener")
 
+        def consumir_reinicio_solicitado(self):
+            return False
+
         @staticmethod
         def reset_singleton():
             pass
 
-    def dormir(segundos):
-        pasos.append("espera")
-        if pasos.count("espera") > 50:
-            raise AssertionError("el servicio se quedó esperando para siempre")
-
     monkeypatch.setattr(service, "Configberry", lambda: _Config(estado["adoptado"]))
     monkeypatch.setattr(service, "ServiceController", Controlador)
-    monkeypatch.setattr(service, "sleep", dormir)
-    monkeypatch.setattr(service, "show_foreground_notification",
-                        lambda: pasos.append("notificacion"))
-    monkeypatch.setattr(service, "acquire_wakelock", lambda: pasos.append("cpu") or True)
-    monkeypatch.setattr(service, "acquire_wifi_lock", lambda: pasos.append("wifi") or True)
-    monkeypatch.setattr(service, "release_hardware_locks", lambda: pasos.append("soltar"))
+    monkeypatch.setattr(service, "Seguimiento", lambda *a, **k: _Seguimiento(pasos))
+    monkeypatch.setattr(service, "crear_notificacion", lambda api: None)
+    monkeypatch.setattr(service, "informar_caida_anterior", lambda: None)
+    monkeypatch.setattr(service.salud, "leer_salud", lambda: {
+        "sin_restriccion_de_bateria": None, "segundo_plano_restringido": None,
+        "notificaciones": None, "arranque_rechazado": None})
+    monkeypatch.setattr(service, "retener_cpu", lambda: pasos.append("cpu") or True)
+    monkeypatch.setattr(service, "retener_wifi", lambda: pasos.append("wifi") or True)
+    monkeypatch.setattr(service, "soltar_cpu_y_wifi", lambda: pasos.append("soltar"))
     monkeypatch.setattr(service, "detener_servicio", lambda: pasos.append("detenido"))
     monkeypatch.delenv("PYTHON_SERVICE_ARGUMENT", raising=False)
     return estado
@@ -97,10 +112,8 @@ def test_sin_vincular_le_avisa_a_android_que_termino(servicio, monkeypatch):
     assert "detenido" in servicio["pasos"]
 
 
-@pytest.mark.parametrize("adoptado", [[True], [False, True]])
-def test_cuando_hay_que_imprimir_el_servicio_no_se_detiene_solo(servicio, monkeypatch,
-                                                              adoptado):
-    servicio["adoptado"] = adoptado
+def test_cuando_hay_que_imprimir_el_servicio_no_se_detiene_solo(servicio):
+    servicio["adoptado"] = [True]
 
     service.run_service_logic()
 
@@ -116,11 +129,7 @@ def test_detener_el_servicio_es_un_stopself(monkeypatch):
         def stopSelf(self):
             llamadas.append("stopSelf")
 
-    class PythonService:
-        mService = Servicio()
-
-    monkeypatch.setattr(service, "ANDROID_AVAILABLE", True)
-    monkeypatch.setattr(service, "PythonService", PythonService, raising=False)
+    monkeypatch.setattr(service, "_servicio", lambda: Servicio())
 
     service.detener_servicio()
 
@@ -145,26 +154,62 @@ def test_al_prender_el_equipo_ya_vinculado_arranca_la_impresion(servicio, monkey
     assert pasos.index("wifi") < pasos.index("servicios")
 
 
-def test_iniciado_por_la_app_sin_vincular_espera_la_vinculacion(servicio):
-    """Como siempre: la app lo inicia y el servicio espera a que se vincule."""
-    servicio["adoptado"] = [False, False, True]
+def test_iniciado_por_la_app_sin_vincular_tampoco_se_queda(servicio):
+    """Antes esperaba la vinculación para siempre, con la notificación fija.
+    La pantalla solo lo inicia con el equipo vinculado, y lo inicia de nuevo
+    apenas se vincula."""
+    servicio["adoptado"] = [False]
 
     service.run_service_logic()
 
     pasos = servicio["pasos"]
-    assert pasos.count("espera") == 2
-    assert "servicios" in pasos
+    assert "controlador" not in pasos
+    assert "cpu" not in pasos and "wifi" not in pasos
+    assert pasos[-1] == "detenido"
 
 
-def test_mientras_espera_la_vinculacion_no_retiene_la_cpu_ni_el_wifi(servicio):
-    servicio["adoptado"] = [False, False, True]
+def test_avisarle_a_android_es_lo_ultimo_que_hace(servicio):
+    """python-for-android mata el proceso apenas Android destruye el servicio:
+    lo que quede por hacer después del stopSelf puede no llegar a hacerse."""
+    servicio["adoptado"] = [False]
 
     service.run_service_logic()
 
     pasos = servicio["pasos"]
-    ultima_espera = len(pasos) - 1 - pasos[::-1].index("espera")
-    assert pasos.index("cpu") > ultima_espera
-    assert pasos.index("wifi") > ultima_espera
+    assert pasos.index("soltar") < pasos.index("detenido")
+    assert pasos[-1] == "detenido"
+
+
+def test_un_error_al_arrancar_no_es_una_desvinculacion(servicio, monkeypatch):
+    """Si el proceso termina por un error Android lo vuelve a levantar (es
+    "sticky"); con un stopSelf quedaría detenido hasta que alguien abra la app."""
+    def config_rota():
+        raise RuntimeError("config.ini ilegible")
+
+    monkeypatch.setattr(service, "Configberry", config_rota)
+
+    service.run_service_logic()
+
+    assert "detenido" not in servicio["pasos"]
+    assert "soltar" in servicio["pasos"]
+
+
+def test_la_salud_de_android_se_publica_en_el_estado_del_servicio(servicio):
+    servicio["adoptado"] = [True]
+
+    service.run_service_logic()
+
+    assert "estado:salud" in servicio["pasos"]
+
+
+def test_el_seguimiento_acompana_a_los_servicios_y_termina_con_ellos(servicio):
+    servicio["adoptado"] = [True]
+
+    service.run_service_logic()
+
+    pasos = servicio["pasos"]
+    assert pasos.index("seguimiento") < pasos.index("servicios")
+    assert pasos.index("servicios") < pasos.index("fin del seguimiento")
 
 
 def test_al_terminar_siempre_suelta_la_cpu_y_el_wifi(servicio):
@@ -172,7 +217,8 @@ def test_al_terminar_siempre_suelta_la_cpu_y_el_wifi(servicio):
 
     service.run_service_logic()
 
-    assert servicio["pasos"][-1] == "soltar"
+    assert "soltar" in servicio["pasos"]
+    assert servicio["pasos"].index("soltar") > servicio["pasos"].index("detener")
 
 
 def test_el_arranque_del_sistema_usa_la_misma_palabra_que_el_servicio():

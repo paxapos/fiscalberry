@@ -1,0 +1,324 @@
+# coding=utf-8
+"""
+El bucle del servicio de Android: mientras el equipo esté vinculado, los
+servicios (Socket.IO, MQTT, spooler) se vuelven a armar cada vez que terminan.
+
+Tres formas de terminar, tres tratos distintos:
+
+- Pidieron reiniciarlos (el comando remoto `restart`): arrancan de nuevo
+  enseguida. Antes el pedido se pagaba como un error, con su espera, y cada
+  reinicio remoto la duplicaba.
+- Un error: se espera lo que diga `Reintentos`, la misma regla de las
+  conexiones (de 1 a 30 s). Antes la espera llegaba a 5 minutos.
+- El equipo se desvinculó: el servicio suelta la CPU y el WiFi y se detiene.
+  Antes seguía para siempre, con la notificación fija, sin nada que imprimir.
+"""
+
+import logging
+
+import pytest
+
+from fiscalberry.android.app import service
+
+
+class _Config:
+    def __init__(self):
+        self.vinculado = True
+
+    def is_comercio_adoptado(self):
+        return self.vinculado
+
+
+class _Salud:
+    ultima = None
+
+    def leer(self):
+        return {}
+
+
+class _Corte(BaseException):
+    """Corta el "para siempre" del bucle cuando el libreto se termina."""
+
+
+@pytest.fixture
+def bucle(monkeypatch):
+    """`libreto` dice cómo termina cada corrida de los servicios:
+    'error', 'reinicio', 'solos' o 'desvinculan'."""
+    equipo = type("Equipo", (), {})()
+    equipo.config = _Config()
+    equipo.libreto = []
+    equipo.pasos = []
+    equipo.proveedores = []
+    equipo.error = RuntimeError("sio_host no configurado en config.ini")
+
+    class Controlador:
+        def __init__(self):
+            if not equipo.libreto:
+                raise _Corte()
+            self.final = equipo.libreto.pop(0)
+            equipo.pasos.append("armar")
+            if self.final == "no arma":
+                raise equipo.error
+
+        def agregar_al_estado(self, clave, proveedor):
+            equipo.proveedores.append((clave, proveedor))
+
+        def start(self):
+            equipo.pasos.append("servicios")
+            if self.final == "error":
+                raise equipo.error
+            if self.final == "desvinculan":
+                equipo.config.vinculado = False
+
+        def _stop_services_only(self):
+            equipo.pasos.append("detener")
+
+        def consumir_reinicio_solicitado(self):
+            return self.final in ("reinicio", "desvinculan")
+
+        @staticmethod
+        def reset_singleton():
+            equipo.pasos.append("limpiar")
+
+    class Reintentos:
+        def __init__(self):
+            equipo.pasos.append("reintentos nuevos")
+
+        def esperar(self, parar):
+            assert not parar.is_set()
+            equipo.pasos.append("espera")
+            return False
+
+        def reiniciar(self):
+            equipo.pasos.append("espera desde abajo")
+
+    monkeypatch.setattr(service, "ServiceController", Controlador)
+    monkeypatch.setattr(service, "Reintentos", Reintentos)
+    monkeypatch.setattr(service, "service_controller", None)
+    equipo.salud = _Salud()
+
+    def correr():
+        try:
+            service.mantener_servicios(equipo.config, equipo.salud)
+        except _Corte:
+            return "seguía"
+        return "terminó"
+
+    equipo.correr = correr
+    return equipo
+
+
+def test_un_reinicio_pedido_arranca_de_nuevo_sin_esperar(bucle):
+    bucle.libreto = ["reinicio", "reinicio"]
+
+    assert bucle.correr() == "seguía"
+
+    assert "espera" not in bucle.pasos
+    assert bucle.pasos.count("servicios") == 2
+
+
+def test_un_error_espera_lo_que_digan_los_reintentos(bucle):
+    bucle.libreto = ["error", "error", "error"]
+
+    bucle.correr()
+
+    assert bucle.pasos.count("espera") == 3
+    assert bucle.pasos.count("reintentos nuevos") == 1, "la misma escala para todo el bucle"
+
+
+def test_la_espera_va_despues_de_detener_y_antes_de_volver_a_armar(bucle):
+    bucle.libreto = ["error", "error"]
+
+    bucle.correr()
+
+    assert bucle.pasos[:11] == ["reintentos nuevos",
+                                "armar", "servicios", "detener", "limpiar", "espera",
+                                "armar", "servicios", "detener", "limpiar", "espera"]
+
+
+def test_ningun_error_lo_hace_salir(bucle):
+    """Un servicio que termina deja la notificación a la vista y nada
+    imprimiendo detrás."""
+    bucle.libreto = ["error"] * 40
+
+    assert bucle.correr() == "seguía"
+
+    assert bucle.pasos.count("servicios") == 40
+
+
+def test_si_el_controlador_ni_siquiera_se_puede_armar_tambien_reintenta(bucle):
+    bucle.libreto = ["no arma", "no arma", "error"]
+
+    assert bucle.correr() == "seguía"
+
+    assert bucle.pasos.count("espera") == 3
+    assert bucle.pasos[1:4] == ["armar", "limpiar", "espera"]
+
+
+def test_si_los_servicios_terminan_solos_se_trata_como_un_error(bucle):
+    bucle.libreto = ["solos", "solos"]
+
+    assert bucle.correr() == "seguía"
+
+    assert bucle.pasos.count("espera") == 2
+
+
+def test_siempre_se_frenan_los_hilos_antes_de_limpiar_para_la_proxima(bucle):
+    """Al revés quedan dos consumers MQTT con el mismo client id."""
+    bucle.libreto = ["error", "reinicio", "solos"]
+
+    bucle.correr()
+
+    detenciones = [i for i, paso in enumerate(bucle.pasos) if paso == "detener"]
+    assert len(detenciones) == 3
+    assert all(bucle.pasos[i + 1] == "limpiar" for i in detenciones)
+
+
+def test_despues_de_una_corrida_larga_la_espera_vuelve_a_empezar_de_abajo(bucle, monkeypatch):
+    monkeypatch.setattr(service, "CORRIDA_ESTABLE_SEGUNDOS", 0)
+    bucle.libreto = ["error"]
+
+    bucle.correr()
+
+    assert bucle.pasos.index("espera desde abajo") < bucle.pasos.index("espera")
+
+
+def test_una_corrida_que_fallo_enseguida_no_baja_la_espera(bucle):
+    bucle.libreto = ["error", "error"]
+
+    bucle.correr()
+
+    assert "espera desde abajo" not in bucle.pasos
+
+
+def test_cuando_el_equipo_se_desvincula_el_bucle_termina(bucle):
+    bucle.libreto = ["desvinculan", "error"]
+
+    assert bucle.correr() == "terminó"
+
+    assert bucle.pasos.count("servicios") == 1
+    assert "espera" not in bucle.pasos
+
+
+def test_sin_vincular_no_arma_nada(bucle):
+    bucle.config.vinculado = False
+    bucle.libreto = ["error"]
+
+    assert bucle.correr() == "terminó"
+
+    assert "armar" not in bucle.pasos
+
+
+def test_cada_controlador_nuevo_publica_la_salud(bucle):
+    """reset_singleton() deja al controlador sin sus datos agregados."""
+    bucle.libreto = ["reinicio", "reinicio"]
+
+    bucle.correr()
+
+    assert bucle.proveedores == [("salud", bucle.salud.leer)] * 2
+
+
+def test_el_mismo_error_repetido_no_llena_el_log(bucle, caplog):
+    bucle.libreto = ["error"] * 25
+    caplog.set_level(logging.ERROR, logger="AndroidService")
+
+    bucle.correr()
+
+    errores = [r for r in caplog.records if r.name == "AndroidService"]
+    con_traza = [r for r in errores if r.exc_info]
+    assert len(con_traza) == 1, "la traza completa, una sola vez"
+    assert len(errores) == 3, "y después una línea cada 10 intentos"
+    assert "25" not in errores[-1].getMessage() and "20 intentos" in errores[-1].getMessage()
+
+
+def test_un_error_distinto_vuelve_a_dejar_su_traza(bucle, caplog):
+    bucle.libreto = ["error", "error", "solos"]
+    caplog.set_level(logging.ERROR, logger="AndroidService")
+
+    bucle.correr()
+
+    mensajes = [r.getMessage() for r in caplog.records if r.name == "AndroidService"]
+    assert len(mensajes) == 2
+    assert "sio_host no configurado" in mensajes[0]
+    assert "sin que nadie lo pidiera" in mensajes[1]
+
+
+# ---------------------------------------------------------------------------
+# La desvinculación, vista desde el hilo de seguimiento
+# ---------------------------------------------------------------------------
+
+def test_al_desvincularse_se_cortan_los_servicios_que_estan_corriendo(monkeypatch):
+    pedidos = []
+
+    class Controlador:
+        def solicitar_reinicio(self, motivo):
+            pedidos.append(motivo)
+
+    monkeypatch.setattr(service, "service_controller", Controlador())
+
+    service._detener_los_servicios_por_desvinculacion()
+
+    assert pedidos == ["el equipo se desvinculó"]
+
+
+def test_al_desvincularse_sin_servicios_corriendo_no_hay_nada_que_cortar(monkeypatch):
+    """Entre un intento y el siguiente: el bucle lo ve solo al volver a empezar."""
+    monkeypatch.setattr(service, "service_controller", None)
+
+    service._detener_los_servicios_por_desvinculacion()
+
+
+def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(monkeypatch):
+    """Con el hilo de seguimiento de verdad: los servicios están corriendo,
+    llega la desvinculación, y el servicio termina solo."""
+    import threading
+
+    pasos = []
+    config = _Config()
+
+    class Controlador:
+        _cortar = threading.Event()
+        _reinicio = False
+
+        def agregar_al_estado(self, clave, proveedor):
+            pass
+
+        def start(self):
+            pasos.append("servicios")
+            config.vinculado = False            # el servidor desvincula el equipo
+            assert self._cortar.wait(timeout=5), "nadie cortó los servicios"
+
+        def solicitar_reinicio(self, motivo):
+            pasos.append("corte: " + motivo)
+            Controlador._reinicio = True
+            self._cortar.set()
+
+        def _stop_services_only(self):
+            pasos.append("detener")
+
+        def consumir_reinicio_solicitado(self):
+            pedido, Controlador._reinicio = Controlador._reinicio, False
+            return pedido
+
+        @staticmethod
+        def reset_singleton():
+            pass
+
+    monkeypatch.setattr(service, "Configberry", lambda: config)
+    monkeypatch.setattr(service, "ServiceController", Controlador)
+    monkeypatch.setattr(service.Seguimiento, "CADA_SEGUNDOS", 0.01)
+    monkeypatch.setattr(service.Seguimiento, "VINCULACION_CADA_SEGUNDOS", 0)
+    monkeypatch.setattr(service, "crear_notificacion", lambda api: None)
+    monkeypatch.setattr(service, "informar_caida_anterior", lambda: None)
+    monkeypatch.setattr(service.salud, "leer_salud", lambda: {})
+    monkeypatch.setattr(service, "retener_cpu", lambda: pasos.append("cpu"))
+    monkeypatch.setattr(service, "retener_wifi", lambda: pasos.append("wifi"))
+    monkeypatch.setattr(service, "soltar_cpu_y_wifi", lambda: pasos.append("soltar"))
+    monkeypatch.setattr(service, "detener_servicio", lambda: pasos.append("stopSelf"))
+    monkeypatch.setattr(service, "service_controller", None)
+
+    service.run_service_logic()
+
+    assert pasos == ["cpu", "wifi", "servicios", "corte: el equipo se desvinculó",
+                     "detener", "soltar", "stopSelf"]
+    assert not [h for h in threading.enumerate() if h.name == "seguimiento-del-servicio"]
