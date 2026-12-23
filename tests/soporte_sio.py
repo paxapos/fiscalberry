@@ -2,11 +2,14 @@
 """
 Doble de `socketio.Client` para probar las conexiones de Socket.IO sin red.
 
-Copia lo que hace la librería de verdad cuando se crea con `reconnection=False`,
-que es como la usa Fiscalberry:
+Copia lo que hace la librería de verdad cuando se crea con `reconnection=False`
+y se conecta con `wait=False`, que es como la usa Fiscalberry:
 
-- `connect()` puede fallar o tardar; mientras tanto ya pueden llegar eventos
-  (el servidor manda `start_rabbit` antes de confirmar el namespace).
+- `connect()` puede fallar o tardar, y nadie lo puede interrumpir. Vuelve
+  cuando el transporte quedó abierto; la confirmación del namespace llega
+  aparte, por el evento `connect`, y el rechazo por `connect_error`.
+- Mientras tanto ya pueden llegar eventos (el servidor manda `start_rabbit`
+  antes de confirmar el namespace).
 - Cuando la conexión se corta, avisa por el evento `disconnect` y `wait()`
   retorna. No reconecta por su cuenta.
 - `disconnect()` puede quedarse colgado: contra una red muerta la librería tarda
@@ -33,6 +36,9 @@ class ClienteFalso:
     # entregar eventos, como haría el servidor durante el saludo.
     al_conectar = None
     transporte = "websocket"
+    # En False el servidor no confirma el namespace hasta que el test llame a
+    # `confirmar_namespace()`.
+    confirma_el_namespace = True
     # Si es un Event, disconnect() no vuelve hasta que se active (red muerta).
     desconexion_colgada = None
 
@@ -41,6 +47,7 @@ class ClienteFalso:
         cls.creados = []
         cls.al_conectar = None
         cls.transporte = "websocket"
+        cls.confirma_el_namespace = True
         cls.desconexion_colgada = None
 
     def __init__(self, **opciones):
@@ -67,6 +74,8 @@ class ClienteFalso:
         if gancho is not None:
             gancho(self)
         self.connected = True
+        if ClienteFalso.confirma_el_namespace:
+            self.confirmar_namespace()
 
     def transport(self):
         return ClienteFalso.transporte
@@ -85,6 +94,12 @@ class ClienteFalso:
         self._termino.set()
 
     # --- lo que hace el otro extremo ---------------------------------------
+
+    def confirmar_namespace(self):
+        self._avisar("connect")
+
+    def rechazar_namespace(self, motivo):
+        self._avisar("connect_error", motivo)
 
     def cortar(self, motivo="transport error"):
         """La conexión se cayó: el servidor cerró o la red dejó de responder."""

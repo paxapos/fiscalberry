@@ -1,4 +1,3 @@
-import queue
 import threading
 import time
 
@@ -10,7 +9,7 @@ from fiscalberry.common.rabbitmq.process_handler import RabbitMQProcessHandler
 
 logger = getLogger("SocketIO")
 
-# Tope para esperar a una configuración de MQTT en curso antes de detenerlo
+# Tope para esperar a lo que se esté haciendo con MQTT antes de detenerlo
 # (`configurar` promete volver en unos 6 segundos).
 ESPERA_DE_CONFIGURACION_MQTT = 8
 
@@ -63,7 +62,6 @@ class FiscalberrySio:
         self.uuid = uuid
         self.namespaces = namespaces
         self.config = Configberry()
-        self.message_queue = queue.Queue()
         self.rabbit_handler = RabbitMQProcessHandler()
 
         self._detenido = threading.Event()
@@ -77,9 +75,12 @@ class FiscalberrySio:
         self._caida_desde = None
         self._con_start_rabbit = None
 
-        # start_rabbit: se aplican de a uno y, si llegan varios juntos, el que
-        # espera es siempre el más nuevo.
+        # Lo que el servidor manda hacer con MQTT (`start_rabbit` lo configura,
+        # `adopt` lo detiene) se aplica de a una cosa por vez, en el orden en
+        # que llegó. Si llegan varios `start_rabbit` juntos, el que espera es
+        # siempre el más nuevo.
         self._rabbit_lock = threading.Lock()
+        self._desvincular_pendiente = False
         self._config_pendiente = None
         self._hilo_rabbit = None
 
@@ -164,9 +165,9 @@ class FiscalberrySio:
         if conexion is not None:
             conexion.cerrar("se detiene el servicio")
 
-        # Primero termina la configuración de MQTT que estuviera en curso: si
-        # MQTT se detuviera antes, esa configuración lo volvería a levantar.
-        self._esperar_configuracion_mqtt()
+        # Primero termina lo que se estuviera haciendo con MQTT: si se
+        # detuviera antes, una configuración en curso lo volvería a levantar.
+        self._esperar_al_hilo_de_mqtt()
         try:
             self.rabbit_handler.stop()
         except Exception as e:
@@ -233,17 +234,8 @@ class FiscalberrySio:
             logger.info("Recibido evento start_sio")
 
         @cliente.event(namespace=ns)
-        def adopt(data):
-            """El servidor desvinculó el equipo: se olvida la vinculación."""
-            if self._ya_no_se_atiende(conexion):
-                return
-            logger.info("Evento adopt recibido")
-            try:
-                self.rabbit_handler.stop()
-                self.config.delete_section("Paxaprinter")
-                logger.debug("Adopt: RabbitMQ detenido, config limpiada")
-            except Exception as e:
-                logger.error(f"Error en adopt: {e}")
+        def adopt(*datos):
+            self._al_adopt(conexion)
 
         @cliente.event(namespace=ns)
         def command(cfg: dict):
@@ -296,32 +288,67 @@ class FiscalberrySio:
         logger.info("Configuración del broker recibida (start_rabbit)")
         with self._rabbit_lock:
             self._config_pendiente = cfg
-            if self._hilo_rabbit is not None:
-                return
-            # En un hilo aparte: configurar MQTT puede tardar varios segundos y
-            # el hilo del evento tiene que quedar libre.
-            self._hilo_rabbit = threading.Thread(
-                target=self._configurar_mqtt, daemon=True, name="mqtt-config")
-            self._hilo_rabbit.start()
+            self._atender_mqtt_en_su_hilo()
 
-    def _configurar_mqtt(self):
+    def _al_adopt(self, conexion):
+        """El servidor desvinculó el equipo: se olvida la vinculación."""
+        if self._ya_no_se_atiende(conexion):
+            logger.debug("adopt ignorado: llegó por una conexión que ya se cerró")
+            return
+        logger.info("El servidor desvinculó el equipo (adopt)")
+        with self._rabbit_lock:
+            self._desvincular_pendiente = True
+            # La configuración que estaba esperando era de la vinculación que
+            # se acaba de terminar.
+            self._config_pendiente = None
+            self._atender_mqtt_en_su_hilo()
+
+    def _atender_mqtt_en_su_hilo(self):
+        # Con `_rabbit_lock` tomado. En un hilo aparte: configurar o detener
+        # MQTT puede tardar varios segundos y el hilo del evento tiene que
+        # quedar libre.
+        if self._hilo_rabbit is not None:
+            return
+        self._hilo_rabbit = threading.Thread(
+            target=self._atender_mqtt, daemon=True, name="mqtt-config")
+        self._hilo_rabbit.start()
+
+    def _atender_mqtt(self):
         while True:
             with self._rabbit_lock:
+                desvincular, self._desvincular_pendiente = self._desvincular_pendiente, False
                 cfg, self._config_pendiente = self._config_pendiente, None
-                if cfg is None or self._detenido.is_set():
+                if self._detenido.is_set():
+                    # Detenido no se levanta MQTT. Desvincular sí: es un dato
+                    # del servidor que no puede perderse.
+                    cfg = None
+                if not desvincular and cfg is None:
                     self._hilo_rabbit = None
                     return
-            try:
-                self.rabbit_handler.configurar(cfg, self.message_queue)
-            except Exception as e:
-                logger.error(f"Error configurando MQTT: {e}", exc_info=True)
+            # Si están las dos, la configuración llegó después del `adopt`
+            # (que descarta la que hubiera antes).
+            if desvincular:
+                self._desvincular()
+            if cfg is not None:
+                try:
+                    self.rabbit_handler.configurar(cfg)
+                except Exception as e:
+                    logger.error(f"Error configurando MQTT: {e}", exc_info=True)
 
-    def _esperar_configuracion_mqtt(self):
+    def _desvincular(self):
+        try:
+            self.rabbit_handler.stop()
+            self.config.delete_section("Paxaprinter")
+            logger.debug("Adopt: MQTT detenido y vinculación borrada")
+        except Exception as e:
+            logger.error(f"Error en adopt: {e}", exc_info=True)
+
+    def _esperar_al_hilo_de_mqtt(self):
         hilo = self._hilo_rabbit
         if hilo is None or not hilo.is_alive() or hilo is threading.current_thread():
             return
         hilo.join(ESPERA_DE_CONFIGURACION_MQTT)
         if hilo.is_alive():
             logger.warning(
-                f"La configuración de MQTT en curso no terminó en "
+                f"Lo que se estaba haciendo con MQTT no terminó en "
                 f"{ESPERA_DE_CONFIGURACION_MQTT}s; se detiene MQTT igual")

@@ -23,20 +23,39 @@ es igual al primero.
 
 ## Una conexión
 
-- Cada intento crea un cliente nuevo y espera hasta **15 s** la confirmación
-  del namespace `/paxaprinter` (`ESPERA_DEL_NAMESPACE`).
-- Los pedidos HTTP del cliente (el handshake y el modo *polling*) tienen un
-  tope de **10 s** (`ESPERA_DE_PEDIDOS`).
+- Cada intento crea un cliente nuevo. El saludo tiene dos partes, cada una con
+  su tope:
+  - Abrir el transporte: resolver el nombre, el pedido HTTP, abrir el
+    websocket y probarlo. Cada pedido tiene un tope de **10 s**
+    (`ESPERA_DE_PEDIDOS`) y el conjunto, de **30 s** (`ESPERA_DEL_SALUDO`).
+    Si vence queda `el servidor no respondió al saludo en 30 s`.
+  - La confirmación del namespace `/paxaprinter`: hasta **15 s**
+    (`ESPERA_DEL_NAMESPACE`). Si vence queda
+    `el servidor no confirmó la conexión en 15 s`.
+- Ninguna de esas esperas depende de que la librería devuelva el control. Su
+  `connect()` no se puede interrumpir y, cuando el namespace no se confirma,
+  despide al servidor sin tope de tiempo (se midieron de 20 a 47 s). Por eso
+  corre en un hilo aparte (`sio-saludo`) y la confirmación del namespace la
+  espera `ConexionSio`. Si piden cerrar en medio del saludo, o vence su tope,
+  ese hilo queda solo: cuando la librería vuelve, cierra lo que haya abierto.
 - Al conectar se deja en el log por qué transporte quedó:
   `Socket.IO conectado por websocket` o `... por polling`. *Polling* funciona,
   pero es más lento y gasta más; si un equipo queda siempre en *polling*, hay
   algo en el medio (proxy, certificados) que no deja subir a websocket.
-- Cerrar una conexión nunca bloquea a quien lo pide. El saludo de despedida al
-  servidor se intenta en un hilo aparte durante **3 s** como mucho
-  (`ESPERA_DE_CIERRE`): con la red caída, la librería puede tardar más de 40 s
-  en devolver el control.
-- Nunca hay dos conexiones del servicio a la vez: mientras una se está
-  cerrando, `start()` devuelve su hilo en lugar de abrir otra.
+- Cerrar una conexión nunca bloquea a quien lo pide, en ningún momento del
+  intento. La despedida al servidor se intenta en un hilo aparte durante
+  **3 s** como mucho (`ESPERA_DE_CIERRE`): con la red caída, la librería puede
+  tardar más de 40 s en devolver el control. Si el servidor no contesta en ese
+  plazo, se corta el socket del websocket por debajo y los hilos de la librería
+  terminan enseguida. Por *polling* no hay un socket que cortar: esos hilos
+  salen solos cuando vence su pedido (hasta 30 s), sin frenar a nadie.
+- El servicio no abre un intento mientras el anterior no terminó: `start()`
+  devuelve el hilo en curso. Como cerrar tarda 3 s como mucho, eso es lo más
+  que puede demorar el intento siguiente.
+- El websocket se abre con keepalive de TCP (primer sondeo a los 10 s sin
+  tráfico, después cada 5 s, 3 sondeos) y un tope de 20 s para datos sin acuse
+  (`TCP_USER_TIMEOUT`). Sirve para el enlace que muere sin avisar; ver "Cuando
+  cambia la red". Las opciones que el sistema no acepta se dejan afuera.
 
 ## Reintentos
 
@@ -57,10 +76,29 @@ El bucle de `start()` da una vuelta por segundo y le pregunta al monitor de red
 
 | Novedad | Socket.IO | MQTT |
 | ------- | --------- | ---- |
+| Se quedó sin red | Cierra la conexión (o el intento en curso). Los reintentos siguen con su pausa normal. | `reconectar()` |
 | Volvió la red | Corta la pausa en curso y reintenta ya. | `adelantar_reintento()` |
 | Cambió la red (otra wifi, de wifi a datos) | Cierra la conexión y arma una nueva: el socket de la red anterior está muerto aunque parezca abierto. | `reconectar()` |
 
-Cuando el equipo se queda sin red, queda una línea en el log.
+"Se quedó sin red" es que Android no informa ninguna red activa
+(`hay_red()` pasa a `False`); queda una línea en el log. Sin cerrar las
+conexiones, el estado decía `conectado` con `red: false` hasta que vencía el
+ping del servidor (se midieron 43 s).
+
+### Lo que el sistema no avisa
+
+Si la red sigue asociada pero dejó de pasar tráfico (el router perdió la
+salida, un equipo intermedio descarta los paquetes) Android no informa nada.
+Ahí Socket.IO se entera solo:
+
+- Por websocket, con el keepalive de TCP: entre **20 y 25 s** desde el último
+  paquete que llegó (medido descartando todo el tráfico del puerto con
+  `iptables`: 17 s, contra 42 s sin estas opciones).
+- Por *polling*, o si el sistema no acepta las opciones de socket: cuando
+  vence el pedido en curso o el ping del servidor, hasta **45 s** con sus
+  valores por defecto (`pingInterval` 25 s + `pingTimeout` 20 s).
+
+Durante ese rato el estado dice `conectado`. Es el peor caso que queda.
 
 ## Cuándo se recicla Socket.IO
 
@@ -70,9 +108,15 @@ Socket.IO que anda para volver a conectarlo:
 
 1. **El broker rechazó las credenciales** (`necesita_credenciales()` de MQTT).
    Hacen falta unas nuevas.
-2. **Pasaron 30 s conectado y el servidor no mandó `start_rabbit`** por esa
-   conexión (`SEGUNDOS_SIN_START_RABBIT`). Solo en un equipo vinculado: a uno
-   sin vincular el servidor no se lo manda.
+2. **Pasaron 30 s con MQTT sin conectar y sin que el servidor mande
+   `start_rabbit`** por esa conexión (`SEGUNDOS_SIN_START_RABBIT`). Solo en un
+   equipo vinculado: a uno sin vincular el servidor no se lo manda. Los 30 s
+   corren desde lo último que haya pasado: que conectó Socket.IO, que
+   vincularon el equipo o que se cayó MQTT.
+
+Con MQTT conectado no falta nada, y Socket.IO no se recicla aunque el servidor
+no haya mandado `start_rabbit` por esa conexión: MQTT sigue con la
+configuración que ya tenía.
 
 Cada caso tiene su propio espaciado: 30 s entre los dos primeros reciclados,
 después 60, 120, 240 y de ahí en más cada 300 s (5 minutos), sin tope de
@@ -83,15 +127,26 @@ Que MQTT esté caído por cualquier otro motivo (broker reiniciando, sin ruta)
 **no** recicla Socket.IO: MQTT reintenta solo con las credenciales que ya
 tiene.
 
-## `start_rabbit`
+## `start_rabbit` y `adopt`
 
-- Se aplica fuera del hilo de Socket.IO (hilo `mqtt-config`), llamando a
-  `rabbit_handler.configurar(data, cola)`.
-- De a uno. Si llegan varios mientras se aplica uno, al terminar se aplica solo
-  el más nuevo.
-- Se ignora si llega por una conexión que ya se cerró o después de pedir la
-  detención. Al detener, primero se espera a la configuración en curso y
-  después se detiene MQTT, así no vuelve a levantarse.
+Son los dos mensajes del servidor que tocan MQTT: `start_rabbit` lo configura
+y `adopt` (desvincularon el equipo) lo detiene y borra `[Paxaprinter]` del
+`config.ini`.
+
+- Los dos se aplican fuera del hilo de Socket.IO, en un mismo hilo
+  (`mqtt-config`) y de a uno, en el orden en que llegaron. `start_rabbit` llama
+  a `rabbit_handler.configurar(data)`.
+- Si llegan varios `start_rabbit` mientras se aplica uno, al terminar se aplica
+  solo el más nuevo.
+- Un `adopt` espera a la configuración que esté en curso y descarta la que
+  estuviera esperando: si no, esa configuración dejaba MQTT conectado al tenant
+  del que acababan de desvincular el equipo. Un `start_rabbit` que llega
+  después del `adopt` se aplica después de desvincular.
+- Se ignoran si llegan por una conexión que ya se cerró o después de pedir la
+  detención. Al detener, primero se espera a lo que esté en curso y después se
+  detiene MQTT, así no vuelve a levantarse. Un `adopt` que ya estaba esperando
+  se aplica igual: que el equipo está desvinculado es un dato del servidor que
+  no se puede perder.
 
 ## Arranque
 
@@ -162,7 +217,9 @@ En `sio`:
 escritura, desde el hilo de `start()`, y tiene que devolver algo que se pueda
 escribir como JSON. Si falla o devuelve otra cosa, ese dato no se publica (y
 queda una línea de depuración en el log); el resto sí. Un proveedor no puede
-pisar las claves de la tabla.
+pisar las claves de la tabla. El registro es del proceso: sigue valiendo
+cuando el servicio de Android rearma el controlador (lo hace en cada reinicio
+de los servicios), y registrar otra vez la misma clave la reemplaza.
 
 ### Lectura
 
@@ -171,6 +228,75 @@ si el archivo no existe, si su `ts` tiene más de 20 s, o si su `ts` está más 
 2 s en el futuro. Lo último pasa cuando se corrige la hora del equipo hacia
 atrás: sin ese control, un archivo viejo se vería como recién escrito durante
 todo el tiempo que se haya atrasado el reloj.
+
+## La pantalla
+
+En escritorio el servicio corre dentro del proceso de la pantalla; en Android
+es otro proceso. Esa diferencia está en `ui/servicio_de_impresion.py` y el
+resto de la pantalla no la conoce:
+
+| | `ServicioLocal` (escritorio) | `ServicioAndroid` |
+| --- | --- | --- |
+| Estado | `ServiceController.estado()` más el de impresión | `service_status.read_status()` |
+| Iniciar | `start()` en un hilo de este proceso | le pide a Android el servicio en primer plano, en otro hilo |
+| Detener y reiniciar | sí (`stop_for_gui()`; espera al ticket en vuelo) | no hacen nada: el servicio maneja su propia vida |
+
+En Android la pantalla nunca arma un `ServiceController`, un `FiscalberrySio`
+ni un cliente MQTT, y no carga esas librerías.
+
+### El sondeo
+
+`FiscalberryApp._sondear` es el único lugar que lee el estado. Corre cada 2 s
+(`SONDEO_SECONDS`), al arrancar y cada vez que la app vuelve al frente:
+
+1. `Configberry().refrescar()`: si el otro proceso cambió el `config.ini`
+   (desvincular el equipo, pasarlo a otro local), se recarga y se avisa a
+   quienes escuchan cambios. Es lo que lleva la pantalla a "vincular" cuando
+   el que desvinculó fue el servicio.
+2. Lee el estado una vez y lo pasa a palabras con
+   `ui/estado_en_pantalla.resumir`.
+3. Si no hay estado, `sin_servicio` dice por qué (ver abajo).
+4. En la pantalla de vinculación, decide si hay que escuchar (ver "La pantalla
+   de vinculación").
+
+### Qué se ve
+
+| Situación | Color | Mensaje |
+| --------- | ----- | ------- |
+| Socket.IO conectado y `mqtt.estado == "conectado"` | verde | Listo para imprimir |
+| Socket.IO conectado, MQTT no | ámbar | Conectando la impresión… (y "Nuevo intento en N s." si MQTT está esperando) |
+| MQTT conectado, Socket.IO no | ámbar | Reconectando con el servidor… Las comandas se siguen imprimiendo. |
+| Nada conectado, todavía no falló ningún intento | ámbar | Iniciando… / Registrando el equipo… / Conectando… |
+| Nada conectado y ya falló un intento | rojo | Sin conexión con el servidor (y en cuánto reintenta) |
+| `red` es `false` | rojo | Sin internet |
+| Una impresora con problemas | rojo | No está imprimiendo, con cuál y qué hacer. Tapa todo lo demás. |
+
+Debajo van las dos conexiones por separado ("Servidor" y "Cola de impresión"),
+cada una con su estado o con los segundos que faltan para el próximo intento.
+A `proximo_intento_en` se le resta lo que pasó desde el `ts` del estado.
+
+### Cuando el servicio no publica
+
+Estado ausente o viejo quiere decir que el servicio no está corriendo.
+
+- **Android**: durante los primeros 30 s desde el último pedido de inicio
+  (`ServicioAndroid.GRACIA_SECONDS`) se muestra "Iniciando el servicio de
+  impresión…": arrancar el proceso lleva varios segundos. Pasado ese plazo
+  dice "El servicio de impresión no está corriendo" y, si el equipo está
+  vinculado, vuelve a pedírselo a Android cada vez más espaciado (30 s, 60 s,
+  120 s… hasta 5 min), mostrando cuánto falta. Solo inicia, nunca detiene: si
+  el proceso sigue vivo, el pedido no hace nada. Cada vez que la pantalla pide
+  el servicio (al abrir, al vincular, al volver al frente) el plazo empieza de
+  nuevo.
+- **Escritorio**: "Servicio detenido", con el botón "Iniciar servicio". No se
+  inicia solo: lo detuvo quien está frente a la pantalla.
+
+### La pantalla de logs
+
+Relee el log (`readLogTail`) una vez por segundo solo mientras está a la
+vista, y solo vuelve a armar la lista si el texto cambió. Cada línea es un
+renglón de una lista que dibuja nada más que los que se ven (hasta 300). Al
+salir de la pantalla se corta el reloj y se suelta el texto.
 
 ## La pantalla de vinculación
 
@@ -187,6 +313,29 @@ el equipo.
   con el mismo identificador se desconectan uno al otro.
 - Cuando el equipo queda vinculado, se cierra sola: el servicio va a conectar
   con el mismo uuid.
+
+La pantalla la inicia cuando el servidor ya registró el equipo (después del
+discover) y el servicio no está publicando estado. Si el servicio publica (un
+equipo que desvincularon con el servicio todavía corriendo), el que recibe la
+vinculación es el servicio, y la pantalla se entera por el `config.ini`: dos
+conexiones con el mismo uuid no conviven. Al vincularse, la pantalla detiene la
+escucha y pide el servicio. En Android ese pedido se hace también desde el hilo
+que guardó la vinculación, sin esperar al de la pantalla, que está detenido si
+la persona se fue al navegador a vincular.
+
+El QR de la pantalla se genera en otro hilo y queda guardado en la carpeta del
+`config.ini` (`adopt_qr_<hash del link>.png`): mientras el link no cambie no se
+vuelve a generar.
+
+## El config.ini entre dos procesos
+
+En Android la pantalla y el servicio comparten el `config.ini`. `Configberry`
+compara la firma del archivo (fecha, tamaño e inodo) en cada lectura y, si
+cambió, lo carga en un parser nuevo: lo que el otro proceso borró también
+desaparece acá. `refrescar()` hace esa comparación a pedido y, si el contenido
+cambió, llama a los listeners; la pantalla lo llama en cada sondeo. Todas las
+escrituras, incluida `delete_section`, van a un temporal que después reemplaza
+al archivo, así el otro proceso nunca lee uno a medio escribir.
 
 ## Certificados
 
@@ -205,8 +354,14 @@ Al arrancar el servicio deja en el log qué certificados usa:
 
 ## Detención
 
-`stop()`, `_stop_services_only()` y las señales `SIGINT`/`SIGTERM` siguen el
-mismo orden: actualizador, heartbeat, spooler (espera al trabajo en vuelo), y
-recién después se cierran las conexiones y se borra el archivo de estado.
-Cada paso tiene un tope de tiempo. Con una señal, la detención corre en un hilo
-aparte y el proceso termina cuando acaba.
+Hay una sola rutina de detención, `_stop_services_only()`, y todas las formas
+de detener pasan por ella: `stop()`, `stop_for_gui()`, `solicitar_reinicio()`,
+el cierre por actualización o por `restart` remoto y las señales
+`SIGINT`/`SIGTERM`. El orden es: actualizador, heartbeat, spooler (espera al
+trabajo en vuelo), y recién después se corta el bucle, se cierran las
+conexiones y se borra el archivo de estado. Mientras el spooler espera, el
+bucle sigue publicando el estado. Cada paso tiene un tope de tiempo.
+
+`stop()` además termina el proceso (`sys.exit(0)`) cuando no corre dentro de
+la GUI. Con una señal, la detención corre en un hilo aparte y el proceso
+termina cuando acaba.

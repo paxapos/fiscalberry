@@ -15,6 +15,8 @@ import threading
 
 logger = getLogger("ServiceController")
 
+SIN_RED = "el equipo se quedó sin red"
+
 
 class _Dosificador:
     """
@@ -82,19 +84,22 @@ class ServiceController:
     # entre reintentos sigue creciendo. Si no, un servidor que acepta y corta
     # enseguida recibiría un intento por segundo de cada equipo.
     CONEXION_ESTABLE_SECONDS = 60
-    # Conectado a Socket.IO todo este tiempo sin que el servidor mande
-    # `start_rabbit`: algo quedó a medias del lado del servidor y sin ese
-    # mensaje MQTT no tiene a dónde conectarse. Se recicla la conexión.
+    # Todo este tiempo con Socket.IO conectado, MQTT sin conectar y sin que el
+    # servidor mande `start_rabbit` por esta conexión: algo quedó a medias del
+    # lado del servidor. Se recicla la conexión para que lo mande.
     SEGUNDOS_SIN_START_RABBIT = 30
     # Espaciado de los reciclados de Socket.IO que se hacen para que el
     # servidor vuelva a mandar la configuración del broker.
     RECICLADO_MINIMO_SECONDS = 30
     RECICLADO_MAXIMO_SECONDS = 300
 
-    # Del proceso y no de la instancia: quien lo consume (el servicio de
-    # Android) lo hace después de rearmar el controlador.
+    # Del proceso y no de la instancia: el servicio de Android rearma el
+    # controlador en cada reinicio de los servicios, y ni el pedido de reinicio
+    # (que se consume después de rearmar) ni lo que se agregó al estado pueden
+    # perderse en el camino.
     _reinicio_lock = threading.Lock()
     _reinicio_solicitado = False
+    _proveedores_de_estado = {}
 
     def __new__(cls):
         if cls._instance is None:
@@ -181,16 +186,18 @@ class ServiceController:
         self._reintentos = Reintentos()
         self._monitor = crear_monitor()
         self._habia_red = None
+        self._reloj = time.monotonic
         self._reciclado_sin_start_rabbit = _Dosificador(
             self.RECICLADO_MINIMO_SECONDS, self.RECICLADO_MAXIMO_SECONDS)
         self._reciclado_por_credenciales = _Dosificador(
             self.RECICLADO_MINIMO_SECONDS, self.RECICLADO_MAXIMO_SECONDS)
+        # La última vuelta en la que a MQTT no le faltaba la configuración.
+        self._config_del_broker_al_dia = None
         # start() y stop() corren en hilos distintos: sin esto, un intento de
         # conexión lanzado justo después del stop quedaba vivo.
         self._conexion_lock = threading.Lock()
 
         self._fase = "iniciando"
-        self._proveedores_de_estado = {}
         # Publicar y borrar el estado no se pueden cruzar: lo último que queda
         # al detener el servicio es el archivo borrado.
         self._estado_lock = threading.Lock()
@@ -202,11 +209,6 @@ class ServiceController:
 
     def _setup_signal_handlers(self):
         """Configura los manejadores de señales para detener limpiamente."""
-        # Guardar las referencias a los manejadores originales
-        self._original_sigint_handler = signal.getsignal(signal.SIGINT)
-        self._original_sigterm_handler = signal.getsignal(signal.SIGTERM)
-
-        # Registrar nuestros manejadores
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
 
@@ -230,29 +232,6 @@ class ServiceController:
             logger.info("Terminando aplicación...")
             os._exit(0)  # Terminar de forma inmediata y definitiva
 
-    def is_service_running(self):
-        """Verifica si el servicio ya está en ejecución."""
-        if self.socketio_thread and self.socketio_thread.is_alive():
-            return True
-        return False
-
-    def isSocketIORunning(self):
-        """True si Socket.IO está conectado."""
-        return self._estado_de_sio()["conectado"]
-
-    def isRabbitRunning(self):
-        """True si MQTT está conectado y suscripto."""
-        return self._estado_de_mqtt()[1]
-
-    def toggle_service(self):
-        """Alterna el estado del servicio."""
-        if self.is_service_running():
-            logger.debug("Deteniendo el servicio...")
-            return self.stop()
-        else:
-            logger.debug("Iniciando el servicio...")
-            return self.start()
-
     # --- estado -----------------------------------------------------------------
 
     def agregar_al_estado(self, clave, proveedor):
@@ -260,8 +239,11 @@ class ServiceController:
         Suma un dato al estado que se publica para la pantalla. `proveedor()`
         se llama en cada publicación, desde el hilo de start(), y devuelve algo
         que se pueda escribir como JSON.
+
+        Queda registrado para todo el proceso: sigue valiendo después de
+        rearmar el controlador. Registrar de nuevo la misma clave la reemplaza.
         """
-        self._proveedores_de_estado[clave] = proveedor
+        ServiceController._proveedores_de_estado[clave] = proveedor
 
     def estado(self):
         """
@@ -331,7 +313,7 @@ class ServiceController:
             datos.update(print_status_snapshot())
         except Exception as e:
             logger.debug(f"No se pudo leer el estado de impresión: {e}")
-        for clave, proveedor in list(self._proveedores_de_estado.items()):
+        for clave, proveedor in list(ServiceController._proveedores_de_estado.items()):
             try:
                 valor = proveedor()
                 # Un valor que no se puede escribir dejaría a la pantalla sin
@@ -505,17 +487,23 @@ class ServiceController:
         logger.error(f"Error en el bucle del servicio ({nombre}): {error}", exc_info=True)
 
     def _atender_la_red(self):
-        """Reacciona cuando el sistema avisa que volvió o cambió la red."""
+        """Reacciona cuando el sistema avisa que la red se fue, volvió o cambió."""
         novedad = self._monitor.novedad()
         hay_red = self._monitor.hay_red()
-        if hay_red is False and self._habia_red is not False:
-            logger.warning("Red: el equipo se quedó sin red")
+        se_fue = hay_red is False and self._habia_red is not False
         self._habia_red = hay_red
+        mqtt = self.sio.rabbit_handler
+
+        if se_fue:
+            logger.warning("Red: el equipo se quedó sin red")
+            # Los sockets de la red que se fue no sirven más. Sin cerrarlos,
+            # las conexiones figuran establecidas hasta que vence su ping.
+            self.sio.reconectar(SIN_RED)
+            mqtt.reconectar(SIN_RED)
         if novedad is None:
             return
 
         logger.info(f"Red: {novedad}")
-        mqtt = self.sio.rabbit_handler
         # En los dos casos vale la pena probar ya, sin cumplir la espera.
         self._reintentos.adelantar()
         if novedad == VOLVIO_LA_RED:
@@ -533,35 +521,48 @@ class ServiceController:
         broker MQTT:
 
         - El broker rechazó las credenciales: hacen falta unas nuevas.
-        - Socket.IO lleva un rato conectado y el servidor nunca mandó
-          `start_rabbit` por esta conexión.
+        - MQTT no está conectado y el servidor no mandó `start_rabbit` por
+          esta conexión.
 
-        Cada motivo con su dosificador: reciclar corta un canal sano, así que
-        se hace espaciado, y sin tope de intentos (el servidor puede tardar
-        horas en arreglarse y el equipo tiene que seguir probando).
+        Con MQTT conectado no falta nada y no se recicla nunca. Cada motivo
+        tiene su dosificador: reciclar corta un canal sano, así que se hace
+        espaciado, y sin tope de intentos (el servidor puede tardar horas en
+        arreglarse y el equipo tiene que seguir probando).
         """
         if not self.sio.estado()["conectado"]:
             # Sin conexión no hay nada que reciclar: el próximo intento ya trae
             # su `start_rabbit`.
             return
 
+        ahora = self._reloj()
         mqtt = self.sio.rabbit_handler
         if mqtt.esta_conectado():
             self._reciclado_por_credenciales.reiniciar()
-        elif mqtt.necesita_credenciales():
+            self._config_del_broker_esta_al_dia(ahora)
+            return
+        if mqtt.necesita_credenciales():
             if self._reciclado_por_credenciales.permite():
                 self.sio.reconectar("el broker rechazó las credenciales")
             return
 
         esperando = self.sio.segundos_esperando_start_rabbit()
-        if esperando is None:
-            self._reciclado_sin_start_rabbit.reiniciar()
-        elif (esperando >= self.SEGUNDOS_SIN_START_RABBIT
-              and self._reciclado_sin_start_rabbit.permite()
-              # Sin vincular el servidor no lo manda, y está bien.
-              and self.configberry.is_comercio_adoptado()):
+        # Sin vincular el servidor no lo manda, y está bien.
+        if esperando is None or not self.configberry.is_comercio_adoptado():
+            self._config_del_broker_esta_al_dia(ahora)
+            return
+        # Los segundos corren desde que empezó a faltar: desde que conectó,
+        # desde que vincularon el equipo o desde que se cayó MQTT, lo último
+        # que haya pasado.
+        if self._config_del_broker_al_dia is not None:
+            esperando = min(esperando, ahora - self._config_del_broker_al_dia)
+        if (esperando >= self.SEGUNDOS_SIN_START_RABBIT
+                and self._reciclado_sin_start_rabbit.permite()):
             self.sio.reconectar(
                 f"el servidor no mandó la configuración del broker en {esperando:.0f}s")
+
+    def _config_del_broker_esta_al_dia(self, ahora):
+        self._config_del_broker_al_dia = ahora
+        self._reciclado_sin_start_rabbit.reiniciar()
 
     def _confirmar_actualizacion(self, estado):
         # Primera conexión efectiva: el servicio anda de verdad, así que si
@@ -721,56 +722,36 @@ class ServiceController:
             return False
 
     def stop(self):
-        """Detiene el bucle de servicios y la instancia SIO."""
-        # Detectar automáticamente si estamos en modo GUI o CLI
+        """Detiene los servicios. Fuera de la GUI, además termina el proceso."""
+        self._stop_services_only()
         if self._is_gui_mode():
-            return self.stop_for_gui()
-        else:
-            return self.stop_for_cli()
-
-    def stop_for_cli(self):
-        """Detiene el bucle de servicios específicamente para modo CLI."""
-        logger.debug("Requesting SIO services stop (CLI mode)...")
-        self._stop_event.set()
-        self._stop_updater()
-        self._stop_heartbeat()
-        self._stop_print_spooler()
-        self._cerrar_conexiones()
-        logger.info("SIO services stopped (CLI mode).")
-
-        # Para CLI usamos sys.exit(0)
+            # La aplicación maneja su propio cierre desde on_stop(): cerrar
+            # Kivy desde acá entraría en recursión.
+            return True
         sys.exit(0)
 
     def stop_for_gui(self):
-        """Detiene el bucle de servicios específicamente para modo GUI."""
-        logger.debug("Requesting SIO services stop (GUI mode)...")
-        self._stop_event.set()
-        self._stop_updater()
-        self._stop_heartbeat()
-        self._stop_print_spooler()
-        self._cerrar_conexiones()
-        logger.info("SIO services stopped (GUI mode).")
-
-        # Para GUI NO intentar cerrar Kivy desde aquí - evitar recursión
-        # La aplicación GUI debe manejar su propio cierre desde on_stop()
-        return True
+        """Detiene los servicios sin terminar el proceso."""
+        return self._stop_services_only()
 
     def _stop_services_only(self):
-        """Detiene solo los servicios sin llamar a sys.exit() - para uso interno."""
-        logger.debug("Requesting SIO services stop...")
+        """
+        La única rutina de detención; las demás formas de detener pasan por
+        acá. No termina el proceso.
+        """
+        logger.debug("Deteniendo los servicios...")
         self._stop_updater()
         self._stop_heartbeat()
-        # Antes que _stop_event (#224): con él termina el bucle principal y, en la
-        # CLI, el proceso, aunque el spooler siga esperando al trabajo en vuelo.
+        # Antes que _stop_event (#224): con él termina el bucle principal, que
+        # es el que publica el estado, y en la CLI el proceso, aunque el
+        # spooler siga esperando al trabajo en vuelo.
         self._stop_print_spooler()
         self._stop_event.set()
         self._cerrar_conexiones()
-        logger.debug("SIO services stopped.")
-
+        logger.info("Servicios detenidos.")
         return True
 
     def _cerrar_conexiones(self):
-        """Lo que sigue a activar `_stop_event`, igual para todas las formas de detener."""
         with self._conexion_lock:
             self.sio.stop()
 

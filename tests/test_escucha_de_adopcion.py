@@ -187,6 +187,69 @@ def test_detener_cierra_la_conexion_y_no_reintenta(escucha):
     assert not esperar_hasta(lambda: len(ClienteFalso.creados) > 1, segundos=0.2)
 
 
+def test_detener_justo_cuando_reintenta_no_deja_una_conexion_viva(escucha, monkeypatch):
+    """Si `detener()` mira cuál es la conexión y recién después avisa que hay
+    que parar, en el medio el hilo puede abrir la conexión siguiente: nadie la
+    cierra y queda conectada con el uuid que va a usar el servicio."""
+    en_pausa, fin_de_la_pausa = threading.Event(), threading.Event()
+
+    class ReintentosConPausa:
+        def __init__(self, *a, **k):
+            pass
+
+        def esperar(self, parar):
+            en_pausa.set()
+            fin_de_la_pausa.wait(timeout=3)
+            return parar.is_set()
+
+        def reiniciar(self):
+            pass
+
+    class LockQueFrenaAlSoltar:
+        """Deja al hilo que detiene parado justo después de soltar el lock."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.frenar_a = None
+            self.solto = threading.Event()
+            self.seguir = threading.Event()
+
+        def __enter__(self):
+            self._lock.acquire()
+
+        def __exit__(self, *a):
+            self._lock.release()
+            if threading.current_thread() is self.frenar_a:
+                self.solto.set()
+                self.seguir.wait(timeout=3)
+
+    def falla_el_primero(cliente):
+        if len(ClienteFalso.creados) == 1:
+            raise RuntimeError("Connection refused")
+
+    monkeypatch.setattr(escucha_de_adopcion, "Reintentos", ReintentosConPausa)
+    ClienteFalso.al_conectar = falla_el_primero
+    escucha.iniciar()
+    assert en_pausa.wait(timeout=3), "el primer intento falló y está por reintentar"
+    hilo = escucha._hilo
+    lock = escucha._lock = LockQueFrenaAlSoltar()
+    lock.frenar_a = threading.current_thread()
+
+    def el_hilo_reintenta_mientras_detienen():
+        lock.solto.wait(timeout=3)
+        fin_de_la_pausa.set()
+        esperar_hasta(lambda: not hilo.is_alive()
+                      or (len(ClienteFalso.creados) > 1 and ClienteFalso.creados[-1].connected))
+        lock.seguir.set()
+
+    threading.Thread(target=el_hilo_reintenta_mientras_detienen, daemon=True).start()
+    escucha.detener()
+    lock.frenar_a = None
+
+    assert esperar_hasta(lambda: not hilo.is_alive()), "la escucha siguió después de detener"
+    assert not any(cliente.connected for cliente in ClienteFalso.creados)
+
+
 def test_detener_no_bloquea_a_la_pantalla_con_la_red_muerta(escucha, monkeypatch):
     import time
 

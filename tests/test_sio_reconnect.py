@@ -43,7 +43,7 @@ class ManejadorMqttFalso:
         self.seguir = None
         self.eventos = []
 
-    def configurar(self, data, message_queue):
+    def configurar(self, data):
         self.a_la_vez += 1
         self.maximo_a_la_vez = max(self.maximo_a_la_vez, self.a_la_vez)
         self.hilos.append(threading.current_thread())
@@ -119,16 +119,25 @@ def test_cada_intento_usa_un_cliente_nuevo(sio):
 
 def test_el_intento_que_sigue_a_una_caida_da_el_mismo_margen_al_namespace(sio):
     """La reconexión de la librería usaba 1 segundo; ahora todos los intentos
-    son iguales al primero."""
-    hilo, primero = _conectar(sio)
-    primero.cortar()
-    hilo.join(timeout=3)
-
-    hilo, segundo = _conectar(sio)
-
-    for cliente in (primero, segundo):
+    son iguales al primero, y el margen lo pone ConexionSio."""
+    ClienteFalso.confirma_el_namespace = False
+    for _ in range(2):
+        antes = len(ClienteFalso.creados)
+        hilo = sio.start()
+        assert esperar_hasta(lambda: len(ClienteFalso.creados) > antes
+                             and ClienteFalso.creados[-1].connected)
+        cliente = ClienteFalso.creados[-1]
         assert cliente.opciones["reconnection"] is False
-        assert cliente.connect_kwargs["wait_timeout"] == 15
+        assert cliente.connect_kwargs["wait"] is False
+
+        # Más que el segundo de la librería, y sigue esperando.
+        assert not esperar_hasta(lambda: not hilo.is_alive(), segundos=1.2)
+        cliente.confirmar_namespace()
+        assert esperar_hasta(lambda: sio.estado()["conectado"])
+
+        cliente.cortar()
+        hilo.join(timeout=3)
+        assert not hilo.is_alive()
 
 
 def test_start_no_abre_dos_conexiones_a_la_vez(sio):
@@ -398,15 +407,77 @@ def test_despues_de_stop_se_puede_volver_a_arrancar(sio):
 # --- otros eventos ----------------------------------------------------------------
 
 
+class ConfigAnotador:
+    def __init__(self, eventos):
+        self._eventos = eventos
+
+    def delete_section(self, seccion):
+        self._eventos.append(f"borra [{seccion}]")
+
+
 def test_adopt_detiene_mqtt_y_borra_la_vinculacion(sio):
-    borradas = []
-    sio.config = type("ConfigFalso", (), {"delete_section": lambda self, s: borradas.append(s)})()
+    mqtt = sio.rabbit_handler
+    sio.config = ConfigAnotador(mqtt.eventos)
     hilo, cliente = _conectar(sio)
 
+    inicio = time.monotonic()
     cliente.recibir("adopt", {})
+    assert time.monotonic() - inicio < 0.5, "el evento no espera a MQTT"
 
-    assert sio.rabbit_handler.stops == 1
-    assert borradas == ["Paxaprinter"]
+    assert esperar_hasta(lambda: len(mqtt.eventos) == 2)
+    assert mqtt.eventos == ["stop", "borra [Paxaprinter]"]
+
+
+def test_adopt_espera_a_la_configuracion_en_curso_y_descarta_la_que_estaba_pendiente(sio):
+    """Si no, la configuración que venía en camino dejaba MQTT conectado al
+    tenant del que acaban de desvincular el equipo."""
+    mqtt = sio.rabbit_handler
+    sio.config = ConfigAnotador(mqtt.eventos)
+    hilo, cliente = _conectar(sio)
+    mqtt.seguir = threading.Event()
+    cliente.recibir("start_rabbit", {"n": 0})
+    assert mqtt.entro.wait(timeout=3)
+    cliente.recibir("start_rabbit", {"n": 1})
+
+    cliente.recibir("adopt", {})
+    assert mqtt.eventos == [], "no detiene MQTT por debajo de una configuración en curso"
+    mqtt.seguir.set()
+
+    assert esperar_hasta(lambda: len(mqtt.eventos) == 3)
+    time.sleep(0.1)
+    assert mqtt.eventos == ["configurar", "stop", "borra [Paxaprinter]"]
+    assert mqtt.configuraciones == [{"n": 0}]
+
+
+def test_un_start_rabbit_posterior_al_adopt_se_aplica_despues_de_desvincular(sio):
+    mqtt = sio.rabbit_handler
+    sio.config = ConfigAnotador(mqtt.eventos)
+    hilo, cliente = _conectar(sio)
+    mqtt.seguir = threading.Event()
+    cliente.recibir("start_rabbit", {"n": 0})
+    assert mqtt.entro.wait(timeout=3)
+
+    cliente.recibir("adopt", {})
+    cliente.recibir("start_rabbit", {"n": 1})
+    mqtt.seguir.set()
+
+    assert esperar_hasta(lambda: len(mqtt.eventos) == 4)
+    assert mqtt.eventos == ["configurar", "stop", "borra [Paxaprinter]", "configurar"]
+    assert mqtt.configuraciones == [{"n": 0}, {"n": 1}]
+
+
+def test_adopt_de_una_conexion_vieja_se_ignora(sio):
+    mqtt = sio.rabbit_handler
+    sio.config = ConfigAnotador(mqtt.eventos)
+    hilo, viejo = _conectar(sio)
+    sio.reconectar("cambió la red")
+    hilo.join(timeout=3)
+    _conectar(sio)
+
+    viejo.recibir("adopt", {})
+    time.sleep(0.2)
+
+    assert mqtt.eventos == []
 
 
 # --- singleton ----------------------------------------------------------------------

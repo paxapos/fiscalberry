@@ -74,10 +74,14 @@ class EscuchaDeAdopcion:
 
     def detener(self):
         with self._lock:
-            parar, conexion = self._parar, self._conexion
-        if parar is None or parar.is_set():
-            return
-        parar.set()
+            parar = self._parar
+            if parar is None or parar.is_set():
+                return
+            # Dentro del lock y antes de mirar la conexión: el hilo publica
+            # cada conexión con este lock y después mira `parar`. Así, o acá se
+            # ve la conexión nueva, o el hilo ve que tiene que parar.
+            parar.set()
+            conexion = self._conexion
         if conexion is not None:
             conexion.cerrar("se dejó de esperar la vinculación")
 

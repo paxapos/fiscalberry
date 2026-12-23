@@ -107,6 +107,7 @@ def controlador(monkeypatch):
     ctrl._reintentos = ReintentosFalsos()
     ctrl._monitor = MonitorFalso()
     reloj = RelojFalso()
+    ctrl._reloj = reloj
     ctrl._reciclado_sin_start_rabbit = sc._Dosificador(30, 300, reloj=reloj)
     ctrl._reciclado_por_credenciales = sc._Dosificador(30, 300, reloj=reloj)
     ctrl.reloj = reloj
@@ -225,6 +226,40 @@ def test_cuando_cambia_la_red_recicla_las_dos_conexiones(controlador):
     assert controlador._reintentos.adelantos == 1
 
 
+def test_cuando_se_queda_sin_red_cierra_las_dos_conexiones(controlador):
+    """Los sockets de la red que se fue no sirven más. Si se los deja, el
+    estado dice "conectado" sin red hasta que vence el ping, 45 s después."""
+    controlador._monitor.red = True
+    controlador._atender_la_red()
+    assert controlador.sio.reconectados == []
+
+    controlador._monitor.red = False
+    for _ in range(5):
+        controlador._atender_la_red()
+
+    assert len(controlador.sio.reconectados) == 1, "una vez por corte, no una por vuelta"
+    assert "sin red" in controlador.sio.reconectados[0]
+    assert len(controlador.sio.rabbit_handler.reconexiones) == 1
+    assert controlador._reintentos.adelantos == 0, "sin red no tiene sentido apurar el reintento"
+
+
+def test_cada_vez_que_se_va_la_red_vuelve_a_cerrar(controlador):
+    for red in (True, False, True, False):
+        controlador._monitor.red = red
+        controlador._atender_la_red()
+
+    assert len(controlador.sio.reconectados) == 2
+
+
+def test_si_el_sistema_no_informa_de_la_red_no_cierra_nada(controlador):
+    controlador._monitor.red = None
+    for _ in range(5):
+        controlador._atender_la_red()
+
+    assert controlador.sio.reconectados == []
+    assert controlador.sio.rabbit_handler.reconexiones == []
+
+
 def test_sin_novedad_de_red_no_toca_nada(controlador):
     for _ in range(5):
         controlador._atender_la_red()
@@ -318,6 +353,42 @@ def test_conectado_sin_start_rabbit_recicla_a_los_30_segundos(controlador):
     assert len(controlador.sio.reconectados) == 1
 
 
+def test_con_mqtt_conectado_no_recicla_aunque_no_llegue_start_rabbit(controlador):
+    """El servidor no mandó la configuración por esta conexión, pero MQTT anda
+    con la que ya tenía: no falta nada, y reciclar cortaría el canal de
+    comandos cada pocos minutos para siempre."""
+    controlador.sio.conectado = True
+    controlador.sio.rabbit_handler.conectado = True
+    controlador.sio.esperando_start_rabbit = 31
+
+    for _ in range(3600):
+        controlador._vigilar_la_config_del_broker()
+        controlador.sio.esperando_start_rabbit += 1
+        controlador.reloj.avanzar(1)
+
+    assert controlador.sio.reconectados == []
+
+
+def test_si_mqtt_se_cae_los_30_segundos_se_cuentan_desde_la_caida(controlador):
+    """Un corte de MQTT de un par de segundos no puede costar además el canal
+    de comandos: MQTT vuelve solo con la configuración que ya tiene."""
+    controlador.sio.conectado = True
+    controlador.sio.rabbit_handler.conectado = True
+    controlador.sio.esperando_start_rabbit = 500
+    controlador._vigilar_la_config_del_broker()
+
+    controlador.sio.rabbit_handler.conectado = False
+    controlador.reloj.avanzar(1)
+    controlador._vigilar_la_config_del_broker()
+    controlador.reloj.avanzar(28)
+    controlador._vigilar_la_config_del_broker()
+    assert controlador.sio.reconectados == []
+
+    controlador.reloj.avanzar(1)
+    controlador._vigilar_la_config_del_broker()
+    assert len(controlador.sio.reconectados) == 1
+
+
 def test_el_reciclado_sin_start_rabbit_tambien_se_espacia(controlador):
     controlador.sio.conectado = True
     controlador.sio.esperando_start_rabbit = 45
@@ -350,6 +421,33 @@ def test_un_equipo_sin_vincular_no_espera_start_rabbit(controlador):
         controlador.reloj.avanzar(1)
 
     assert controlador.sio.reconectados == []
+
+
+@pytest.mark.parametrize("minutos_sin_vincular", [0, 2, 20])
+def test_al_vincularlo_los_30_segundos_se_cuentan_desde_ahi(controlador, minutos_sin_vincular):
+    """El tiempo que pasó conectado sin vincular no cuenta: ni para reciclar
+    en el mismo segundo en que lo vinculan (el `start_rabbit` está viniendo),
+    ni para estirar la espera a minutos."""
+    controlador.configberry.adoptado = False
+    controlador.sio.conectado = True
+    controlador.sio.esperando_start_rabbit = 0
+    for _ in range(minutos_sin_vincular * 60 + 1):
+        controlador._vigilar_la_config_del_broker()
+        controlador.sio.esperando_start_rabbit += 1
+        controlador.reloj.avanzar(1)
+
+    controlador.configberry.adoptado = True
+    reciclo_a_los = None
+    for segundo in range(400):
+        controlador._vigilar_la_config_del_broker()
+        if controlador.sio.reconectados:
+            reciclo_a_los = segundo
+            break
+        controlador.sio.esperando_start_rabbit += 1
+        controlador.reloj.avanzar(1)
+
+    assert reciclo_a_los is not None
+    assert 29 <= reciclo_a_los <= 31
 
 
 def test_mqtt_caido_con_credenciales_buenas_no_toca_socketio(controlador):
@@ -404,6 +502,39 @@ def test_el_pedido_de_reinicio_sobrevive_al_rearmado_del_controlador(controlador
     otro = object.__new__(sc.ServiceController)
 
     assert otro.consumir_reinicio_solicitado() is True
+
+
+# --- detener -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("detener", ["stop", "stop_for_gui", "_stop_services_only"])
+def test_todas_las_formas_de_detener_frenan_el_spooler_antes_de_cortar_el_bucle(
+        controlador, monkeypatch, detener):
+    """Con el bucle cortado se deja de publicar el estado (y, en la CLI, el
+    proceso termina) mientras el spooler todavía espera al trabajo en vuelo."""
+    orden = []
+    monkeypatch.setattr(sc.ServiceController, "_stop_print_spooler",
+                        lambda self: orden.append(("spooler", self._stop_event.is_set())))
+    monkeypatch.setattr(sc.ServiceController, "_is_gui_mode", lambda self: detener != "stop")
+
+    if detener == "stop":
+        with pytest.raises(SystemExit) as salida:
+            controlador.stop()
+        assert salida.value.code == 0
+    else:
+        assert getattr(controlador, detener)() is True
+
+    assert orden == [("spooler", False)]
+    assert controlador._stop_event.is_set()
+    assert controlador.sio.stops == 1
+
+
+def test_en_la_gui_stop_no_termina_el_proceso(controlador, monkeypatch):
+    monkeypatch.setattr(sc.ServiceController, "_is_gui_mode", lambda self: True)
+
+    assert controlador.stop() is True
+
+    assert controlador.sio.stops == 1
 
 
 # --- confirmación de la actualización ------------------------------------------------

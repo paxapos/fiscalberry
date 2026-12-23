@@ -33,6 +33,7 @@ def servicio(monkeypatch, tmp_path):
                    "_stop_updater", "_stop_print_spooler"):
         monkeypatch.setattr(sc.ServiceController, nombre, lambda self: None)
     monkeypatch.setattr(sc.ServiceController, "PASO_SECONDS", 0.01)
+    monkeypatch.setattr(sc.ServiceController, "_proveedores_de_estado", {})
 
     ctrl = object.__new__(sc.ServiceController)
     ctrl._estado_inicial()
@@ -217,11 +218,9 @@ def test_el_archivo_trae_todo_lo_que_necesita_la_pantalla(servicio):
 def test_mqtt_conectado_es_lo_que_dice_el_manejador_de_mqtt(servicio):
     servicio.sio.rabbit_handler.conectado = False
     assert servicio.estado()["mqtt_connected"] is False
-    assert servicio.isRabbitRunning() is False
 
     servicio.sio.rabbit_handler.conectado = True
     assert servicio.estado()["mqtt_connected"] is True
-    assert servicio.isRabbitRunning() is True
 
 
 def test_si_mqtt_no_puede_informar_su_estado_el_resto_se_publica(servicio):
@@ -244,6 +243,17 @@ def test_lo_que_se_agrega_al_estado_viaja_en_cada_publicacion(servicio):
 
     assert esperar_hasta(lambda: servicio.publicados)
     assert all(p["salud"] == salud for p in servicio.publicados)
+
+
+def test_lo_que_se_agrega_al_estado_sobrevive_al_rearmado_del_controlador(servicio):
+    """El servicio de Android rearma el controlador en cada reinicio de los
+    servicios: quien registró su dato una vez no tiene que volver a hacerlo."""
+    servicio.agregar_al_estado("salud", lambda: {"notificaciones": True})
+
+    rearmado = object.__new__(sc.ServiceController)
+    rearmado._estado_inicial()
+
+    assert rearmado._datos_agregados()["salud"] == {"notificaciones": True}
 
 
 def test_un_proveedor_que_falla_no_deja_a_la_pantalla_sin_estado(servicio):
