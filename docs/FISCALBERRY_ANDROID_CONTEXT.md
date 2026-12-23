@@ -392,10 +392,12 @@ Todo lo que sigue es de `android/app/service.py`, salvo donde dice otra cosa.
     de abajo cuando los servicios anduvieron más de un minuto.
 - **Si lo desvinculan**, lo nota en alrededor de medio minuto, corta las
   conexiones, suelta la CPU y el WiFi, saca su notificación y se detiene.
-- **Si el config.ini no se puede leer** no se sabe si el equipo sigue
+- **Si el config.ini no se puede abrir o leer** no se sabe si el equipo sigue
   vinculado: queda en el log y vale la última respuesta que hubo (clase
   `Vinculacion`). Al arrancar, cuando todavía no hay ninguna, el servicio
-  insiste hasta poder leerlo. En ningún caso termina por eso.
+  insiste hasta poder leerlo, y mientras tanto la notificación dice "No está
+  imprimiendo / No se puede leer la configuración". En ningún caso termina
+  por eso.
 
 Qué queda en el log cuando los servicios terminan por un error ("Los servicios
 se detuvieron después de 2 h 10 min (…); se vuelven a iniciar."):

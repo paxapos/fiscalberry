@@ -105,7 +105,7 @@ def bucle(monkeypatch):
 
     def correr():
         try:
-            service.mantener_servicios(service.Vinculacion(equipo.config), equipo.salud,
+            service.mantener_servicios(service.Vinculacion(lambda: equipo.config), equipo.salud,
                                        reloj=lambda: equipo.reloj)
         except _Corte:
             return "seguía"
@@ -234,7 +234,7 @@ def test_si_no_se_puede_consultar_la_vinculacion_el_bucle_no_sale(bucle, caplog,
 
 def test_cuando_el_config_se_vuelve_a_leer_vale_lo_que_dice(bucle):
     bucle.config.falla = RuntimeError("disco")
-    vinculacion = service.Vinculacion(bucle.config)
+    vinculacion = service.Vinculacion(lambda: bucle.config)
     assert vinculacion.consultar() is None, "nunca se supo"
 
     bucle.config.falla = None
@@ -246,6 +246,13 @@ def test_cuando_el_config_se_vuelve_a_leer_vale_lo_que_dice(bucle):
     bucle.config.falla = None
     bucle.config.vinculado = False
     assert vinculacion.consultar() is False
+
+
+def test_si_la_configuracion_ni_siquiera_se_puede_abrir_tampoco_hay_respuesta():
+    def abrir():
+        raise OSError("sin permiso sobre la carpeta")
+
+    assert service.Vinculacion(abrir).consultar() is None
 
 
 def test_al_desvincular_el_log_no_dice_que_los_servicios_arrancan_de_nuevo(bucle, caplog):
@@ -291,7 +298,7 @@ def test_avisa_cada_vez_que_los_servicios_terminan(bucle):
     avisos = []
 
     try:
-        service.mantener_servicios(service.Vinculacion(bucle.config), bucle.salud,
+        service.mantener_servicios(service.Vinculacion(lambda: bucle.config), bucle.salud,
                                    al_terminar=lambda: avisos.append(len(bucle.pasos)))
     except _Corte:
         pass

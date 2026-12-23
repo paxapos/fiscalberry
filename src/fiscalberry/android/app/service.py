@@ -235,6 +235,7 @@ CONECTANDO = "Conectando…"
 SIN_CONEXION = "Sin conexión, reintentando…"
 NO_IMPRIME = "No está imprimiendo"
 FALTA_PERMISO = "Falta un permiso: tocá para abrir"
+SIN_CONFIGURACION = "No se puede leer la configuración"
 
 # ApplicationExitInfo.getReason(), en palabras.
 _MOTIVOS_DE_SALIDA = {
@@ -504,10 +505,13 @@ class Vinculacion:
     La consulta relee el archivo, que puede quedar ilegible (un valor que
     configparser no sabe interpretar, bytes inválidos). Eso no es una
     respuesta: no dice que el equipo se desvinculó. Vale la última que hubo.
+
+    `abrir_config()` devuelve el Configberry; que no se pueda abrir tampoco es
+    una respuesta.
     """
 
-    def __init__(self, configberry):
-        self._config = configberry
+    def __init__(self, abrir_config):
+        self._abrir_config = abrir_config
         self._ultima = None
         self._ultimo_error = None
         # La consultan el bucle del servicio y el hilo de seguimiento.
@@ -517,7 +521,7 @@ class Vinculacion:
         """True, False, o None si todavía no se pudo saber ni una vez."""
         with self._candado:
             try:
-                self._ultima = bool(self._config.is_comercio_adoptado())
+                self._ultima = bool(self._abrir_config().is_comercio_adoptado())
                 self._ultimo_error = None
             except Exception as e:
                 if repr(e) != self._ultimo_error:
@@ -530,18 +534,23 @@ class Vinculacion:
             return self._ultima
 
 
-def esperar_a_saber_si_esta_vinculado(vinculacion):
+def esperar_a_saber_si_esta_vinculado(vinculacion, al_no_saber):
     """
     Al arrancar no hay una respuesta anterior a la que volver: se insiste
     hasta que la haya. Terminar el proceso lo dejaría a merced de que Android
     quiera reiniciar el servicio, y con la app cerrada puede no querer.
+    `al_no_saber()` se llama una vez, si la primera consulta no contesta.
     """
     reintentos = Reintentos()
     nunca = threading.Event()
+    avisado = False
     while True:
         vinculado = vinculacion.consultar()
         if vinculado is not None:
             return vinculado
+        if not avisado:
+            avisado = True
+            al_no_saber()
         reintentos.esperar(nunca)
 
 
@@ -930,9 +939,17 @@ def run_service_logic():
     seguimiento = None
     notificacion = None
     desvinculado = False
+
+    def avisar_que_no_hay_configuracion():
+        # Si no, queda el "Iniciando…" del arranque mientras dure.
+        nonlocal notificacion
+        notificacion = crear_notificacion(api)
+        if notificacion is not None:
+            notificacion.mostrar(NO_IMPRIME, SIN_CONFIGURACION)
+
     try:
-        vinculacion = Vinculacion(Configberry())
-        if esperar_a_saber_si_esta_vinculado(vinculacion):
+        vinculacion = Vinculacion(Configberry)
+        if esperar_a_saber_si_esta_vinculado(vinculacion, avisar_que_no_hay_configuracion):
             salud_del_servicio = SaludDelServicio()
             salud_del_servicio.leer()
 
@@ -940,7 +957,7 @@ def run_service_logic():
             retener_cpu()
             retener_wifi()
 
-            notificacion = crear_notificacion(api)
+            notificacion = notificacion or crear_notificacion(api)
             seguimiento = Seguimiento(notificacion, vinculacion, salud_del_servicio,
                                       _detener_los_servicios_por_desvinculacion)
             seguimiento.iniciar()

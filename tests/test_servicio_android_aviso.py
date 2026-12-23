@@ -594,7 +594,7 @@ def seguimiento():
     equipo.ahora = 1000.0
     equipo.desvinculaciones = []
     equipo.seguimiento = service.Seguimiento(
-        equipo.notificacion, service.Vinculacion(equipo.config), equipo.salud,
+        equipo.notificacion, service.Vinculacion(lambda: equipo.config), equipo.salud,
         lambda: equipo.desvinculaciones.append(equipo.ahora),
         leer_estado=lambda: equipo.estado, reloj=lambda: equipo.ahora)
     return equipo
@@ -692,7 +692,7 @@ def test_los_problemas_de_salud_salen_de_la_ultima_lectura_del_servicio(seguimie
 
 def test_sin_notificacion_igual_vigila_la_vinculacion(seguimiento):
     seguimiento.seguimiento = service.Seguimiento(
-        None, service.Vinculacion(seguimiento.config), seguimiento.salud,
+        None, service.Vinculacion(lambda: seguimiento.config), seguimiento.salud,
         lambda: seguimiento.desvinculaciones.append(seguimiento.ahora),
         leer_estado=lambda: _estado(), reloj=lambda: seguimiento.ahora)
     seguimiento.config.vinculado = False

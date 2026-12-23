@@ -37,6 +37,9 @@ class _Notificacion:
     def __init__(self, pasos):
         self._pasos = pasos
 
+    def mostrar(self, titulo, texto):
+        self._pasos.append(("notificación", titulo, texto))
+
     def quitar(self):
         self._pasos.append("quitar la notificación")
 
@@ -82,7 +85,13 @@ def servicio(monkeypatch):
         def reset_singleton():
             pass
 
-    monkeypatch.setattr(service, "Configberry", lambda: _Config(estado["adoptado"]))
+    def configberry():
+        # Configberry es uno solo para todo el proceso.
+        if "config" not in estado:
+            estado["config"] = _Config(estado["adoptado"])
+        return estado["config"]
+
+    monkeypatch.setattr(service, "Configberry", configberry)
     monkeypatch.setattr(service, "ServiceController", Controlador)
     monkeypatch.setattr(service, "Seguimiento", lambda *a, **k: _Seguimiento(pasos))
     monkeypatch.setattr(service, "crear_notificacion", lambda api: _Notificacion(pasos))
@@ -218,10 +227,11 @@ def test_si_termina_por_un_error_tampoco_la_deja(servicio):
 def test_un_error_al_arrancar_no_es_una_desvinculacion(servicio, monkeypatch):
     """Si el proceso termina por un error Android lo vuelve a levantar (es
     "sticky"); con un stopSelf quedaría detenido hasta que alguien abra la app."""
-    def config_rota():
-        raise RuntimeError("config.ini ilegible")
+    def rota():
+        raise RuntimeError("error de programación")
 
-    monkeypatch.setattr(service, "Configberry", config_rota)
+    servicio["adoptado"] = [True]
+    monkeypatch.setattr(service, "SaludDelServicio", rota)
 
     service.run_service_logic()
 
@@ -248,6 +258,55 @@ def test_si_al_arrancar_no_se_puede_saber_si_esta_vinculado_insiste(servicio, mo
 
     assert esperas == [False] * 3
     assert servicio["pasos"][-1] == "detenido", "recién cuando contestó que no"
+
+
+def test_si_la_configuracion_no_se_puede_abrir_tambien_insiste(servicio, monkeypatch):
+    intentos = []
+
+    def configberry():
+        intentos.append(1)
+        if len(intentos) < 3:
+            raise OSError("sin permiso sobre la carpeta")
+        return _Config([False])
+
+    class Reintentos:
+        def esperar(self, parar):
+            return False
+
+    monkeypatch.setattr(service, "Reintentos", Reintentos)
+    monkeypatch.setattr(service, "Configberry", configberry)
+
+    service.run_service_logic()
+
+    assert len(intentos) == 3
+    assert servicio["pasos"][-1] == "detenido"
+
+
+def test_mientras_no_se_puede_leer_la_configuracion_la_notificacion_lo_dice(servicio,
+                                                                           monkeypatch):
+    """Sin esto quedaba el "Iniciando…" del arranque todo el tiempo que durara."""
+    class Reintentos:
+        def esperar(self, parar):
+            return False
+
+    monkeypatch.setattr(service, "Reintentos", Reintentos)
+    servicio["adoptado"] = [RuntimeError("config.ini ilegible")] * 3 + [False]
+
+    service.run_service_logic()
+
+    pasos = servicio["pasos"]
+    avisos = [paso for paso in pasos if isinstance(paso, tuple)]
+    assert avisos == [("notificación", "No está imprimiendo",
+                       "No se puede leer la configuración")], "una vez, no en cada intento"
+    assert pasos.index("quitar la notificación") < pasos.index("detenido")
+
+
+def test_si_la_configuracion_se_lee_de_entrada_no_hay_nada_que_avisar(servicio):
+    servicio["adoptado"] = [False]
+
+    service.run_service_logic()
+
+    assert "quitar la notificación" not in servicio["pasos"], "ni se llegó a armar"
 
 
 def test_la_salud_de_android_se_publica_en_el_estado_del_servicio(servicio):
