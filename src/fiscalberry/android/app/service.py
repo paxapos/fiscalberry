@@ -832,8 +832,8 @@ def _detener_servicios():
     pedido = False
     if controlador is not None:
         try:
-            # NO usar stop(): en este proceso (sin Kivy) cae en stop_for_cli(),
-            # que hace sys.exit(0) y mata el servicio.
+            # NO usar stop(): fuera de la GUI termina el proceso, y con él el
+            # servicio.
             controlador._stop_services_only()
         except Exception as e:
             logger.error(f"Error al detener los servicios: {e}")

@@ -65,6 +65,18 @@ def test_si_la_pantalla_no_abre_el_error_queda_en_la_carpeta_privada(android, ca
     assert "No module named 'kivy.uix.nada'" in capsys.readouterr().err, "y en logcat"
 
 
+def test_la_prueba_en_el_emulador_busca_este_mismo_aviso():
+    """El script da por rota la app cuando ve en logcat que la pantalla no
+    abrió: tiene que buscar el texto que de verdad se escribe."""
+    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(raiz, "build_tools", "probar_en_emulador.sh"),
+              encoding="utf-8") as fuente:
+        script = fuente.read()
+
+    assert script.count(entrada.NO_PUDO_ABRIR) == 2
+    assert "FATAL ERROR in" not in script
+
+
 def test_no_se_escribe_fuera_de_la_carpeta_privada(android, monkeypatch):
     escritos = []
     abrir = builtins.open

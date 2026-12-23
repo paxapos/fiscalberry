@@ -238,8 +238,8 @@ terminar() {
         fi
         # Que Python termine es un error, salvo en dos etapas: sin vincular el
         # servicio termina a propósito, y sin permiso de batería lo mata la prueba.
-        terminado="FATAL ERROR in|Python for android ended"
-        case "$nombre" in sin-vincular|sin-permiso-de-bateria) terminado="FATAL ERROR in" ;; esac
+        terminado="La pantalla de Fiscalberry no pudo abrir|Python for android ended"
+        case "$nombre" in sin-vincular|sin-permiso-de-bateria) terminado="La pantalla de Fiscalberry no pudo abrir" ;; esac
         if grep -qE "$terminado" "$archivo"; then
             grep -B30 -E "$terminado" "$archivo" | grep python | tail -45
             falla "Python terminó con error en la etapa '$nombre'"

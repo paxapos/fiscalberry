@@ -59,6 +59,19 @@ def test_nunca_verde_si_mqtt_no_esta_conectado(mqtt):
     assert r.impresion.nivel != OK
 
 
+def test_nunca_verde_si_mqtt_esta_conectado_pero_le_falta_algo_para_recibir():
+    """Suscripto pero sin la cola enlazada no llega ninguna comanda: el
+    servicio lo deja dicho en el `ultimo_error` de MQTT."""
+    estado = _estado(sio=True, mqtt="conectado")
+    estado["mqtt"]["ultimo_error"] = "no se pudo enlazar la cola"
+
+    r = resumir(estado, ahora=AHORA)
+
+    assert r.nivel == ATENCION
+    assert r.mensaje != pantalla.LISTO
+    assert r.impresion.nivel == ATENCION
+
+
 def test_nunca_verde_si_socketio_no_esta_conectado():
     r = resumir(_estado(sio=False, sio_error="timeout", sio_en=4), ahora=AHORA)
 

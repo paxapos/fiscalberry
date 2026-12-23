@@ -80,6 +80,9 @@ def resumir(estado, ahora=None):
     sio_conectado = bool(sio.get("conectado"))
     estado_mqtt = mqtt.get("estado") or "detenido"
     mqtt_conectado = estado_mqtt == "conectado"
+    # Suscripto no alcanza: si al servicio le falta algo para recibir (la cola
+    # sin enlazar) lo deja dicho en `ultimo_error` y no llega ninguna comanda.
+    mqtt_recibe = mqtt_conectado and not mqtt.get("ultimo_error")
     fase = estado.get("fase")
 
     sio_en = _segundos(sio.get("proximo_intento_en"), atraso)
@@ -94,8 +97,10 @@ def resumir(estado, ahora=None):
     else:
         servidor = Canal("conectando…", ATENCION)
 
-    if mqtt_conectado:
+    if mqtt_recibe:
         impresion = Canal("conectada", OK)
+    elif mqtt_conectado:
+        impresion = Canal("preparando la cola…", ATENCION)
     elif estado_mqtt == "conectando":
         impresion = Canal("conectando…", ATENCION)
     elif estado_mqtt == "esperando":
@@ -112,8 +117,11 @@ def resumir(estado, ahora=None):
     except Exception:
         problema = None
 
-    if sio_conectado and mqtt_conectado:
+    if sio_conectado and mqtt_recibe:
         nivel, mensaje, detalle = OK, LISTO, ""
+    elif mqtt_conectado and not mqtt_recibe:
+        nivel, mensaje = ATENCION, "Conectando la impresión…"
+        detalle = "Todavía no llegan comandas. Se sigue intentando solo."
     elif estado.get("red") is False:
         nivel, mensaje = PROBLEMA, "Sin internet"
         detalle = "Revisá el wifi o la red de este equipo. Se vuelve a conectar solo."

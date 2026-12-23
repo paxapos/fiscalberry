@@ -23,6 +23,9 @@ TOPE_DEL_ARCHIVO_DE_CAIDAS = 256 * 1024
 # Cuánto del archivo se copia al log (el final: lo último que pasó).
 MAXIMO_DEL_RASTRO = 30000
 
+# Lo busca build_tools/probar_en_emulador.sh en logcat.
+NO_PUDO_ABRIR = "La pantalla de Fiscalberry no pudo abrir"
+
 CAIDA_ANTERIOR = "La vez anterior la pantalla se cerró por un error y dejó este rastro"
 
 
@@ -82,7 +85,7 @@ def main():
         runpy.run_module('fiscalberry.desktop.main', run_name='__main__')
     except Exception:
         rastro = traceback.format_exc()
-        print(f"La pantalla de Fiscalberry no pudo abrir:\n{rastro}", file=sys.stderr)
+        print(f"{NO_PUDO_ABRIR}:\n{rastro}", file=sys.stderr)
         _anotar_caida(rastro)
         sys.exit(1)
 

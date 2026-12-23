@@ -139,8 +139,9 @@ casos:
    - `motivo`: el error que devolvió Android o, si no devolvió ninguno, que
      descartó el pedido.
 
-   Cada rechazo pisa al anterior. El Java no lo borra nunca: lo borra quien lo
-   muestra. En un equipo sin vincular no se escribe ni se avisa nada.
+   Cada rechazo pisa al anterior. El Java no lo borra nunca: lo borra el
+   servicio de Python cuando Android ya lo tiene corriendo en primer plano.
+   En un equipo sin vincular no se escribe ni se avisa nada.
 
 Por eso el permiso de batería es la pieza de la que depende todo lo demás: con
 él, el servicio vuelve solo en la próxima pasada del vigía; sin él, lo más que
