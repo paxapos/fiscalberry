@@ -334,7 +334,9 @@ class Etapa:
 
     def mqtt_cifrado(self):
         """El servidor pasa a mandar el broker por TLS, con una CA propia: el
-        equipo cambia de conexión, valida el certificado con esa CA e imprime."""
+        equipo cambia de conexión, valida el certificado con esa CA e imprime.
+        Antes se le manda una CA que no firmó ese certificado: no tiene que
+        presentarse, o le daría la contraseña a cualquiera."""
         banco, informe = self.banco, self.informe
         if not banco.puerto_mqtt_cifrado:
             informe.aviso("en esta máquina no hay openssl: no se prueba MQTT por TLS")
@@ -342,10 +344,28 @@ class Etapa:
         conexiones = len(banco.conexiones_sio_del_equipo())
         cifradas = len(banco.conexiones_mqtt_cifradas_del_equipo())
 
+        def presentaciones():
+            return len(banco.conexiones_mqtt_cifradas_del_equipo())
+
+        def rechazado():
+            error = (self._estado().get("mqtt") or {}).get("ultimo_error") or ""
+            return "certificate" in error.lower()
+
+        banco.pasar_a_mqtt_cifrado(con_otra_ca=True)
+        self.esperar("que el estado diga que no aceptó el certificado del broker",
+                     lambda: presentaciones() > cifradas or rechazado(), self.plazos.recuperacion)
+        # Lo que tarda en volver a intentar, un par de veces.
+        time.sleep(5)
+        if presentaciones() > cifradas:
+            raise Falla("aceptó un broker con un certificado que no firmó la CA que mandó el "
+                        "servidor")
+        informe.bien("no acepta un broker con un certificado que no firmó la CA que mandó el "
+                     "servidor")
+
         banco.pasar_a_mqtt_cifrado()
         informe.medir("conectado a MQTT por TLS", self.esperar(
             "conectarse al broker por TLS",
-            lambda: len(banco.conexiones_mqtt_cifradas_del_equipo()) > cifradas,
+            lambda: presentaciones() > cifradas,
             self.plazos.recuperacion))
         self.imprimir(["cifrado-1", "cifrado-2"])
         self.una_sola_vez("cifrado-", ["cifrado-1", "cifrado-2"])

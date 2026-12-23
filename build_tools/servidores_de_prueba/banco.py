@@ -312,7 +312,8 @@ class Banco:
         con_tls = []
         if self.puerto_mqtt_cifrado:
             con_tls = ["--mqtt-tls-puerto", str(self.puerto_mqtt_cifrado),
-                       "--mqtt-ca", os.path.join(carpeta_del_broker, "ca.pem")]
+                       "--mqtt-ca", os.path.join(carpeta_del_broker, "ca.pem"),
+                       "--mqtt-otra-ca", os.path.join(carpeta_del_broker, "otra-ca.pem")]
         self.pasarela = Servidor(
             "pasarela", "pasarela.py",
             ["--puerto", str(puerto_pasarela), "--mqtt-host", direccion,
@@ -369,12 +370,13 @@ class Banco:
         return [e for e in self.broker.eventos("mqtt_conexion")
                 if e.get("cliente") == self.equipo.cliente_mqtt]
 
-    def pasar_a_mqtt_cifrado(self):
+    def pasar_a_mqtt_cifrado(self, con_otra_ca=False):
         """Desde ahora la pasarela informa el broker por TLS, y se lo avisa al
-        equipo conectado, que tiene que cambiarse de conexión."""
+        equipo conectado, que tiene que cambiarse de conexión. `con_otra_ca`:
+        la autoridad que manda no es la que firmó el certificado del broker."""
         pedido = urllib.request.Request(
             f"http://{LOCAL}:{self.pasarela.puerto}/prueba/mqtt-cifrado",
-            data=json.dumps({"activo": True}).encode("utf-8"),
+            data=json.dumps({"activo": True, "con_otra_ca": con_otra_ca}).encode("utf-8"),
             headers={"Content-Type": "application/json"})
         # Sin el proxy que pueda tener configurado esta máquina: es local.
         abridor = urllib.request.build_opener(urllib.request.ProxyHandler({}))

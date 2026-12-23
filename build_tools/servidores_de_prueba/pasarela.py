@@ -35,9 +35,10 @@ from servidores_de_prueba.eventos import Registro
 NAMESPACE = "/paxaprinter"
 
 
-def config_del_broker(opciones, uuid, cifrado):
+def config_del_broker(opciones, uuid, cifrado, con_otra_ca=False):
     """Lo que viaja en `start_rabbit`. Con `cifrado`, el broker por TLS y la
-    autoridad que firmó su certificado, como texto."""
+    autoridad que firmó su certificado, como texto; `con_otra_ca`, una que no
+    lo firmó: el equipo tiene que rechazar al broker."""
     broker = {
         "host": opciones.mqtt_host,
         "mqtt_port": str(opciones.mqtt_puerto),
@@ -47,7 +48,8 @@ def config_del_broker(opciones, uuid, cifrado):
         "queue": uuid,
     }
     if cifrado:
-        with open(opciones.mqtt_ca, encoding="utf-8") as archivo:
+        ca = opciones.mqtt_otra_ca if con_otra_ca else opciones.mqtt_ca
+        with open(ca, encoding="utf-8") as archivo:
             broker.update(mqtt_port=str(opciones.mqtt_tls_puerto), use_tls=True,
                           ca_cert=archivo.read())
     return {
@@ -70,7 +72,7 @@ def crear_app(opciones, registro):
     app = web.Application()
     sio.attach(app)
 
-    cifrado = {"activo": False}
+    cifrado = {"activo": False, "con_otra_ca": False}
     equipos = {}
 
     async def mandar_start_rabbit(sid, uuid):
@@ -78,8 +80,8 @@ def crear_app(opciones, registro):
         # emite antes el cliente lo descarta.
         await asyncio.sleep(opciones.demora_start_rabbit)
         try:
-            await sio.emit("start_rabbit", config_del_broker(opciones, uuid, cifrado["activo"]),
-                           to=sid, namespace=NAMESPACE)
+            config = config_del_broker(opciones, uuid, cifrado["activo"], cifrado["con_otra_ca"])
+            await sio.emit("start_rabbit", config, to=sid, namespace=NAMESPACE)
         except Exception as e:
             registro.anotar("start_rabbit", sid=sid, uuid=uuid, enviado=False, error=str(e))
             return
@@ -113,10 +115,12 @@ def crear_app(opciones, registro):
 
     async def mqtt_cifrado(pedido):
         """Para la prueba, no es de PaxaPos: desde ahora el broker que se informa
-        es el cifrado (o deja de serlo), y se les avisa a los equipos conectados."""
+        es el cifrado (o deja de serlo), y se les avisa a los equipos conectados.
+        Con `con_otra_ca` se manda una autoridad que no firmó su certificado."""
         cuerpo = await _json(pedido)
         cifrado["activo"] = bool(cuerpo.get("activo")) and opciones.mqtt_tls_puerto is not None
-        registro.anotar("mqtt_cifrado", activo=cifrado["activo"], equipos=len(equipos))
+        cifrado["con_otra_ca"] = bool(cuerpo.get("con_otra_ca"))
+        registro.anotar("mqtt_cifrado", equipos=len(equipos), **cifrado)
         for sid, uuid in list(equipos.items()):
             sio.start_background_task(mandar_start_rabbit, sid, uuid)
         return web.json_response({"ok": True, "activo": cifrado["activo"]})
@@ -149,6 +153,9 @@ def leer_opciones(argv=None):
                         help="puerto TLS del broker, para cuando se pide el broker cifrado")
     parser.add_argument("--mqtt-ca", default=None,
                         help="archivo con la autoridad que firmó el certificado del broker")
+    parser.add_argument("--mqtt-otra-ca", default=None,
+                        help="archivo con una autoridad que no lo firmó, para probar que el "
+                             "equipo rechaza al broker")
     parser.add_argument("--usuario", default="fiscalberry")
     parser.add_argument("--clave", default="fiscalberry")
     parser.add_argument("--tenant", default="emulador-ci")

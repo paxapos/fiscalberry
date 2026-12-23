@@ -110,7 +110,8 @@ def hacer_certificados(carpeta, direcciones):
     válido para las `direcciones` por las que lo ven los equipos.
 
     Como un broker de producción con una CA que no es pública: el equipo solo
-    lo acepta si el servidor le manda esa CA.
+    lo acepta si el servidor le manda esa CA. Queda además `otra-ca.pem`, una
+    autoridad que no firmó nada, para comprobar que con ella no lo acepta.
     """
     with open(os.path.join(carpeta, "ca.cnf"), "w", encoding="utf-8") as archivo:
         archivo.write(
@@ -124,8 +125,9 @@ def hacer_certificados(carpeta, direcciones):
             "extendedKeyUsage = serverAuth\nsubjectKeyIdentifier = hash\n"
             "authorityKeyIdentifier = keyid\n"
             "subjectAltName = " + ",".join(f"IP:{direccion}" for direccion in direcciones) + "\n")
-    _openssl(carpeta, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-             "-config", "ca.cnf", "-keyout", "ca.key", "-out", "ca.pem")
+    for autoridad in ("ca", "otra-ca"):
+        _openssl(carpeta, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                 "-config", "ca.cnf", "-keyout", f"{autoridad}.key", "-out", f"{autoridad}.pem")
     _openssl(carpeta, "req", "-new", "-newkey", "rsa:2048", "-nodes",
              "-subj", "/CN=Broker de prueba de Fiscalberry",
              "-keyout", "servidor.key", "-out", "servidor.csr")

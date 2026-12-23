@@ -99,7 +99,7 @@ def test_el_certificado_del_broker_vale_para_las_direcciones_por_las_que_lo_ven(
     puerto = escucha.getsockname()[1]
 
     def atender():
-        for _ in range(3):
+        for _ in range(4):
             try:
                 conexion, _origen = escucha.accept()
                 with del_servidor.wrap_socket(conexion, server_side=True) as cifrada:
@@ -119,8 +119,10 @@ def test_el_certificado_del_broker_vale_para_las_direcciones_por_las_que_lo_ven(
     con_la_ca = ssl.create_default_context(cadata=ca)
     conectar(con_la_ca, "127.0.0.1")
     conectar(con_la_ca, "10.0.2.2")
-    with pytest.raises(ssl.SSLCertVerificationError):
-        conectar(ssl.create_default_context(), "127.0.0.1")
+    otra_ca = (tmp_path / "otra-ca.pem").read_text(encoding="utf-8")
+    for no_la_firmo in (ssl.create_default_context(), ssl.create_default_context(cadata=otra_ca)):
+        with pytest.raises(ssl.SSLCertVerificationError):
+            conectar(no_la_firmo, "127.0.0.1")
     escucha.close()
     assert "PRIVATE KEY" not in ca
 
@@ -158,6 +160,19 @@ def test_la_pasarela_puede_mandar_el_broker_cifrado_con_su_ca(tmp_path):
     assert config["RabbitMq"]["use_tls"] is True
     assert config["RabbitMq"]["ca_cert"] == ca.read_text(encoding="utf-8")
     assert config["RabbitMq"]["host"] == "10.0.2.2"
+
+
+def test_la_pasarela_puede_mandar_una_ca_que_no_firmo_el_certificado(tmp_path):
+    otra_ca = tmp_path / "otra-ca.pem"
+    otra_ca.write_text("-----BEGIN CERTIFICATE-----\nxyz\n-----END CERTIFICATE-----\n",
+                       encoding="utf-8")
+    pasarela, opciones = _opciones_de_la_pasarela(
+        tmp_path, "--mqtt-tls-puerto", "8883", "--mqtt-otra-ca", str(otra_ca))
+
+    config = pasarela.config_del_broker(opciones, "equipo-1", cifrado=True, con_otra_ca=True)
+
+    assert config["RabbitMq"]["use_tls"] is True
+    assert config["RabbitMq"]["ca_cert"] == otra_ca.read_text(encoding="utf-8")
 
 
 def test_el_banco_distingue_las_conexiones_que_entraron_por_la_puerta_cifrada():

@@ -81,14 +81,19 @@ def test_las_partes_comunes_pasan_contra_un_fiscalberry_de_escritorio(banco, cap
     assert etapa.correr("conecta e imprime", etapa.conecta_e_imprime, sanear=False)
     assert etapa.correr("se cae la pasarela", etapa.se_cae_la_pasarela)
     assert etapa.correr("se cae el broker", etapa.se_cae_el_broker)
+    vueltas = []
+    assert etapa.correr("la red queda muda",
+                        lambda: etapa.la_red_queda_muda(lambda: vueltas.append(1)))
+    assert len(vueltas) > 1, "durante el corte no se siguió mirando la pantalla"
     assert etapa.correr("matan al servicio", etapa.matan_al_servicio)
 
     assert informe.fallas == [], capsys.readouterr().out
     for medida in ("conectado a todo desde que se abre la app", "vuelve Socket.IO",
-                   "vuelve MQTT", "impreso lo que llegó con el servicio muerto"):
+                   "vuelve MQTT", "nota el corte mudo de Socket.IO", "nota el corte mudo de MQTT",
+                   "impreso lo que llegó con el servicio muerto"):
         assert medida in informe.mediciones
     assert banco.impresos() == ["arranque-1", "arranque-2", "pasarela-1", "broker-1",
-                                "broker-2", "muerto-1"]
+                                "broker-2", "mudo-1", "mudo-2", "muerto-1"]
 
 
 def test_pasa_al_broker_cifrado_cuando_el_servidor_se_lo_manda(banco, capsys):
@@ -105,6 +110,34 @@ def test_pasa_al_broker_cifrado_cuando_el_servidor_se_lo_manda(banco, capsys):
     assert "conectado a MQTT por TLS" in informe.mediciones
     assert len(banco.conexiones_mqtt_cifradas_del_equipo()) == 1
     assert banco.impresos() == ["arranque-1", "arranque-2", "cifrado-1", "cifrado-2"]
+
+
+SIN_VALIDAR_CERTIFICADOS = """\
+import ssl
+_de_verdad = ssl.create_default_context
+def _sin_validar(*args, **opciones):
+    opciones.pop("cadata", None)
+    contexto = _de_verdad(*args, **opciones)
+    contexto.check_hostname = False
+    contexto.verify_mode = ssl.CERT_NONE
+    return contexto
+ssl.create_default_context = _sin_validar
+"""
+
+
+def test_un_equipo_que_no_valida_certificados_no_pasa(banco, tmp_path, capsys):
+    """Le mandaría la contraseña del broker a cualquiera que se ponga en el medio."""
+    (tmp_path / "sitecustomize.py").write_text(SIN_VALIDAR_CERTIFICADOS, encoding="utf-8")
+    banco.equipo.matar()
+    banco.equipo._entorno["PYTHONPATH"] += os.pathsep + str(tmp_path)
+    banco.equipo.levantar()
+    informe = prueba.Informe()
+    etapa = prueba.Etapa(banco, informe, _plazos_de_pc(), paso_de_sondeo=0.1)
+
+    assert not etapa.correr("MQTT cifrado", etapa.mqtt_cifrado)
+
+    assert len(informe.fallas) == 1, capsys.readouterr().out
+    assert "aceptó un broker con un certificado que no firmó la CA" in informe.fallas[0]
 
 
 def test_una_parte_que_no_se_cumple_queda_como_falla_y_las_siguientes_corren(banco, capsys):
