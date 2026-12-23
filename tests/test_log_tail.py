@@ -113,6 +113,69 @@ def test_una_traza_no_queda_cortada_por_lineas_del_otro_proceso(tmp_path):
     assert lineas[-1] == "2026-12-04 22:00:09 [service:7] INFO A: sigue"
 
 
+def test_un_mensaje_de_varias_lineas_con_fechas_adentro_no_se_desarma(tmp_path):
+    """El rastro de una caída que el servicio copia a su log trae líneas que
+    empiezan con la fecha del día en que pasó. No son registros: ordenadas por
+    esa fecha se iban al principio, lejos de su encabezado, y con el tope
+    quedaban fuera de lo que muestra "Ver Logs"."""
+    ruta = _dos_logs(
+        tmp_path,
+        "2026-12-04 22:00:05 [service:7] ERROR AndroidService: dejó este rastro:\n"
+        "2026-12-01 03:10:00 El servicio de impresión terminó por un error sin atajar\n"
+        "Traceback (most recent call last):\n"
+        "ImportError: wrong ELF class\n"
+        "2026-12-04 22:00:06 [service:7] INFO AndroidService: sigue\n",
+        "2026-12-04 21:59:00 [app:9] INFO GUI: antes\n"
+        "2026-12-04 22:00:05 [app:9] INFO GUI: a la vez\n")
+
+    assert readLogTail(path=ruta).splitlines() == [
+        "2026-12-04 21:59:00 [app:9] INFO GUI: antes",
+        "2026-12-04 22:00:05 [service:7] ERROR AndroidService: dejó este rastro:",
+        "2026-12-01 03:10:00 El servicio de impresión terminó por un error sin atajar",
+        "Traceback (most recent call last):",
+        "ImportError: wrong ELF class",
+        "2026-12-04 22:00:05 [app:9] INFO GUI: a la vez",
+        "2026-12-04 22:00:06 [service:7] INFO AndroidService: sigue",
+    ]
+
+
+def test_se_reconoce_donde_empieza_un_registro():
+    from fiscalberry.common.fiscalberry_logger import comienzo_de_registro
+
+    assert comienzo_de_registro(
+        "2026-12-04 22:00:05 [service:7] ERROR AndroidService: algo") == "2026-12-04 22:00:05"
+    assert comienzo_de_registro("2026-12-04 22:00:05 [actualizador:123] INFO X: y")
+    assert comienzo_de_registro("2026-12-01 03:10:00 El servicio terminó") is None
+    assert comienzo_de_registro("Traceback (most recent call last):") is None
+    assert comienzo_de_registro("") is None
+
+
+def test_el_formato_del_archivo_es_el_que_se_reconoce(tmp_path, monkeypatch):
+    """Si cambia el formato de las líneas tiene que cambiar con él cómo se las
+    reconoce al juntar los registros."""
+    import logging
+
+    from fiscalberry.common import fiscalberry_logger as registro
+
+    raiz = logging.getLogger()
+    nivel, antes = raiz.level, list(raiz.handlers)
+    monkeypatch.setattr(registro, "_file_handler", None)
+    monkeypatch.setattr(registro, "_motivo_sin_archivo", None)
+    monkeypatch.setattr(registro, "_log_dir", lambda: str(tmp_path))
+    try:
+        registro.setup_file_logging(role="service")
+        logging.getLogger("AndroidService").warning("una línea\ny su continuación")
+    finally:
+        for handler in list(raiz.handlers):
+            if handler not in antes:
+                raiz.removeHandler(handler)
+                handler.close()
+        raiz.setLevel(nivel)
+
+    lineas = (tmp_path / "fiscalberry.log").read_text(encoding="utf-8").splitlines()
+    assert [bool(registro.comienzo_de_registro(linea)) for linea in lineas[-2:]] == [True, False]
+
+
 def test_juntos_tampoco_pasan_del_tope_y_queda_lo_mas_nuevo(tmp_path):
     ruta = _dos_logs(
         tmp_path,

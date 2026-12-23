@@ -74,7 +74,7 @@ def test_en_escritorio_todos_escriben_fiscalberry_log(carpeta, rol):
 
 
 def test_la_ruta_del_log_del_servicio_no_depende_de_quien_pregunta(carpeta, monkeypatch):
-    """Scripts, soporte y el archivo de caídas se ubican por esta ruta."""
+    """Scripts y soporte se ubican por esta ruta."""
     _en_android(monkeypatch)
     registro.setup_file_logging(role="app")
 

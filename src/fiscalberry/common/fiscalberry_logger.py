@@ -99,8 +99,12 @@ _file_handler = None
 # rastro de lo que pasó Y sin manera de enterarse de que no lo había.
 _motivo_sin_archivo = None
 
-# Cómo empieza una línea del registro (ver el formato en setup_file_logging).
-_FECHA_DE_LINEA = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+# Cómo empieza un registro (ver el formato en setup_file_logging): la fecha, el
+# rol y el PID del proceso, y el nivel. La fecha sola no alcanza: un mensaje de
+# varias líneas puede traer líneas que empiezan con una (el rastro de una caída
+# anterior, por ejemplo).
+_COMIENZO_DE_REGISTRO = re.compile(
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[[^\]]+:\d+\] [A-Z]+ ")
 
 
 def _log_dir():
@@ -217,19 +221,26 @@ def _leer_final(ruta, max_bytes):
     return datos.decode("utf-8", errors="replace")
 
 
+def comienzo_de_registro(linea):
+    """
+    La fecha y hora de `linea` si con ella empieza un registro; None si es la
+    continuación de un mensaje de varias líneas (una traza).
+    """
+    comienzo = _COMIENZO_DE_REGISTRO.match(linea)
+    return comienzo.group(1) if comienzo else None
+
+
 def _juntar_por_hora(textos, max_bytes):
     """
-    Las líneas de varios registros en el orden en que pasaron. Una línea sin
-    fecha (una traza) va pegada a la anterior de su mismo archivo; con la
+    Las líneas de varios registros en el orden en que pasaron. La continuación
+    de un mensaje (una traza) va pegada al comienzo de su registro; con la
     misma hora, primero las del primer registro.
     """
     lineas = []
     for orden, texto in enumerate(textos):
         hora = ""
         for numero, linea in enumerate(texto.splitlines()):
-            fecha = _FECHA_DE_LINEA.match(linea)
-            if fecha:
-                hora = fecha.group(0)
+            hora = comienzo_de_registro(linea) or hora
             lineas.append((hora, orden, numero, linea))
     lineas.sort(key=lambda entrada: entrada[:3])
 
