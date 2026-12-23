@@ -59,7 +59,11 @@ PROCESO_UI = PKG
 PROCESO_SERVICIO = PKG + ":service_fiscalberryservice"
 ACTIVIDAD = PKG + "/org.kivy.android.PythonActivity"
 SERVICIO = PKG + "/.ServiceFiscalberryservice"
+CANDADO_DE_CPU = "Fiscalberry:ServiceWakeLock"
 ID_DEL_VIGIA = 4801
+# Los números de las dos notificaciones de la app (Avisos.java).
+NOTIFICACION_DEL_SERVICIO = 1
+NOTIFICACION_NO_ESTA_IMPRIMIENDO = 2
 # Cómo ve el emulador a la máquina que lo corre (su 127.0.0.1).
 DIRECCION_DEL_ANFITRION = "10.0.2.2"
 TENANT = "emulador-ci"
@@ -142,6 +146,7 @@ class Etapa:
         self.informe = informe
         self.plazos = plazos
         self._paso = paso_de_sondeo
+        self._reemplazos_antes = 0
 
     # -- apoyo --------------------------------------------------------------
 
@@ -177,10 +182,11 @@ class Etapa:
             raise Falla(f"por la impresora salió {impresos} y tenía que salir {esperados}")
 
     def sin_reemplazos(self):
-        reemplazos = self.banco.reemplazos_mqtt_del_equipo()
+        """Durante la parte que está corriendo; lo de una anterior ya se informó."""
+        reemplazos = len(self.banco.reemplazos_mqtt_del_equipo()) - self._reemplazos_antes
         if reemplazos:
             raise Falla("el broker cerró una conexión del equipo porque llegó otra con el "
-                        f"mismo identificador ({len(reemplazos)} vez/veces): dos conexiones "
+                        f"mismo identificador ({reemplazos} vez/veces): dos conexiones "
                         "MQTT del mismo equipo se pisan")
 
     def sanear(self):
@@ -198,12 +204,15 @@ class Etapa:
                      self.equipo.conectado, self.plazos.vuelta_del_servicio)
 
     def correr(self, titulo, parte, sanear=True):
-        """Corre una parte. True si pasó."""
+        """Corre una parte y, al final, mira que en ella el equipo no haya
+        tenido dos conexiones MQTT a la vez. True si pasó."""
         self.informe.paso(titulo)
         try:
             if sanear:
                 self.sanear()
+            self._reemplazos_antes = len(self.banco.reemplazos_mqtt_del_equipo())
             parte()
+            self.sin_reemplazos()
             return True
         except Falla as e:
             self.informe.falla(f"{titulo}: {e}")
@@ -257,7 +266,6 @@ class Etapa:
             e["job_id"] for e in banco.pasarela.eventos("confirmacion")
             if e["ok"] and str(e["job_id"]).startswith("arranque-")) == trabajos, 20)
         informe.bien("imprimió dos trabajos, una vez cada uno, y se los confirmó al servidor")
-        self.sin_reemplazos()
 
     def se_cae_la_pasarela(self):
         banco, informe = self.banco, self.informe
@@ -291,7 +299,6 @@ class Etapa:
                         "se recicló sin motivo")
         informe.bien("volvió a conectarse a la pasarela sin tocar la conexión MQTT")
         self.una_sola_vez("pasarela-", ["pasarela-1"])
-        self.sin_reemplazos()
 
     def se_cae_el_broker(self):
         banco, informe = self.banco, self.informe
@@ -324,7 +331,6 @@ class Etapa:
             raise Falla("la caída del broker hizo reciclar un Socket.IO que andaba")
         informe.bien("volvió a conectarse al broker, imprimió lo pendiente en orden y no "
                      "tocó Socket.IO")
-        self.sin_reemplazos()
 
     def mqtt_cifrado(self):
         """El servidor pasa a mandar el broker por TLS, con una CA propia: el
@@ -402,7 +408,6 @@ class Etapa:
                      lambda: "mudo-2" in self._impresos("mudo-"), self.plazos.impresion)
         self.una_sola_vez("mudo-", ["mudo-1", "mudo-2"])
         informe.bien("notó el corte, volvió sola cuando volvió la red e imprimió lo pendiente")
-        self.sin_reemplazos()
 
     def matan_al_servicio(self):
         banco, informe = self.banco, self.informe
@@ -432,7 +437,6 @@ class Etapa:
                      self.plazos.recuperacion)
         informe.bien("el servicio volvió solo, se conectó e imprimió una sola vez lo que "
                      "llegó mientras estaba muerto")
-        self.sin_reemplazos()
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +542,30 @@ def procesos_en(salida_de_ps):
         if len(campos) >= 3 and campos[1].isdigit():
             procesos.setdefault(campos[-1], int(campos[1]))
     return procesos
+
+
+# Los volcados de `dumpsys` traen, además de lo vigente, historiales y ajustes
+# que nombran lo mismo: cada cosa se busca solo en la lista de lo que hay ahora.
+
+def candado_de_cpu_tomado(volcado, etiqueta):
+    """¿`dumpsys power` lista ese candado entre los tomados (y no anulado)?"""
+    tomados = re.search(r"^Wake Locks: size=.*\n((?:[ \t]+\S.*\n)*)", volcado, re.M)
+    return bool(tomados and re.search(
+        rf"^\s+PARTIAL_WAKE_LOCK\s+'{re.escape(etiqueta)}'(?!.* DISABLED\b)",
+        tomados.group(1), re.M))
+
+
+def notificacion_publicada(volcado, paquete, numero):
+    """¿`dumpsys notification` lista esa notificación del paquete como publicada?"""
+    publicadas = re.search(r"^  Notification List:\n(.*?)(?=^  \S|\Z)", volcado, re.M | re.S)
+    return bool(publicadas and re.search(
+        rf"NotificationRecord\(\S+ pkg={re.escape(paquete)} user=\S+ id={numero} ",
+        publicadas.group(1)))
+
+
+def vigia_programado(volcado):
+    """¿`dumpsys jobscheduler` lista el trabajo del vigía entre los registrados?"""
+    return re.search(rf"^\s*JOB #\S+/{ID_DEL_VIGIA}: .*\.Vigia\b", volcado, re.M) is not None
 
 
 # Las dos formas: desde Android 8 hace falta `ps -A` para ver todo; en Android
@@ -658,9 +686,16 @@ class EquipoAndroid:
         adb.shell("svc data enable")
 
     def resuelve_nombres_de_internet(self):
-        """`ping` muestra la dirección en su primera línea solo si pudo resolver el nombre."""
+        """Lo dice `ping`: si resolvió el nombre empieza por la dirección, y si
+        no, se queja del nombre. Falla si no dice ninguna de las dos cosas."""
         salida = self.adb.shell(f"ping -c 1 -W 3 {NOMBRE_DE_INTERNET} 2>&1", limite=90)
-        return bool(re.search(r"^PING ", salida, re.M))
+        nombre = re.escape(NOMBRE_DE_INTERNET)
+        if re.search(rf"^ping {nombre} ", salida, re.M | re.I):
+            return True
+        if re.search(rf"^(\S*/)?ping: .*{nombre}", salida, re.M):
+            return False
+        raise Falla("no se pudo saber si el emulador resuelve nombres de Internet "
+                    f"(`ping {NOMBRE_DE_INTERNET}` dijo {salida.strip()!r})")
 
     def tiene_nc(self):
         return bool(self.adb.shell("command -v nc").strip())
@@ -763,10 +798,10 @@ class EtapaAndroid(Etapa):
         informe, equipo = self.informe, self.equipo
         faltas = []
 
-        if "Fiscalberry:ServiceWakeLock" in equipo.volcar("power"):
-            informe.bien("el servicio tiene tomado el candado de CPU (Fiscalberry:ServiceWakeLock)")
+        if candado_de_cpu_tomado(equipo.volcar("power"), CANDADO_DE_CPU):
+            informe.bien(f"el servicio tiene tomado el candado de CPU ({CANDADO_DE_CPU})")
         else:
-            faltas.append("el candado de CPU (Fiscalberry:ServiceWakeLock) no figura en "
+            faltas.append(f"el candado de CPU ({CANDADO_DE_CPU}) no figura entre los tomados en "
                           "`dumpsys power`: con la pantalla apagada el equipo puede dormirse")
 
         wifi = equipo.volcar("wifi")
@@ -784,18 +819,17 @@ class EtapaAndroid(Etapa):
         else:
             faltas.append("el servicio no figura en primer plano en `dumpsys activity services`")
 
-        notificaciones = equipo.volcar("notification")
-        if re.search(rf"pkg={re.escape(PKG)}\b", notificaciones):
+        if notificacion_publicada(equipo.volcar("notification"), PKG, NOTIFICACION_DEL_SERVICIO):
             informe.bien("la notificación fija del servicio está publicada")
         else:
-            faltas.append("la notificación del servicio no figura en `dumpsys notification`")
+            faltas.append("la notificación del servicio no figura entre las publicadas en "
+                          "`dumpsys notification`")
 
-        trabajos = equipo.volcar("jobscheduler")
-        if re.search(rf"{ID_DEL_VIGIA}\b.*Vigia|Vigia.*\b{ID_DEL_VIGIA}\b|/{ID_DEL_VIGIA}\b",
-                     trabajos) and "Vigia" in trabajos:
+        if vigia_programado(equipo.volcar("jobscheduler")):
             informe.bien(f"el vigía está programado (trabajo {ID_DEL_VIGIA})")
         else:
-            faltas.append(f"el vigía (trabajo {ID_DEL_VIGIA}) no figura en `dumpsys jobscheduler`")
+            faltas.append(f"el vigía (trabajo {ID_DEL_VIGIA}) no figura entre los trabajos "
+                          "programados en `dumpsys jobscheduler`")
 
         if faltas:
             raise Falla("; ".join(faltas))
@@ -820,6 +854,16 @@ class EtapaAndroid(Etapa):
         adb.shell("wm dismiss-keyguard")
         adb.shell("input keyevent KEYCODE_MENU")
 
+    def _reposo_y_pantalla(self):
+        """(estado del reposo profundo, estado de la pantalla), como los dice Android."""
+        pantalla = re.search(r"mWakefulness=(\w+)", self.equipo.volcar("power"))
+        return (self._adb.shell("dumpsys deviceidle get deep").strip(),
+                pantalla.group(1) if pantalla else "?")
+
+    def _esta_en_reposo(self):
+        reposo, pantalla = self._reposo_y_pantalla()
+        return reposo == "IDLE" and pantalla in ("Asleep", "Dozing")
+
     def en_reposo(self):
         """Pantalla apagada, desenchufado y en reposo profundo (Doze), con la
         app sin restricciones de batería, como va a estar en un local."""
@@ -830,13 +874,13 @@ class EtapaAndroid(Etapa):
                         if e.get("cliente") == equipo.cliente_mqtt])
         try:
             respuesta = self._entrar_en_reposo()
-            reposo = self._adb.shell("dumpsys deviceidle get deep").strip()
-            pantalla = re.search(r"mWakefulness=(\w+)", equipo.volcar("power"))
-            informe.bien(f"equipo en reposo: `force-idle` dijo {respuesta!r}, reposo profundo "
-                         f"{reposo!r}, pantalla {pantalla.group(1) if pantalla else '?'}")
-            if "IDLE" not in reposo.upper():
-                informe.aviso("Android no informa el reposo profundo como IDLE: la parte "
-                              "corre igual, con la pantalla apagada y desenchufado")
+            entro = esperar(self._esta_en_reposo, 10, 1) is not None
+            reposo, pantalla = self._reposo_y_pantalla()
+            como_quedo = (f"`force-idle` dijo {respuesta!r}, reposo profundo {reposo!r}, "
+                          f"pantalla {pantalla}")
+            if not entro:
+                raise Falla(f"el equipo no entró en reposo: {como_quedo}")
+            informe.bien(f"equipo en reposo: {como_quedo}")
 
             inicio = time.monotonic()
             # El trabajo se publica sobre el final: lo que se prueba es que la
@@ -847,6 +891,9 @@ class EtapaAndroid(Etapa):
                 if equipo.pid_del_servicio() is None:
                     raise Falla("el proceso del servicio desapareció con el equipo en reposo "
                                 f"(a los {time.monotonic() - inicio:.0f} s)")
+            if not self._esta_en_reposo():
+                raise Falla("el equipo salió del reposo antes de tiempo (reposo profundo {!r}, "
+                            "pantalla {})".format(*self._reposo_y_pantalla()))
             informe.medir("trabajo impreso con el equipo en reposo", self.imprimir(["reposo-1"]))
             self.una_sola_vez("reposo-", ["reposo-1"])
 
@@ -871,6 +918,16 @@ class EtapaAndroid(Etapa):
             self._salir_del_reposo()
 
     # -- vigía -----------------------------------------------------------------
+
+    def _correr_el_vigia(self):
+        """Lo que contesta Android al pedirle que corra el trabajo ya."""
+        orden = f"cmd jobscheduler run -f {PKG} {ID_DEL_VIGIA}"
+        respuesta = self._adb.shell(orden).strip()
+        if "not permitted" in respuesta:
+            # Android 7.0 le pide el permiso a quien llama: root no lo tiene y
+            # shell (2000) sí.
+            respuesta = self._adb.shell(f"su 2000 {orden}").strip()
+        return respuesta
 
     def el_vigia(self):
         """
@@ -899,17 +956,15 @@ class EtapaAndroid(Etapa):
             if equipo.pid_del_servicio() is not None:
                 raise Falla("el servicio detenido volvió a arrancar antes de correr el vigía")
             # El vigía da al servicio por vivo mientras su estado sea reciente.
-            adb.shell(f"rm -f '{carpeta}/service_status.json'")
+            adb.shell(f"rm -f '{carpeta}/service_status.json' '{carpeta}/arranque_rechazado.json'")
             marca = equipo.marcar_logcat()
 
             inicio = time.monotonic()
-            respuesta = adb.shell(f"cmd jobscheduler run -f {PKG} {ID_DEL_VIGIA}").strip()
+            respuesta = self._correr_el_vigia()
             if "Running job" not in respuesta:
-                # Lo que haría quien nota que no imprime: abrir la app.
-                equipo.abrir_la_app()
-                if equipo.api <= 24:
-                    # Android 7.0 no tiene el comando para correr un trabajo a
-                    # mano (llegó en 7.1): ahí el vigía no se puede adelantar.
+                if equipo.api <= 24 and re.search(r"not permitted|\bsu: ", respuesta):
+                    # Lo que haría quien nota que no imprime: abrir la app.
+                    equipo.abrir_la_app()
                     informe.aviso("este Android no deja correr el vigía a mano "
                                   f"(`cmd jobscheduler run` dijo {respuesta!r}): no se prueba")
                     self.esperar("que al abrir la app el servicio vuelva a conectarse",
@@ -939,9 +994,12 @@ class EtapaAndroid(Etapa):
                 informe.bien("el vigía volvió a iniciar el servicio")
             else:
                 # Android no dejó (pasa desde Android 12 sin el permiso de batería).
-                if equipo.api >= 26 and "fiscalberry_avisos" not in equipo.volcar("notification"):
+                if "arranque_rechazado.json" not in adb.shell(f"ls '{carpeta}'"):
+                    raise Falla("el vigía inició el servicio, que arrancó y se cayó enseguida")
+                if not notificacion_publicada(equipo.volcar("notification"), PKG,
+                                              NOTIFICACION_NO_ESTA_IMPRIMIENDO):
                     raise Falla("Android no dejó iniciar el servicio y no quedó el aviso de "
-                                "'no está imprimiendo' (canal fiscalberry_avisos)")
+                                "'no está imprimiendo'")
                 informe.bien("Android no dejó iniciar el servicio: quedó el aviso de 'no está "
                              "imprimiendo' y el rechazo anotado para la pantalla")
                 # Lo que haría quien ve el aviso: abrir la app.
@@ -962,11 +1020,31 @@ class EtapaAndroid(Etapa):
                              30)
         finally:
             adb.shell(f"dumpsys deviceidle whitelist +{PKG}")
+            if equipo.pid_del_servicio() is None:
+                equipo.abrir_la_app()
 
     def tocar_la_pantalla(self):
         """Una tecla que no hace nada: si la pantalla está trabada, Android lo
         nota al no poder entregársela (ANR) y queda en logcat."""
         self._adb.shell("input keyevent KEYCODE_SHIFT_LEFT")
+
+    def diagnostico_de_la_red(self):
+        """Cómo quedó la red del equipo y qué le llegó a la sonda."""
+        adb = self._adb
+        print("\n--- diagnóstico: la red del emulador ---")
+        print("modo avión: " + adb.shell("settings get global airplane_mode_on").strip())
+        print(adb.shell("ip -o -4 addr 2>&1"))
+        print(adb.shell("dumpsys connectivity 2>/dev/null | grep -i -A 3 'Active default network'"))
+        print(adb.shell("dumpsys wifi 2>/dev/null | grep -m 1 '^Wi-Fi is'"))
+        self._ultimos_eventos(self._sonda)
+        sys.stdout.flush()
+
+    @staticmethod
+    def _ultimos_eventos(servidor):
+        print(f"--- diagnóstico: últimos eventos de {servidor.nombre} ---")
+        for evento in servidor.eventos()[-12:]:
+            evento.pop("datos", None)
+            print("    " + json.dumps(evento, ensure_ascii=False, sort_keys=True)[:300])
 
     def diagnostico(self):
         """Lo que hace falta para entender una falla, en la salida de la corrida."""
@@ -977,10 +1055,7 @@ class EtapaAndroid(Etapa):
         print("\n".join(equipo.logcat(*ETIQUETAS_DE_JAVA).splitlines()[-40:]))
         for servidor in (banco.pasarela, banco.broker, banco.proxy_sio, banco.proxy_mqtt,
                          banco.impresora):
-            print(f"--- diagnóstico: últimos eventos de {servidor.nombre} ---")
-            for evento in servidor.eventos()[-12:]:
-                evento.pop("datos", None)
-                print("    " + json.dumps(evento, ensure_ascii=False, sort_keys=True)[:300])
+            self._ultimos_eventos(servidor)
         sys.stdout.flush()
 
 
@@ -1018,6 +1093,7 @@ def correr(opciones, adb=None, plazos=None):
             abierta = etapa.preparar()
         except Falla as e:
             informe.falla(f"no se pudo preparar la prueba de conexión: {e}")
+            etapa.diagnostico_de_la_red()
             return informe
 
         conectada = etapa.correr(
