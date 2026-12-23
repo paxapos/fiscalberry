@@ -583,7 +583,11 @@ etapa "Vinculado, sin permiso de batería: el servicio muere con la app en segun
 # una y otra vez (android_src/.../FiscalberryService.java).
 adb shell dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1 || true
 adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+# Recién salida de la pantalla, la app todavía tiene unos segundos en los que
+# Android la deja pasar a primer plano. En un local lleva horas en segundo plano.
 sleep 5
+adb shell input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true
+sleep 70
 adb logcat -c || true
 antes="$(veces "$ARRANQUE")"
 PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
@@ -604,6 +608,7 @@ if [ -n "$PID_SERVICIO" ]; then
     fi
     resumen_de sin-permiso-de-bateria
     sistema_estable sin-permiso-de-bateria
+    desbloquear
 else
     echo "  aviso: el servicio no estaba corriendo; no se puede probar su reinicio"
 fi
