@@ -315,8 +315,50 @@ class LPVerificado(printer.LP):
             raise OSError(f"lp terminó con código {lp.returncode}: el trabajo no se encoló")
 
 
-# Segundos de conexión y de envío de una impresora de red sin `timeout` propio.
+# Plazo (segundos) de una impresora de red sin `timeout` propio: para conectar
+# y para cada tanda del envío (ver NetworkPorTandas).
 TIMEOUT_NETWORK = 10.0
+TANDA_NETWORK = 4096
+
+# Cuánto se espera, recién conectada, a ver si la impresora cierra la conexión
+# (ver NetworkPorTandas.comprobar_recien_conectada). Es lo que tarda en llegar
+# su cierre por la red local; una impresora sana solo demora esto.
+ESPERA_CIERRE_AL_CONECTAR = 0.05
+
+
+class NetworkPorTandas(printer.Network):
+    """Impresora de red cuyo `timeout` es el plazo SIN AVANZAR, no el del ticket.
+
+    socket.sendall() cuenta el timeout desde que empieza hasta que entregó
+    todo: con un ticket largo en una impresora lenta (un logo, un comprobante
+    de varias hojas) se vencía con parte ya impresa, y el reintento volvía a
+    imprimir el comienzo. Por tandas, cada una tiene su plazo: solo se corta
+    una impresora que dejó de recibir.
+    """
+
+    def _raw(self, msg):
+        for desde in range(0, len(msg), TANDA_NETWORK):
+            self.device.sendall(msg[desde:desde + TANDA_NETWORK])
+
+    def comprobar_recien_conectada(self):
+        """Lanza OSError si la impresora aceptó la conexión y ya la cerró.
+
+        Es lo que hace una impresora ocupada. Hay que mirarlo ANTES de mandar
+        el primer byte: el envío a una conexión que el otro lado cerró entra
+        igual al buffer del sistema, sin error, y la falla aparece recién en
+        el siguiente, cuando ya no se distingue de un ticket cortado a medias.
+        """
+        sock = self.device
+        sock.settimeout(ESPERA_CIERRE_AL_CONECTAR)
+        try:
+            cerro = sock.recv(1, socket.MSG_PEEK) == b""
+        except socket.timeout:
+            cerro = False
+        finally:
+            sock.settimeout(self.timeout)
+        if cerro:
+            raise ConnectionResetError(
+                "la impresora aceptó la conexión y la cerró sin recibir nada")
 
 
 def build_driver(driver_config):
@@ -382,6 +424,7 @@ def build_driver(driver_config):
         # python-escpos: una impresora que no contesta tenía a su carril un
         # minuto entero por intento.
         driverOps['timeout'] = float(driverOps.get('timeout', TIMEOUT_NETWORK))
+        driver_class = NetworkPorTandas
         driverName = "Network"
 
     elif driverName == "Serial".lower():
@@ -465,7 +508,7 @@ def build_driver(driver_config):
     else:
         raise DriverError(f"Invalid driver: {driverName}")
     
-    # Los drivers propios (Bluetooth, UsbPrint, Cups, LP) ya tienen driver_class.
+    # Los drivers propios (Network, Bluetooth, UsbPrint, Cups, LP) ya tienen driver_class.
     if driver_class is None:
         try:
             driver_class = getattr(printer, driverName)

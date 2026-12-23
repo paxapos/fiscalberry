@@ -254,7 +254,7 @@ def test_network_recibe_el_timeout_del_config_como_numero(monkeypatch):
                     "port": "9100", "timeout": "10"}
 
     monkeypatch.setattr(CH, "configberry", FakeConfigberry())
-    monkeypatch.setattr(CH.printer, "Network", network_falso)
+    monkeypatch.setattr(CH, "NetworkPorTandas", network_falso)
 
     response = CH.runTraductor(
         {"printerName": "Barra", "printTexto": {"texto": "prueba"}},

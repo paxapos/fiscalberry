@@ -40,6 +40,15 @@
 >   3 envíos colgados a la vez, a esa impresora no se le manda nada más hasta
 >   que alguno vuelva. Reiniciar los servicios no cambia nada de esto: el
 >   spooler queda en pausa y se reanuda el mismo.
+> - **Impresoras de red: plazo por avance y cierre al conectar**
+>   (`ComandosHandler.NetworkPorTandas`). El `timeout` de la sección (10 s si no
+>   se indica) vale para conectar y para cada tanda de 4 KB del envío, no para
+>   el ticket entero: un ticket largo en una impresora lenta no se corta
+>   mientras siga avanzando. En modo JSON, recién conectada se esperan 50 ms a
+>   ver si la impresora cierra (es lo que hace una ocupada): si cerró no salió
+>   nada y el ticket se reintenta. Si el corte llega con el envío ya empezado
+>   no se puede saber cuánto se imprimió: sigue siendo "impreso con errores",
+>   sin reintento, y la impresora queda con problema en pantalla.
 > - **ErrorPublisher no bloqueante** (`common/rabbitmq/error_publisher.py`):
 >   `publish_error()` encola y retorna de inmediato; un worker de fondo publica a
 >   `fiscalberry/errors/{tenant}`. Nunca bloquea impresión, **sanea** datos

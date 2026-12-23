@@ -160,7 +160,11 @@ FALLAS_DE_CONEXION = (OSError, DeviceNotFoundError)
 
 
 class _BytesEnviados:
-    """Cuenta los bytes que la impresora aceptó mientras dura el `with`.
+    """Cuenta los bytes que el driver dio por mandados mientras dura el `with`.
+
+    Que el driver los haya aceptado no prueba que la impresora los recibió
+    (en red quedan en el buffer del sistema): cero es "no salió nada" seguro,
+    más de cero es "puede haber salido algo".
 
     python-escpos no avisa cuánto llegó a mandar: se envuelve el `_raw` de ESE
     driver (no el de la clase) y al salir se lo deja como estaba.
@@ -291,8 +295,16 @@ class EscPComandos():
 
     def run(self, jsonTicket):
         # Se abre antes de escribir: si la impresora no está, no salió nada y la
-        # excepción llega al spooler, que reintenta sin riesgo de duplicar.
+        # excepción llega al spooler, que reintenta sin riesgo de duplicar. Lo
+        # mismo si el driver sabe ver que la impresora conectó y cortó.
         self.printer.open()
+        comprobar = getattr(self.printer, "comprobar_recien_conectada", None)
+        if comprobar is not None:
+            try:
+                comprobar()
+            except Exception:
+                self.printer.close()
+                raise
         self.falla_de_conexion = None
         sin_imprimir = None
         try:

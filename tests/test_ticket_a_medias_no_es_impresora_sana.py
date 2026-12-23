@@ -58,6 +58,9 @@ class _Conexion:
             raise BrokenPipeError(32, "Broken pipe")
         self.datos += msg
 
+    def recv(self, *_):
+        raise socket.timeout("timed out")       # conectada y callada: anda
+
     def shutdown(self, _):
         pass
 
