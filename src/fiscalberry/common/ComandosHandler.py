@@ -789,7 +789,7 @@ def print_status_snapshot():
     el mensaje para el cajero) y cuántos tickets esperan salir. No crea el
     spooler si todavía no existe. Nunca lanza.
     """
-    snap = {"printer_problems": [], "pending_jobs": 0}
+    snap = {"printer_problems": [], "pending_jobs": 0, "failed_jobs": 0}
     try:
         snap["printer_problems"] = get_printer_health().problemas()
     except Exception as e:
@@ -797,7 +797,8 @@ def print_status_snapshot():
     sp = _print_spooler
     if sp is not None:
         try:
-            snap["pending_jobs"] = sp.pending_count() + sp.failed_count()
+            snap["failed_jobs"] = sp.failed_count()
+            snap["pending_jobs"] = sp.pending_count() + snap["failed_jobs"]
         except Exception as e:
             logger.debug("No se pudo leer la cola del spooler: %s", e)
     return snap
@@ -1435,3 +1436,11 @@ class ComandosHandler:
         if password == configberry.configberry.get("SERVIDOR", 'sio_password', fallback="password"):
             rta['rta'] = configberry.get_actual_config()
         return rta
+
+
+def ejecutar_comando_de_cola(comando):
+    """imprimirPendientes / descartarPendientes pedidos desde la pantalla."""
+    handler = ComandosHandler()
+    if "imprimirPendientes" in comando:
+        return handler._imprimirPendientes()
+    return handler._descartarPendientes(comando)

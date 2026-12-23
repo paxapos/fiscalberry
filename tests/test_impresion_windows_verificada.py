@@ -617,6 +617,7 @@ def test_pantalla_principal_muestra_el_problema_y_lo_saca_al_volver(health):
         _is_android=False, sioConnected=True, rabbitMqConnected=True,
         status_level="", status_message="",
         printer_problem_title="", printer_problem_message="", printer_problem_hint="",
+        printer_has_problem=False, queued_jobs=0,
         _service_controller=types.SimpleNamespace(isSocketIORunning=lambda: True,
                                                   isRabbitRunning=lambda: True))
     app._service_status_snapshot = lambda: App._service_status_snapshot(app)
