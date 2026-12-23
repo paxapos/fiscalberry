@@ -82,6 +82,8 @@ class Conexion:
 class BrokerFalso:
     def __init__(self):
         self.connack_rc = 0
+        # Lo que el broker dice en el CONNACK: 1 = conservaba la sesión del equipo.
+        self.sesion_presente = 0
         self.conexiones = []
         self._servidor = socket.socket()
         self._servidor.bind(("127.0.0.1", 0))
@@ -155,7 +157,7 @@ class BrokerFalso:
                     largo_id = int.from_bytes(cuerpo[i + 4:i + 6], "big")
                     con.client_id = cuerpo[i + 6:i + 6 + largo_id].decode()
                     con.clean_session = bool(flags & 0x02)
-                    con.sock.sendall(bytes([0x20, 0x02, 0x00, self.connack_rc]))
+                    con.sock.sendall(bytes([0x20, 0x02, self.sesion_presente, self.connack_rc]))
                     if self.connack_rc:
                         break
                 elif tipo == 8:    # SUBSCRIBE
@@ -436,6 +438,7 @@ def test_con_el_broker_caido_no_figura_conectado_y_vuelve_cuando_levanta(handler
 
     tardio = BrokerFalso.__new__(BrokerFalso)
     tardio.connack_rc = 0
+    tardio.sesion_presente = 0
     tardio.conexiones = []
     tardio._servidor = socket.socket()
     tardio._servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -491,3 +494,66 @@ def test_el_socket_de_mqtt_queda_con_keepalive_de_tcp(handler, broker, monkeypat
     broker.esperar_conexion(1)
 
     assert opciones == [1]
+
+
+# ---------------------------------------------------------------------------
+# Binding AMQP: lo decide lo que el broker dice de la sesión
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def binding(handler, monkeypatch):
+    """Prende el binding AMQP con un `crear_binding_amqp` que el test maneja."""
+    falso = SimpleNamespace(intentos=[], fallas=0)
+
+    def crear(host, user, password, topic, tls_cfg=None):
+        falso.intentos.append((host, topic))
+        if falso.fallas:
+            falso.fallas -= 1
+            raise OSError("puerto 5672 filtrado")
+
+    handler.config.set("RabbitMq", {"create_amqp_binding": "true"})
+    monkeypatch.setattr(consumer_mod, "crear_binding_amqp", crear)
+    monkeypatch.setattr(consumer_mod.BindingsAmqp, "ESPERA_MINIMA", 0.1)
+    monkeypatch.setattr(consumer_mod.BindingsAmqp, "ESPERA_MAXIMA", 0.2)
+    monkeypatch.setattr(consumer_mod, "_bindings", consumer_mod.BindingsAmqp())
+    return falso
+
+
+def test_si_el_broker_perdio_la_sesion_el_binding_se_crea_de_nuevo(handler, broker, binding):
+    """
+    El equipo pasa más de un día sin conexión con el proceso vivo y el broker
+    vence la sesión: borra la cola y su binding. Al volver, la suscripción crea
+    la cola sin binding. Antes el equipo quedaba "conectado" sin recibir nada
+    hasta reiniciarlo.
+    """
+    _start_rabbit(handler, broker)
+    primera = broker.esperar_conexion(1)
+    assert _esperar(lambda: len(binding.intentos) == 1)
+
+    broker.sesion_presente = 1
+    primera.tirar()
+    segunda = broker.esperar_conexion(2)
+    assert _esperar(handler.esta_conectado)
+    time.sleep(0.3)
+    assert len(binding.intentos) == 1, "con la sesión conservada el binding sigue ahí"
+
+    broker.sesion_presente = 0
+    segunda.tirar()
+    broker.esperar_conexion(3)
+
+    assert _esperar(lambda: len(binding.intentos) == 2)
+    assert binding.intentos[-1] == ("127.0.0.1", UUID)
+
+
+def test_un_binding_que_falla_se_reintenta_con_mqtt_conectado_y_se_ve_en_el_estado(
+        handler, broker, binding):
+    binding.fallas = 2
+
+    _start_rabbit(handler, broker)
+    broker.esperar_conexion(1)
+
+    assert _esperar(lambda: "binding AMQP" in (handler.estado()["ultimo_error"] or ""))
+    assert handler.estado()["estado"] == "conectado"
+    assert _esperar(lambda: len(binding.intentos) == 3)
+    assert _esperar(lambda: handler.estado()["ultimo_error"] is None)
+    assert len(broker.conexiones) == 1, "el reintento no depende de que MQTT se caiga"

@@ -7,9 +7,12 @@ El cliente paho es falso: no hay red. Lo que se fija:
   - "suscripto" se avisa recién con el SUBACK, no con el CONNACK;
   - `atender()` vuelve con el motivo cuando la conexión se cae o el broker la rechaza;
   - un trabajo de impresión se confirma (PUBACK) recién cuando quedó guardado, y
-    si no se pudo guardar no se confirma y se corta la conexión;
+    si no se pudo guardar no se confirma y se corta la conexión, sin tocar lo
+    que llega detrás;
+  - un trabajo que no se puede guardar nunca se descarta sin frenar al resto;
   - los comandos que no son de impresión no corren en el hilo de red;
-  - el binding AMQP legacy es configurable y se intenta una vez por cola.
+  - el binding AMQP legacy es configurable, se crea una vez por cola y de nuevo
+    cuando el broker avisa que la cola es nueva, y si falla se reintenta solo.
 """
 
 import json
@@ -81,10 +84,14 @@ class ComandosFalsos:
 class BindingsFalsos:
     def __init__(self):
         self.pedidos = []
+        self.error = None
 
-    def asegurar(self, clave, crear):
-        self.pedidos.append(clave)
+    def asegurar(self, clave, crear, fin, cola_nueva=False):
+        self.pedidos.append((clave, cola_nueva))
         return True
+
+    def falta(self, clave):
+        return self.error
 
 
 class SpoolerFalso:
@@ -706,99 +713,306 @@ def test_on_subscribe_pide_el_binding_de_la_cola_del_equipo(monkeypatch):
 
     c._on_subscribe(None, None, 1, (1,))
 
-    assert bindings.pedidos == [("localhost", "uuid-test")]
+    assert [clave for clave, _ in bindings.pedidos] == [("localhost", "uuid-test")]
 
 
-def test_el_binding_se_crea_una_sola_vez_por_cola_aunque_se_resuscriba():
+def test_si_el_broker_conservo_la_sesion_el_binding_no_se_pide_de_nuevo(cliente, monkeypatch):
+    bindings = BindingsFalsos()
+    c = _consumer(bindings=bindings)
+    monkeypatch.setattr(c, "_amqp_binding_enabled", lambda: True)
+
+    c._on_connect(cliente, None, {"session present": 1}, 0)
+    c._on_subscribe(cliente, None, 1, (1,))
+
+    assert bindings.pedidos == [(("localhost", "uuid-test"), False)]
+
+
+@pytest.mark.parametrize("flags", [{"session present": 0}, {}])
+def test_si_el_broker_no_tenia_la_sesion_la_cola_es_nueva_y_hay_que_crear_el_binding(
+        cliente, monkeypatch, flags):
+    """
+    Más de un día sin conexión y el broker vence la sesión: borra la cola con
+    su binding. Al volver, la suscripción crea la cola de nuevo, sin binding:
+    lo que publica el backend no llega aunque MQTT figure conectado.
+    """
+    bindings = BindingsFalsos()
+    c = _consumer(bindings=bindings)
+    monkeypatch.setattr(c, "_amqp_binding_enabled", lambda: True)
+
+    c._on_connect(cliente, None, flags, 0)
+    c._on_subscribe(cliente, None, 1, (1,))
+
+    assert bindings.pedidos == [(("localhost", "uuid-test"), True)]
+
+
+def test_el_consumer_dice_que_le_falta_el_binding_mientras_no_se_pudo_crear(monkeypatch):
+    bindings = BindingsFalsos()
+    c = _consumer(bindings=bindings)
+    monkeypatch.setattr(c, "_amqp_binding_enabled", lambda: True)
+    assert c.falta_para_recibir() is None
+
+    c._on_subscribe(None, None, 1, (1,))
+    assert c.falta_para_recibir() is None
+
+    bindings.error = "TimeoutError: timed out"
+    assert "binding AMQP" in c.falta_para_recibir()
+    assert "timed out" in c.falta_para_recibir()
+
+
+def test_sin_binding_por_config_nunca_falta_nada(monkeypatch):
+    bindings = BindingsFalsos()
+    bindings.error = "no debería mirarse"
+    c = _consumer(bindings=bindings)
+    monkeypatch.setattr(c, "_amqp_binding_enabled", lambda: False)
+
+    c._on_subscribe(None, None, 1, (1,))
+
+    assert c.falta_para_recibir() is None
+
+
+@pytest.fixture
+def bindings(monkeypatch):
+    """`BindingsAmqp` con esperas de test. Al terminar frena lo que haya quedado."""
+    monkeypatch.setattr(BindingsAmqp, "ESPERA_MINIMA", 0.05)
+    monkeypatch.setattr(BindingsAmqp, "ESPERA_MAXIMA", 0.1)
+    conexiones = []
+
+    def conexion():
+        fin = threading.Event()
+        conexiones.append(fin)
+        return fin
+
+    b = BindingsAmqp()
+    b.conexion = conexion
+    yield b
+    for fin in conexiones:
+        fin.set()
+
+
+CLAVE = ("broker", "uuid-1")
+
+
+def test_el_binding_se_crea_una_sola_vez_por_cola_aunque_se_resuscriba(bindings):
     creados = []
-    listo = threading.Event()
+    fin = bindings.conexion()
 
     def crear():
         creados.append(threading.current_thread().name)
-        listo.set()
-        return True
 
-    bindings = BindingsAmqp()
-    assert bindings.asegurar(("broker", "uuid-1"), crear) is True
-    assert listo.wait(3)
-    assert _esperar(lambda: ("broker", "uuid-1") in bindings._hechos)
-
+    bindings.asegurar(CLAVE, crear, fin)
+    assert _esperar(lambda: creados)
     for _ in range(5):
-        assert bindings.asegurar(("broker", "uuid-1"), crear) is False
+        bindings.asegurar(CLAVE, crear, bindings.conexion())
+    time.sleep(0.2)
 
     assert creados == ["amqp-binding"], "tiene que correr una vez y fuera del hilo de red"
+    assert bindings.falta(CLAVE) is None
 
 
-def test_otra_cola_tiene_su_propio_binding():
+def test_si_la_cola_es_nueva_el_binding_se_crea_de_nuevo(bindings):
     creados = []
-    bindings = BindingsAmqp()
+    bindings.asegurar(CLAVE, lambda: creados.append(1), bindings.conexion())
+    assert _esperar(lambda: creados == [1])
+    time.sleep(0.05)
 
-    bindings.asegurar(("broker", "uuid-1"), lambda: creados.append(1) or True)
-    bindings.asegurar(("broker", "uuid-2"), lambda: creados.append(2) or True)
+    bindings.asegurar(CLAVE, lambda: creados.append(2), bindings.conexion(), cola_nueva=True)
+
+    assert _esperar(lambda: creados == [1, 2])
+
+
+def test_otra_cola_tiene_su_propio_binding(bindings):
+    creados = []
+
+    bindings.asegurar(("broker", "uuid-1"), lambda: creados.append(1), bindings.conexion())
+    bindings.asegurar(("broker", "uuid-2"), lambda: creados.append(2), bindings.conexion())
 
     assert _esperar(lambda: sorted(creados) == [1, 2])
 
 
-def test_un_binding_que_fallo_no_se_reintenta_en_cada_resuscripcion(monkeypatch):
+def test_un_binding_que_fallo_se_reintenta_solo_mientras_la_conexion_sigue(bindings):
+    """
+    Antes solo se volvía a probar en otra suscripción: con MQTT sano eso puede
+    no pasar en días, y el equipo figura conectado sin recibir nada.
+    """
+    intentos = []
+
+    def crear():
+        intentos.append(1)
+        if len(intentos) < 3:
+            raise OSError("puerto 5672 filtrado")
+
+    bindings.asegurar(CLAVE, crear, bindings.conexion())
+
+    assert _esperar(lambda: len(intentos) == 1 and bindings.falta(CLAVE))
+    assert "puerto 5672 filtrado" in bindings.falta(CLAVE)
+    assert _esperar(lambda: len(intentos) == 3)
+    assert _esperar(lambda: bindings.falta(CLAVE) is None)
+    time.sleep(0.3)
+    assert len(intentos) == 3, "una vez creado no se repite"
+
+
+def test_el_reintento_del_binding_se_frena_cuando_la_conexion_termina(bindings):
+    intentos = []
+    fin = bindings.conexion()
+
+    def crear():
+        intentos.append(1)
+        raise OSError("sin red")
+
+    bindings.asegurar(CLAVE, crear, fin)
+    assert _esperar(lambda: len(intentos) >= 2)
+
+    fin.set()
+    time.sleep(0.1)
+    hasta_ahi = len(intentos)
+    time.sleep(0.4)
+
+    assert len(intentos) == hasta_ahi
+
+
+def test_una_conexion_que_va_y_viene_no_adelanta_el_reintento_del_binding(bindings, monkeypatch):
+    """Una vez por reconexión era lo que abría una conexión AMQP en cada corte."""
+    monkeypatch.setattr(BindingsAmqp, "ESPERA_MINIMA", 30)
+    monkeypatch.setattr(BindingsAmqp, "ESPERA_MAXIMA", 30)
     intentos = []
 
     def crear():
         intentos.append(1)
         raise OSError("puerto 5672 filtrado")
 
-    bindings = BindingsAmqp()
-    bindings.asegurar(("broker", "uuid-1"), crear)
-    assert _esperar(lambda: ("broker", "uuid-1") in bindings._fallo_en)
+    primera = bindings.conexion()
+    bindings.asegurar(CLAVE, crear, primera)
+    assert _esperar(lambda: bindings.falta(CLAVE))
 
-    assert bindings.asegurar(("broker", "uuid-1"), crear) is False
+    for _ in range(5):
+        primera.set()
+        primera = bindings.conexion()
+        bindings.asegurar(CLAVE, crear, primera)
+        time.sleep(0.05)
+
     assert len(intentos) == 1
-
-    # Pasado el plazo sí: una cola nueva sin binding no recibe nada.
-    monkeypatch.setattr(BindingsAmqp, "REINTENTAR_TRAS", 0)
-    assert bindings.asegurar(("broker", "uuid-1"), crear) is True
-    assert _esperar(lambda: len(intentos) == 2)
+    assert bindings.falta(CLAVE), "sigue faltando: no hay que mostrarlo como listo"
 
 
-def test_mientras_el_binding_esta_en_curso_no_se_lanza_otro():
+def test_con_cola_nueva_no_se_espera_lo_que_faltaba_de_un_fallo_anterior(bindings, monkeypatch):
+    monkeypatch.setattr(BindingsAmqp, "ESPERA_MINIMA", 30)
+    monkeypatch.setattr(BindingsAmqp, "ESPERA_MAXIMA", 30)
+    intentos = []
+
+    def crear():
+        intentos.append(1)
+        if len(intentos) == 1:
+            raise OSError("broker reiniciando")
+
+    primera = bindings.conexion()
+    bindings.asegurar(CLAVE, crear, primera)
+    assert _esperar(lambda: bindings.falta(CLAVE))
+    primera.set()
+
+    bindings.asegurar(CLAVE, crear, bindings.conexion(), cola_nueva=True)
+
+    assert _esperar(lambda: len(intentos) == 2, plazo=2)
+    assert _esperar(lambda: bindings.falta(CLAVE) is None)
+
+
+def test_mientras_el_binding_esta_en_curso_no_se_lanza_otro(bindings):
     soltar = threading.Event()
     intentos = []
 
     def crear():
         intentos.append(1)
         soltar.wait(5)
-        return True
 
-    bindings = BindingsAmqp()
     try:
-        assert bindings.asegurar(("broker", "uuid-1"), crear) is True
+        bindings.asegurar(CLAVE, crear, bindings.conexion())
         assert _esperar(lambda: intentos)
-        assert bindings.asegurar(("broker", "uuid-1"), crear) is False
+        bindings.asegurar(CLAVE, crear, bindings.conexion())
+        time.sleep(0.1)
+        assert len(intentos) == 1
     finally:
         soltar.set()
+    time.sleep(0.1)
     assert len(intentos) == 1
 
 
-def test_el_binding_va_por_tls_cuando_mqtt_va_por_tls(monkeypatch):
-    """Con MQTT en TLS, mandar usuario y contraseña en claro por AMQP lo anula."""
+def test_si_la_cola_se_recrea_con_el_binding_en_curso_se_crea_otra_vez(bindings):
+    """El que estaba en curso pudo haber quedado en la cola que el broker borró."""
+    soltar = threading.Event()
+    intentos = []
+
+    def crear():
+        intentos.append(1)
+        soltar.wait(5)
+
+    try:
+        bindings.asegurar(CLAVE, crear, bindings.conexion())
+        assert _esperar(lambda: intentos)
+        bindings.asegurar(CLAVE, crear, bindings.conexion(), cola_nueva=True)
+    finally:
+        soltar.set()
+
+    assert _esperar(lambda: len(intentos) == 2)
+
+
+class ConexionAmqpFalsa:
+    """Lo que `crear_binding_amqp` usa de pika."""
+
+    abiertas = []
+    falla = None
+
+    def __init__(self, parametros):
+        self.parametros = parametros
+        self.cerrada = False
+        self.bindings = []
+        ConexionAmqpFalsa.abiertas.append(self)
+
+    def channel(self):
+        if ConexionAmqpFalsa.falla:
+            raise ConexionAmqpFalsa.falla
+        return SimpleNamespace(queue_bind=lambda **k: self.bindings.append(k))
+
+    def close(self):
+        self.cerrada = True
+
+
+@pytest.fixture
+def pika_falso(monkeypatch):
     pika = pytest.importorskip("pika")
-    pedidos = []
+    ConexionAmqpFalsa.abiertas = []
+    ConexionAmqpFalsa.falla = None
+    monkeypatch.setattr(pika, "BlockingConnection", ConexionAmqpFalsa)
+    return ConexionAmqpFalsa
 
-    class ConexionFalsa:
-        def __init__(self, parametros):
-            pedidos.append(parametros)
 
-        def channel(self):
-            return SimpleNamespace(queue_bind=lambda **k: None)
+def test_el_binding_va_por_tls_cuando_mqtt_va_por_tls(pika_falso):
+    """Con MQTT en TLS, mandar usuario y contraseña en claro por AMQP lo anula."""
+    consumer_mod.crear_binding_amqp("broker.ejemplo.com", "u", "p", "uuid-1", None)
+    consumer_mod.crear_binding_amqp("broker.ejemplo.com", "u", "p", "uuid-1", {"use_tls": True})
 
-        def close(self):
-            pass
-
-    monkeypatch.setattr(pika, "BlockingConnection", ConexionFalsa)
-
-    assert consumer_mod.crear_binding_amqp("broker.ejemplo.com", "u", "p", "uuid-1", None)
-    assert consumer_mod.crear_binding_amqp(
-        "broker.ejemplo.com", "u", "p", "uuid-1", {"use_tls": True})
-
-    sin_tls, con_tls = pedidos
+    sin_tls, con_tls = (c.parametros for c in pika_falso.abiertas)
     assert sin_tls.port == 5672 and sin_tls.ssl_options is None
     assert con_tls.port == 5671 and con_tls.ssl_options is not None
+
+
+def test_el_binding_une_el_exchange_con_la_cola_mqtt_del_equipo(pika_falso):
+    consumer_mod.crear_binding_amqp("broker.ejemplo.com", "u", "p", "uuid-1")
+
+    (conexion,) = pika_falso.abiertas
+    assert conexion.bindings == [{
+        "exchange": "paxaprinter",
+        "queue": "mqtt-subscription-fiscalberry-uuid-1qos1",
+        "routing_key": "uuid-1",
+    }]
+    assert conexion.cerrada
+
+
+def test_crear_el_binding_es_un_solo_intento_y_si_falla_lo_dice(pika_falso):
+    """Los reintentos son de `BindingsAmqp`: una sola regla, y sin sleeps que nadie corta."""
+    pika_falso.falla = OSError("NOT_FOUND - no queue")
+
+    with pytest.raises(OSError):
+        consumer_mod.crear_binding_amqp("broker.ejemplo.com", "u", "p", "uuid-1")
+
+    (conexion,) = pika_falso.abiertas
+    assert conexion.parametros.connection_attempts == 1
+    assert conexion.cerrada, "una conexión AMQP sin cerrar queda colgada en el broker"

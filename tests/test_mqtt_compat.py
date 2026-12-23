@@ -227,6 +227,24 @@ def test_describir_rechazo_no_devuelve_un_numero_pelado():
     assert "99" in mqtt_compat.describir_rechazo(99)
 
 
+@pytest.mark.parametrize("flags, esperado", [
+    ({"session present": 1}, True),
+    ({"session present": 0}, False),
+    # Si no se puede saber, se toma como sesión nueva.
+    ({}, False),
+    (None, False),
+])
+def test_sesion_presente_lee_los_flags_del_connack(flags, esperado):
+    assert mqtt_compat.sesion_presente(flags) is esperado
+
+
+def test_sesion_presente_entiende_los_flags_de_la_api_nueva_de_paho():
+    class ConnectFlags:
+        session_present = True
+
+    assert mqtt_compat.sesion_presente(ConnectFlags()) is True
+
+
 # ---------------------------------------------------------------------------
 # Opciones del socket: un enlace muerto en silencio tiene que notarse rápido
 # ---------------------------------------------------------------------------

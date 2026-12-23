@@ -57,6 +57,7 @@ class ConsumerFalso:
         self.al_recibir = al_recibir
         self.credenciales_rechazadas = False
         self.motivo = None
+        self.le_falta = None
         self.atendiendo = threading.Event()
         self.termino = threading.Event()
         self._fin = threading.Event()
@@ -77,6 +78,9 @@ class ConsumerFalso:
     def cortar(self, motivo=None):
         self.motivo = self.motivo or motivo or "corte pedido"
         self._fin.set()
+
+    def falta_para_recibir(self):
+        return self.le_falta
 
     # -- lo que haría el broker ----------------------------------------------
     def caer(self, motivo="se cortó la conexión con el broker (código 7)", rechazo=False):
@@ -185,6 +189,24 @@ def test_un_broker_inalcanzable_nunca_se_informa_como_conectado(handler, monkeyp
     assert handler.esta_conectado() is False
     assert "Connection refused" in estado["ultimo_error"]
     assert 0 < estado["proximo_intento_en"] <= 5
+
+
+def test_conectado_pero_sin_binding_lo_dice_en_el_ultimo_error(handler):
+    """
+    Suscripto pero sin el binding AMQP, a una cola nueva no le llega nada. El
+    estado sigue siendo 'conectado' (MQTT lo está), pero no se informa sin error.
+    """
+    consumer = _conectado(handler)
+    assert handler.estado()["ultimo_error"] is None
+
+    consumer.le_falta = "falta el binding AMQP: TimeoutError: timed out"
+
+    estado = handler.estado()
+    assert estado["estado"] == "conectado"
+    assert estado["ultimo_error"] == "falta el binding AMQP: TimeoutError: timed out"
+
+    consumer.le_falta = None
+    assert handler.estado()["ultimo_error"] is None
 
 
 def test_el_estado_es_serializable_a_json(handler):

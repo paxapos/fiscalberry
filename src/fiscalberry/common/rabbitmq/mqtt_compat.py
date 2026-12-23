@@ -170,6 +170,18 @@ def dejar_sin_confirmar(client):
         logger.debug("MQTT: no se pudo cortar la conexión tras no confirmar: %s", e)
 
 
+def sesion_presente(flags):
+    """True si el CONNACK dice que el broker conservaba la sesión de este cliente
+    (y con ella su cola y lo que quedó sin entregar).
+
+    `flags` es lo que paho le pasa a `on_connect`: un dict con la API de
+    callbacks v1, un objeto con la v2. Si no se puede saber, False.
+    """
+    if isinstance(flags, dict):
+        return bool(flags.get("session present"))
+    return bool(getattr(flags, "session_present", False))
+
+
 # Códigos de CONNACK de MQTT 3.1.1.
 _RECHAZOS_DE_CONNACK = {
     1: "versión de protocolo no aceptada",

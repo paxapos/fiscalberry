@@ -34,6 +34,7 @@ from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.confirmacion_impresion import get_confirmador
 from fiscalberry.common.print_spooler import compute_job_id
 from fiscalberry.common.fiscalberry_logger import getLogger
+from fiscalberry.common.reintentos import Reintentos
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.rabbitmq import mqtt_compat
 
@@ -42,7 +43,6 @@ logger = getLogger("MQTT.Consumer")
 AMQP_PORT = 5672
 AMQPS_PORT = 5671
 EXCHANGE_NAME = "paxaprinter"
-MAX_BINDING_RETRIES = 3
 AMQP_SOCKET_TIMEOUT_SECONDS = 10
 
 
@@ -52,18 +52,15 @@ def crear_binding_amqp(host, user, password, topic, tls_cfg=None):
 
     La cola la crea RabbitMQ sola cuando el cliente MQTT se suscribe con
     clean_session=False; sin el binding, lo que publica el backend en el
-    exchange no llega a esa cola. Es durable: alcanza con crearlo una vez.
+    exchange no llega a esa cola. Dura lo que dure la cola.
 
     Si MQTT va con TLS, AMQP también (puerto 5671, mismo certificado): las
     credenciales no viajan en claro por un costado.
 
-    Devuelve True si quedó creado.
+    Es un solo intento con plazo y lanza la excepción si no se pudo: cuándo
+    reintentar lo decide `BindingsAmqp`.
     """
-    try:
-        import pika
-    except ImportError:
-        logger.error("pika no está instalado: no se puede crear el binding AMQP.")
-        return False
+    import pika
 
     cola = f"mqtt-subscription-fiscalberry-{topic}qos1"
     contexto = mqtt_compat.contexto_tls(tls_cfg)
@@ -72,90 +69,152 @@ def crear_binding_amqp(host, user, password, topic, tls_cfg=None):
         "port": AMQPS_PORT if contexto else AMQP_PORT,
         "credentials": pika.PlainCredentials(user, password),
         "socket_timeout": AMQP_SOCKET_TIMEOUT_SECONDS,
-        "connection_attempts": 2,
-        "retry_delay": 1,
+        "connection_attempts": 1,
     }
     if contexto:
         parametros["ssl_options"] = pika.SSLOptions(contexto, server_hostname=host)
 
-    for intento in range(1, MAX_BINDING_RETRIES + 1):
-        conexion = None
+    conexion = pika.BlockingConnection(pika.ConnectionParameters(**parametros))
+    try:
+        conexion.channel().queue_bind(exchange=EXCHANGE_NAME, queue=cola, routing_key=topic)
+    finally:
+        # Siempre: una conexión AMQP abierta y sin cerrar queda colgada en el broker.
         try:
-            conexion = pika.BlockingConnection(pika.ConnectionParameters(**parametros))
-            conexion.channel().queue_bind(
-                exchange=EXCHANGE_NAME, queue=cola, routing_key=topic)
-            logger.info("Binding AMQP creado: %s -> %s", EXCHANGE_NAME, cola)
-            return True
-        except Exception as e:
-            logger.warning("Error creando binding AMQP (intento %d/%d): %s",
-                           intento, MAX_BINDING_RETRIES, e)
-            if intento < MAX_BINDING_RETRIES:
-                time.sleep(2 ** intento)
-        finally:
-            # Siempre: una conexión AMQP abierta y sin cerrar queda colgada en el broker.
-            if conexion is not None:
-                try:
-                    conexion.close()
-                except Exception:
-                    pass
+            conexion.close()
+        except Exception:
+            pass
+    logger.info("Binding AMQP creado: %s -> %s", EXCHANGE_NAME, cola)
 
-    logger.error(
-        "No se pudo crear el binding AMQP después de %d intentos. Si la cola es "
-        "nueva, los trabajos del backend NO van a llegar a este equipo: crear el "
-        "binding en RabbitMQ o revisar permisos y el puerto %s.",
-        MAX_BINDING_RETRIES, parametros["port"])
-    return False
+
+class _Binding:
+    """Lo que se sabe del binding de una cola."""
+
+    def __init__(self, minimo, maximo):
+        self.hecho = False
+        # La conexión MQTT más reciente que lo pidió: (crear, fin).
+        self.pedido = None
+        self.trabajando = False
+        # Sube cada vez que el broker recrea la cola.
+        self.version = 0
+        self.espera = Reintentos(minimo=minimo, maximo=maximo)
+        self.no_antes_de = 0.0
+        self.fallos = 0
+        self.error = None
+
+    def de_cero(self):
+        self.version += 1
+        self.hecho = False
+        self.espera.reiniciar()
+        self.no_antes_de = 0.0
+        self.fallos = 0
+        self.error = None
 
 
 class BindingsAmqp:
     """
-    El binding AMQP se intenta una vez por cola y por proceso, no en cada reconexión.
+    Mantiene creado el binding AMQP de cada cola sin repetirlo en cada reconexión.
 
-    Cada intento abre otra conexión (AMQP) contra el broker y puede tardar más
-    de un minuto si ese puerto está filtrado. Una vez creado no se repite; si
-    falló, se vuelve a probar en una suscripción posterior, pero no antes de
-    `REINTENTAR_TRAS` segundos.
+    Cada intento abre otra conexión (AMQP) contra el broker, así que no se hace
+    de más: una vez creado no se repite, salvo que el broker avise que la cola
+    es nueva (venció la sesión MQTT y la borró con su binding).
+
+    Si falla, se reintenta solo, con espera creciente hasta `ESPERA_MAXIMA`,
+    mientras siga abierta la conexión MQTT que lo pidió: sin binding una cola
+    nueva no recibe nada aunque MQTT figure conectado. La espera es de la cola,
+    no de la conexión: un MQTT que va y viene no adelanta el reintento.
     """
 
-    REINTENTAR_TRAS = 600.0
+    ESPERA_MINIMA = 2.0
+    ESPERA_MAXIMA = 600.0
+    # A partir de cuántos fallos seguidos se avisa como error que no llegan trabajos.
+    _AVISAR_TRAS = 3
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._hechos = set()
-        self._en_curso = set()
-        self._fallo_en = {}
+        self._bindings = {}
 
-    def asegurar(self, clave, crear):
-        """Lanza `crear()` en un hilo aparte si a `clave` le falta el binding.
+    def asegurar(self, clave, crear, fin, cola_nueva=False):
+        """Deja pedido el binding de `clave` y devuelve enseguida.
 
-        Devuelve True si lo lanzó. No espera el resultado: que el binding falle
-        o tarde no frena la recepción de mensajes.
+        `crear()` hace un intento y lanza si no pudo. `fin` es el Event que se
+        activa cuando termina la conexión MQTT que lo pide: ahí se deja de
+        reintentar. `cola_nueva` dice que el broker acaba de crear la cola: lo
+        que se haya creado antes ya no vale.
+
+        Devuelve True si arrancó un hilo para crearlo.
         """
         with self._lock:
-            if clave in self._hechos or clave in self._en_curso:
+            binding = self._bindings.get(clave)
+            if binding is None:
+                binding = self._bindings[clave] = _Binding(
+                    self.ESPERA_MINIMA, self.ESPERA_MAXIMA)
+            if cola_nueva:
+                binding.de_cero()
+            if binding.hecho:
                 return False
-            fallo = self._fallo_en.get(clave)
-            if fallo is not None and time.monotonic() - fallo < self.REINTENTAR_TRAS:
+            binding.pedido = (crear, fin)
+            if binding.trabajando:
                 return False
-            self._en_curso.add(clave)
+            binding.trabajando = True
         threading.Thread(
-            target=self._correr, args=(clave, crear), name="amqp-binding", daemon=True).start()
+            target=self._mantener, args=(clave, binding), name="amqp-binding", daemon=True).start()
         return True
 
-    def _correr(self, clave, crear):
-        hecho = False
-        try:
-            hecho = bool(crear())
-        except Exception as e:
-            logger.error("Fallo creando el binding AMQP: %s", e)
-        finally:
+    def falta(self, clave):
+        """Por qué `clave` sigue sin binding (texto corto), o None si está creado
+        o todavía no falló ningún intento."""
+        with self._lock:
+            binding = self._bindings.get(clave)
+            if binding is None or binding.hecho:
+                return None
+            return binding.error
+
+    def _mantener(self, clave, binding):
+        while True:
             with self._lock:
-                self._en_curso.discard(clave)
-                if hecho:
-                    self._hechos.add(clave)
-                    self._fallo_en.pop(clave, None)
-                else:
-                    self._fallo_en[clave] = time.monotonic()
+                crear, fin = binding.pedido
+                if binding.hecho or fin.is_set():
+                    binding.trabajando = False
+                    return
+                version = binding.version
+                espera = binding.no_antes_de - time.monotonic()
+            if espera > 0:
+                # Si entra un pedido de otra conexión, la de este ya terminó
+                # (hay una sola a la vez) y su `fin` corta esta espera.
+                fin.wait(espera)
+                continue
+            error = None
+            try:
+                crear()
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+            with self._lock:
+                if binding.version != version:
+                    # El broker recreó la cola mientras tanto: este intento
+                    # pudo haber quedado en la que borró.
+                    continue
+                if error is None:
+                    binding.hecho = True
+                    binding.error = None
+                    binding.fallos = 0
+                    binding.trabajando = False
+                    return
+                binding.fallos += 1
+                binding.error = error
+                fallos = binding.fallos
+                espera = binding.espera.proxima_espera()
+                binding.no_antes_de = time.monotonic() + espera
+            if fallos == self._AVISAR_TRAS:
+                logger.error(
+                    "No se pudo crear el binding AMQP de %s tras %d intentos (%s). Si la "
+                    "cola es nueva, los trabajos del backend NO van a llegar a este "
+                    "equipo: revisar el puerto AMQP (%s, o %s con TLS) y los permisos "
+                    "en RabbitMQ. Se sigue reintentando; el próximo en %.0f s.",
+                    clave[1], fallos, error, AMQP_PORT, AMQPS_PORT, espera)
+            else:
+                logger.warning(
+                    "No se pudo crear el binding AMQP de %s (intento %d): %s; reintenta "
+                    "en %.0f s", clave[1], fallos, error, espera)
 
 
 class ComandosDeControl:
@@ -365,6 +424,11 @@ class RabbitMQConsumer:
         self._fin = threading.Event()
         self._motivo = None
         self._suscripto = False
+        # Si el broker no tenía la sesión de este equipo, la cola es nueva. Hasta
+        # que el CONNACK diga otra cosa se supone que sí: crear un binding de
+        # más no rompe nada, y que falte deja al equipo sin recibir trabajos.
+        self._cola_nueva = True
+        self._binding_pedido = False
         # Un trabajo no se pudo guardar y la conexión se está cortando para
         # que el broker lo reentregue.
         self._reciclando = False
@@ -407,6 +471,8 @@ class RabbitMQConsumer:
                     self._terminar("el hilo de red de MQTT terminó solo")
             return self._resultado()
         finally:
+            # Quien dependía de esta conexión (el reintento del binding) se entera.
+            self._fin.set()
             if not mqtt_compat.frenar(client):
                 logger.warning("MQTT: el hilo de red no terminó a tiempo al cerrar la conexión")
 
@@ -471,8 +537,10 @@ class RabbitMQConsumer:
             self._terminar(
                 f"el broker rechazó la conexión: {mqtt_compat.describir_rechazo(rc)}")
             return
-        logger.info("MQTT: %s:%s aceptó la conexión; suscribiendo a '%s'",
-                    self.host, self.port, self.topic)
+        self._cola_nueva = not mqtt_compat.sesion_presente(flags)
+        logger.info("MQTT: %s:%s aceptó la conexión (%s); suscribiendo a '%s'",
+                    self.host, self.port,
+                    "sesión nueva" if self._cola_nueva else "sesión conservada", self.topic)
         resultado = client.subscribe(self.topic, qos=1)
         codigo = resultado[0] if isinstance(resultado, tuple) else resultado
         if codigo:
@@ -491,7 +559,10 @@ class RabbitMQConsumer:
         self._suscripto = True
         self._al_suscribirse()
         if self._amqp_binding_enabled():
-            self._bindings.asegurar((self.host, self.topic), self._create_queue_binding)
+            self._binding_pedido = True
+            self._bindings.asegurar(
+                self._clave_del_binding(), self._create_queue_binding, self._fin,
+                cola_nueva=self._cola_nueva)
         else:
             logger.debug(
                 "Binding AMQP legacy OMITIDO por config ([RabbitMq] create_amqp_binding=false)")
@@ -598,7 +669,18 @@ class RabbitMQConsumer:
             val = "true"
         return str(val).strip().lower() in ("true", "1", "yes", "on")
 
+    def _clave_del_binding(self):
+        return (self.host, self.topic)
+
     def _create_queue_binding(self):
         tls_cfg = mqtt_compat.read_mqtt_tls_config(
             self._configberry, servidor=self._tls_servidor)
-        return crear_binding_amqp(self.host, self.user, self.password, self.topic, tls_cfg)
+        crear_binding_amqp(self.host, self.user, self.password, self.topic, tls_cfg)
+
+    def falta_para_recibir(self):
+        """Qué le falta a esta conexión, ya suscripta, para que le lleguen
+        trabajos (texto corto), o None si no le falta nada."""
+        if not self._binding_pedido:
+            return None
+        error = self._bindings.falta(self._clave_del_binding())
+        return f"falta el binding AMQP: {error}" if error else None

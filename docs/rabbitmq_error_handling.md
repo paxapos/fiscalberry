@@ -52,6 +52,8 @@ intento es un `RabbitMQConsumer` nuevo (`common/rabbitmq/consumer.py`).
 `proximo_intento_en`, `reconexiones` y `ultimo_mensaje`, y el servicio lo
 publica en su archivo de estado. `esta_conectado()` es verdadero solo en
 `conectado`: un broker inalcanzable nunca se informa como conectado.
+`ultimo_error` es por qué falló el último intento; estando `conectado` es nulo,
+salvo que falte el binding AMQP (ver más abajo).
 
 ### Reintentos
 
@@ -105,10 +107,23 @@ publica en su archivo de estado. `esta_conectado()` es verdadero solo en
 ### Binding AMQP legacy
 
 Con `[RabbitMq] create_amqp_binding = true` (default) se crea por AMQP (`pika`)
-el binding del exchange `paxaprinter` a la cola MQTT del equipo. Se intenta una
-vez por cola y por proceso, en un hilo aparte; si falla no frena la recepción y
-se vuelve a probar en una suscripción posterior, no antes de 10 minutos. Va al
-puerto 5672, o al 5671 con TLS cuando MQTT usa TLS.
+el binding del exchange `paxaprinter` a la cola MQTT del equipo, en un hilo
+aparte (`amqp-binding`). Va al puerto 5672, o al 5671 con TLS cuando MQTT usa
+TLS.
+
+- **Cuándo se crea.** Una vez por cola y por proceso, y de nuevo cada vez que el
+  broker avisa en el CONNACK que no tenía la sesión del equipo
+  (`session present = 0`): eso significa que la cola es nueva y no tiene
+  binding. Pasa la primera vez y cuando el broker venció la sesión (un equipo
+  más de un día sin conexión). Con la sesión conservada no se repite: una
+  reconexión común no abre ninguna conexión AMQP.
+- **Si falla.** No frena la recepción por MQTT. Se reintenta solo, con espera
+  creciente de 2 s a 10 minutos, mientras la conexión MQTT siga abierta. La
+  espera es de la cola: un MQTT que va y viene no adelanta el reintento. Al
+  tercer fallo seguido queda un ERROR en el log.
+- **Cómo se ve.** Mientras falte, `estado()` sigue en `conectado` (MQTT lo
+  está) pero con `ultimo_error = "falta el binding AMQP: ..."`. Si la cola es
+  nueva, en ese estado no llegan trabajos del backend.
 
 ### Qué queda en el log
 

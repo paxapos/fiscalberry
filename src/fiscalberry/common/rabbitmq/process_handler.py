@@ -185,10 +185,18 @@ class RabbitMQProcessHandler:
         logger.info("MQTT detenido.")
 
     def estado(self) -> dict:
-        """Estado de la conexión, listo para el archivo de estado del servicio."""
+        """Estado de la conexión, listo para el archivo de estado del servicio.
+
+        `ultimo_error` es por qué falló o se cortó el último intento. Estando
+        'conectado' es None, salvo que a la conexión le falte algo para recibir
+        trabajos (el binding AMQP de una cola nueva): MQTT anda, pero no hay
+        que darlo por listo.
+        """
         with self._estado_lock:
             corrida = self._corrida
             estado = self._estado
+            error = self._ultimo_error
+            consumer = corrida.consumer if estado == "conectado" else None
             proximo = None
             if estado == "esperando":
                 proximo = corrida.esperando_con.segundos_restantes()
@@ -197,14 +205,17 @@ class RabbitMQProcessHandler:
                     # 'esperando' solo mientras corre: ahí hay un próximo
                     # intento que mostrar y que adelantar.
                     estado = "conectando"
-            return {
+            informe = {
                 "estado": estado,
                 "desde": self._desde,
-                "ultimo_error": self._ultimo_error,
+                "ultimo_error": error,
                 "proximo_intento_en": None if proximo is None else round(proximo, 1),
                 "reconexiones": max(0, self._conexiones - 1),
                 "ultimo_mensaje": self._ultimo_mensaje,
             }
+        if consumer is not None and error is None:
+            informe["ultimo_error"] = consumer.falta_para_recibir()
+        return informe
 
     def esta_conectado(self) -> bool:
         """True solo con la suscripción confirmada por el broker: recién ahí llegan trabajos."""
