@@ -43,9 +43,9 @@ def bundle(tmp_path):
     return ruta
 
 
-def firmar(entrada, salida, keystore, clave=CLAVE):
+def firmar(entrada, salida, keystore, clave=CLAVE, alias="fiscalberry"):
     return subprocess.run(
-        ["bash", GUION, entrada, salida, keystore, "fiscalberry"],
+        ["bash", GUION, entrada, salida, keystore, alias],
         env=dict(os.environ, CLAVE_DEL_KEYSTORE=clave), capture_output=True, text=True)
 
 
@@ -65,13 +65,27 @@ def test_firma_el_bundle_y_deja_el_original_como_estaba(bundle, keystore, tmp_pa
     assert CLAVE not in resultado.stdout + resultado.stderr
 
 
-def test_con_la_clave_equivocada_no_queda_ningun_archivo_firmado(bundle, keystore, tmp_path):
+@pytest.mark.parametrize("mal, dice", [
+    ({"clave": "otra-clave"}, "password was incorrect"),
+    ({"alias": "otro-alias"}, "otro-alias"),
+    ({"cortado": True}, "keystore"),
+])
+def test_si_no_puede_firmar_dice_por_que_y_no_queda_ningun_archivo(
+        bundle, keystore, tmp_path, mal, dice):
+    """La causa la escribe jarsigner por la salida estándar: se tiraba, y la
+    corrida terminaba en rojo sin ningún mensaje."""
     salida = str(tmp_path / "firmado.aab")
+    if mal.pop("cortado", False):
+        cortado = tmp_path / "cortado.keystore"
+        cortado.write_bytes(open(keystore, "rb").read()[:500])
+        keystore = str(cortado)
 
-    resultado = firmar(bundle, salida, keystore, clave="otra-clave")
+    resultado = firmar(bundle, salida, keystore, **mal)
 
     assert resultado.returncode != 0
+    assert dice in resultado.stderr
     assert not os.path.exists(salida)
+    assert CLAVE not in resultado.stdout + resultado.stderr
 
 
 def test_un_bundle_ya_firmado_no_se_firma_otra_vez(bundle, keystore, tmp_path):

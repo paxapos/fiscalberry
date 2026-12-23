@@ -29,12 +29,17 @@ fi
 # Si algo falla no queda un archivo a medio firmar con el nombre del firmado.
 trap 'rm -f "$SALIDA"' ERR
 cp "$ENTRADA" "$SALIDA"
-jarsigner -keystore "$KEYSTORE" -storepass:env CLAVE_DEL_KEYSTORE \
+# jarsigner explica por la salida estándar por qué no pudo firmar.
+if ! firma="$(jarsigner -keystore "$KEYSTORE" -storepass:env CLAVE_DEL_KEYSTORE \
     -keypass:env CLAVE_DEL_KEYSTORE -sigalg SHA256withRSA -digestalg SHA-256 \
-    "$SALIDA" "$ALIAS" > /dev/null
+    "$SALIDA" "$ALIAS" 2>&1)"; then
+    echo "$firma" >&2
+    echo "No se pudo firmar el App Bundle con la clave '$ALIAS'." >&2
+    false
+fi
 
 verificacion="$(jarsigner -verify -keystore "$KEYSTORE" -storepass:env CLAVE_DEL_KEYSTORE \
-    "$SALIDA" "$ALIAS")"
+    "$SALIDA" "$ALIAS" 2>&1 || true)"
 if ! grep -q "^jar verified" <<< "$verificacion"; then
     echo "$verificacion" >&2
     echo "La firma del App Bundle no verifica." >&2
