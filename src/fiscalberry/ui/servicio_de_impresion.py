@@ -123,11 +123,6 @@ class ServicioLocal:
                 logger.error(f"Error al detener el servicio de impresión: {e}")
             hilo.join(timeout=10)
 
-    def esperar_fin(self, timeout=None):
-        hilo = self._hilo
-        if hilo is not None:
-            hilo.join(timeout)
-
     def reiniciar(self):
         """Detiene y vuelve a iniciar, en otro hilo. Devuelve ese hilo."""
         def reiniciar():

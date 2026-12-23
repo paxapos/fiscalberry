@@ -602,7 +602,9 @@ def test_si_el_servicio_termina_con_un_error_queda_en_el_log_y_figura_detenido(c
 
     with caplog.at_level("ERROR"):
         servicio.iniciar()
-        servicio.esperar_fin(5)
+        for hilo in threading.enumerate():
+            if hilo.name == "servicio-de-impresion":
+                hilo.join(timeout=5)
 
     assert "Ya hay otro Fiscalberry" in caplog.text
     assert servicio.corriendo() is False

@@ -217,20 +217,6 @@ class AdoptScreen(Screen):
                          exc_info=True)
             self.linkError = f"No se pudo abrir el registro: {e}"
 
-    def registrar_en_servidor(self):
-        """
-        Reintenta el registro (discover) y refleja el resultado en pantalla.
-
-        Sin registro previo, el servidor no tiene una Paxaprinter con este uuid
-        y la vinculación termina en ":: Paxaprinter no encontrada" — un error
-        del servidor que no le dice nada al usuario sobre qué falló ni qué
-        hacer. Con esto el estado queda a la vista y se puede reintentar sin
-        reinstalar.
-        """
-        ok, mensaje = self._intentar_registro()
-        self.linkError = mensaje
-        return ok
-
     def _intentar_registro(self):
         """
         Manda el discover y devuelve (ok, mensaje_de_error).

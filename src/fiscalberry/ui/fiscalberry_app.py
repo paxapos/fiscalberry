@@ -232,8 +232,7 @@ class FiscalberryApp(App):
                 # Para el icono de la barra de tareas en Windows
                 try:
                     import ctypes
-                    from ctypes import wintypes
-                    
+
                     # Obtener el handle de la ventana
                     hwnd = ctypes.windll.user32.GetActiveWindow()
                     if hwnd:
