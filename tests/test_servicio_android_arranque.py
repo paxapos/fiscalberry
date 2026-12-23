@@ -83,7 +83,6 @@ def servicio(monkeypatch):
     monkeypatch.setattr(service, "ServiceController", Controlador)
     monkeypatch.setattr(service, "Seguimiento", lambda *a, **k: _Seguimiento(pasos))
     monkeypatch.setattr(service, "crear_notificacion", lambda api: _Notificacion(pasos))
-    monkeypatch.setattr(service, "informar_caida_anterior", lambda: None)
     monkeypatch.setattr(service.salud, "leer_salud", lambda: {
         "sin_restriccion_de_bateria": None, "segundo_plano_restringido": None,
         "notificaciones": None, "arranque_rechazado": None})

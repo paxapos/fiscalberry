@@ -23,12 +23,23 @@ detiene: la pantalla lo vuelve a iniciar al vincular.
 import faulthandler
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
 import traceback
 
 ARCHIVO_DE_CAIDAS = "crash-servicio.log"
+# La copia entera del último rastro que se pasó al log.
+ARCHIVO_DE_CAIDAS_ANTERIOR = "crash-servicio.anterior.log"
+
+# Si el servicio falla en cada arranque antes de tener log, cada intento agrega
+# su traza y nadie vacía el archivo: pasado esto se empieza de nuevo.
+TOPE_DEL_ARCHIVO_DE_CAIDAS = 512 * 1024
+
+# Cuánto de un rastro se copia al log, y cuánto de eso es el principio.
+MAXIMO_DEL_RASTRO = 30000
+_COMIENZO_DEL_RASTRO = 20000
 
 # Abierto mientras viva el proceso: faulthandler escribe ahí directamente
 # desde C, justo cuando Python ya no puede loguear nada.
@@ -36,25 +47,20 @@ _archivo_de_caidas = None
 
 
 def _carpeta_de_caidas():
-    """La carpeta de los logs. Si ni eso se puede averiguar, la carpeta privada
-    de la app; nunca el almacenamiento compartido, que la app no puede escribir."""
-    try:
-        from fiscalberry.common.fiscalberry_logger import getServiceLogFilePath
-
-        ruta = getServiceLogFilePath()
-        if ruta:
-            return os.path.dirname(ruta)
-    except Exception:
-        pass
+    """
+    La carpeta privada de la app, que python-for-android deja en esta variable
+    antes de arrancar Python. Saberla no depende de ningún import del
+    proyecto, que es justo lo que puede estar fallando.
+    """
     return os.environ.get("ANDROID_PRIVATE")
 
 
 def _anotar_caida(titulo, tipo, valor, traza):
     """Al log; y si este proceso no llegó a tener log, al archivo de caídas."""
     try:
-        from fiscalberry.common.fiscalberry_logger import hay_log_en_archivo
+        from fiscalberry.common import fiscalberry_logger
 
-        if hay_log_en_archivo():
+        if fiscalberry_logger.hay_log_en_archivo():
             logging.getLogger("AndroidService").critical(
                 titulo, exc_info=(tipo, valor, traza))
             return
@@ -90,8 +96,10 @@ def registrar_caidas(carpeta=None):
         carpeta = carpeta or _carpeta_de_caidas()
         if carpeta:
             os.makedirs(carpeta, exist_ok=True)
-            _archivo_de_caidas = open(os.path.join(carpeta, ARCHIVO_DE_CAIDAS),
-                                      "a", encoding="utf-8")
+            ruta = os.path.join(carpeta, ARCHIVO_DE_CAIDAS)
+            crecio_demasiado = (os.path.exists(ruta)
+                                and os.path.getsize(ruta) > TOPE_DEL_ARCHIVO_DE_CAIDAS)
+            _archivo_de_caidas = open(ruta, "w" if crecio_demasiado else "a", encoding="utf-8")
             faulthandler.enable(file=_archivo_de_caidas, all_threads=True)
     except Exception as e:
         print(f"No se pudo activar el registro de caídas: {e}")
@@ -115,17 +123,68 @@ def registrar_caidas(carpeta=None):
     threading.excepthook = excepcion_en_un_hilo
 
 
+def _recortado(rastro):
+    """
+    Un rastro, a un tamaño que entre en el log. Se conserva el principio:
+    faulthandler escribe primero la señal y la pila del hilo que se cayó, y
+    recién después la de todos los demás hilos. Y el final, que es lo último
+    que se anotó. Se recorta el medio.
+    """
+    if len(rastro) <= MAXIMO_DEL_RASTRO:
+        return rastro
+    final = MAXIMO_DEL_RASTRO - _COMIENZO_DEL_RASTRO
+    return (rastro[:_COMIENZO_DEL_RASTRO]
+            + f"\n[... {len(rastro) - MAXIMO_DEL_RASTRO} caracteres recortados ...]\n"
+            + rastro[-final:])
+
+
+def informar_caida_anterior(carpeta=None):
+    """
+    Copia al log lo que el proceso anterior dejó en el archivo de caídas y lo
+    vacía. Es la única forma de que un error nativo llegue a "Ver Logs". El
+    rastro entero queda en ARCHIVO_DE_CAIDAS_ANTERIOR.
+    """
+    registro = logging.getLogger("AndroidService")
+    try:
+        carpeta = carpeta or _carpeta_de_caidas()
+        if not carpeta:
+            return
+        ruta = os.path.join(carpeta, ARCHIVO_DE_CAIDAS)
+        if not os.path.exists(ruta) or os.path.getsize(ruta) == 0:
+            return
+        try:
+            shutil.copyfile(ruta, os.path.join(carpeta, ARCHIVO_DE_CAIDAS_ANTERIOR))
+        except Exception as e:
+            registro.warning(f"No se pudo guardar la copia del archivo de caídas: {e}")
+        # No se lo renombra ni se lo borra: este proceso ya lo tiene abierto
+        # para sus propias caídas.
+        with open(ruta, "r+", encoding="utf-8", errors="replace") as archivo:
+            rastro = archivo.read()
+            archivo.truncate(0)
+        registro.error(f"El proceso anterior del servicio se cayó y dejó este rastro "
+                       f"(entero en {ARCHIVO_DE_CAIDAS_ANTERIOR}):\n{_recortado(rastro)}")
+    except Exception as e:
+        registro.warning(f"No se pudo leer el archivo de caídas: {e}")
+
+
 # Antes que el resto de los imports, que son justamente lo que puede fallar.
 # Solo como servicio: importado desde otro lado (los tests) no toca al proceso.
 if __name__ == "__main__":
     registrar_caidas()
 
-from fiscalberry.common.fiscalberry_logger import getLogger, setup_file_logging
+from fiscalberry.common.fiscalberry_logger import (
+    getLogger, hay_log_en_archivo, setup_file_logging)
 
 # A archivo desde el arranque: este proceso no tiene UI y sus logs solo irían a
 # logcat, invisible para el usuario. La pantalla "Ver Logs" lee este archivo.
 setup_file_logging(role="service")
 logger = getLogger("AndroidService")
+
+# Apenas hay log, y antes de los imports que quedan: si el que revienta es uno
+# de esos, cada arranque dejaría su rastro y ninguno llegaría nunca al log. Sin
+# log en archivo no se toca: copiarlo sería perderlo.
+if __name__ == "__main__" and hay_log_en_archivo():
+    informar_caida_anterior()
 
 from fiscalberry.android import salud
 from fiscalberry.common.Configberry import Configberry
@@ -357,26 +416,6 @@ def soltar_cpu_y_wifi():
 
 
 # --- por qué se cayó la vez anterior -------------------------------------------------
-
-def informar_caida_anterior(carpeta=None):
-    """
-    Copia al log lo que el proceso anterior dejó en el archivo de caídas y lo
-    vacía. Es la única forma de que un error nativo llegue a "Ver Logs".
-    """
-    try:
-        carpeta = carpeta or _carpeta_de_caidas()
-        if not carpeta:
-            return
-        ruta = os.path.join(carpeta, ARCHIVO_DE_CAIDAS)
-        if not os.path.exists(ruta) or os.path.getsize(ruta) == 0:
-            return
-        with open(ruta, "r+", encoding="utf-8", errors="replace") as archivo:
-            rastro = archivo.read()[-4000:]
-            archivo.truncate(0)
-        logger.error(f"El proceso anterior del servicio se cayó y dejó este rastro:\n{rastro}")
-    except Exception as e:
-        logger.warning(f"No se pudo leer el archivo de caídas: {e}")
-
 
 def _nombre_del_proceso():
     with open("/proc/self/cmdline", "rb") as archivo:
@@ -820,7 +859,6 @@ def run_service_logic():
     api = _nivel_de_api()
     logger.info(f"Android API {api}; iniciado por "
                 + ("el sistema" if _lo_inicio_el_sistema() else "la app"))
-    informar_caida_anterior()
     informar_salida_anterior(api)
 
     seguimiento = None

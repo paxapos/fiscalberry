@@ -401,7 +401,6 @@ def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(
     monkeypatch.setattr(service.Seguimiento, "CADA_SEGUNDOS", 0.01)
     monkeypatch.setattr(service.Seguimiento, "VINCULACION_CADA_SEGUNDOS", 0)
     monkeypatch.setattr(service, "crear_notificacion", lambda api: None)
-    monkeypatch.setattr(service, "informar_caida_anterior", lambda: None)
     monkeypatch.setattr(service.salud, "leer_salud", lambda: {})
     monkeypatch.setattr(service, "retener_cpu", lambda: pasos.append("cpu"))
     monkeypatch.setattr(service, "retener_wifi", lambda: pasos.append("wifi"))

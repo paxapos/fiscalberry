@@ -13,13 +13,15 @@ Ahora:
 - las excepciones sin atajar van al log con su traza (o a un archivo aparte si
   el proceso todavía no tiene log);
 - un error nativo deja la pila de cada hilo en ese archivo, y el arranque
-  siguiente lo copia al log;
+  siguiente lo copia al log apenas tiene log, empezando por la señal y el
+  hilo que se cayó;
 - al arrancar queda en el log por qué Android dice que terminó la vez anterior
   (Android 11+);
 - la salud del equipo (batería, segundo plano, notificaciones) queda en el log
   al arrancar y cada vez que cambia.
 
-Todo en la carpeta privada de la app, nunca en /sdcard.
+El archivo de caídas va en la carpeta privada de la app (ANDROID_PRIVATE),
+que no depende de nada de lo que puede fallar al arrancar; nunca en /sdcard.
 """
 
 import logging
@@ -61,10 +63,38 @@ def _excepcion(mensaje="falta la librería nativa"):
         return sys.exc_info()
 
 
-def test_los_errores_nativos_van_a_un_archivo_en_la_carpeta_de_los_logs(caidas):
+def test_los_errores_nativos_van_al_archivo_de_caidas(caidas):
     assert caidas.archivo.exists()
     assert caidas.activado["archivo"].name == str(caidas.archivo)
     assert caidas.activado["todos_los_hilos"] is True
+
+
+def test_el_archivo_de_caidas_va_en_la_carpeta_privada_de_la_app(monkeypatch, tmp_path):
+    """La que python-for-android deja en ANDROID_PRIVATE: no hay que importar
+    nada del proyecto para saber cuál es. Con la carpeta de los logs, si lo
+    que fallaba era justo ese import el rastro iba a parar a otro lado y el
+    arranque siguiente no lo encontraba."""
+    monkeypatch.setenv("ANDROID_PRIVATE", str(tmp_path))
+    assert service._carpeta_de_caidas() == str(tmp_path)
+
+    monkeypatch.delenv("ANDROID_PRIVATE")
+    assert service._carpeta_de_caidas() is None
+
+
+def test_un_archivo_de_caidas_que_crecio_demasiado_se_empieza_de_nuevo(tmp_path, monkeypatch):
+    """Si el servicio falla en cada arranque antes de tener log, cada intento
+    agrega su traza y nadie lo vacía."""
+    monkeypatch.setattr(service.faulthandler, "enable", lambda **k: None)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(service, "_archivo_de_caidas", None)
+    archivo = tmp_path / service.ARCHIVO_DE_CAIDAS
+    archivo.write_bytes(b"x" * (service.TOPE_DEL_ARCHIVO_DE_CAIDAS + 1))
+
+    service.registrar_caidas(str(tmp_path))
+    service._archivo_de_caidas.close()
+
+    assert archivo.stat().st_size == 0
 
 
 def test_una_excepcion_sin_atajar_queda_en_el_log_con_su_traza(caidas, caplog, monkeypatch):
@@ -171,26 +201,52 @@ def _entorno_con_src():
     return entorno
 
 
+def _correr_como_servicio(tmp_path, modulo_roto):
+    """Corre service.py como lo corre python-for-android, con un import roto."""
+    codigo = (
+        "import runpy, sys\n"
+        "sys.modules[%r] = None\n"
+        "runpy.run_path(%r, run_name='__main__')\n" % (modulo_roto, service.__file__))
+    entorno = _entorno_con_src()
+    for variable in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"):
+        entorno[variable] = str(tmp_path / "config")
+    entorno["ANDROID_PRIVATE"] = str(tmp_path / "privada")
+    return subprocess.run([sys.executable, "-c", codigo], capture_output=True, text=True,
+                          env=entorno, timeout=60)
+
+
 def test_como_servicio_registra_las_caidas_antes_de_importar_lo_demas(tmp_path):
     """Lo que hay que atrapar es justamente un import que falla: se simula
     rompiendo el del controlador de servicios."""
-    servicio_py = service.__file__
-    codigo = (
-        "import runpy, sys\n"
-        "sys.modules['fiscalberry.common.service_controller'] = None\n"
-        "runpy.run_path(%r, run_name='__main__')\n" % servicio_py)
-    entorno = _entorno_con_src()
-    for variable in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"):
-        entorno[variable] = str(tmp_path)
-
-    salida = subprocess.run([sys.executable, "-c", codigo], capture_output=True, text=True,
-                            env=entorno, timeout=60)
+    salida = _correr_como_servicio(tmp_path, "fiscalberry.common.service_controller")
 
     assert salida.returncode != 0
-    (caidas,) = tmp_path.rglob(service.ARCHIVO_DE_CAIDAS)
-    registro = (caidas.parent / "fiscalberry.log").read_text(encoding="utf-8")
+    assert (tmp_path / "privada" / service.ARCHIVO_DE_CAIDAS).exists()
+    (registro,) = (tmp_path / "config").rglob("fiscalberry.log")
+    registro = registro.read_text(encoding="utf-8")
     assert "terminó por un error sin atajar" in registro
     assert "service_controller" in registro
+
+
+def test_lo_que_fallo_antes_de_tener_log_llega_al_log_del_arranque_siguiente(tmp_path):
+    """Después de una actualización falla un import del que depende hasta la
+    carpeta de los logs: el rastro queda en el archivo de caídas. Cuando una
+    versión posterior lo arregla, lo primero que tiene que quedar en el log es
+    por qué el servicio estuvo caído. Y antes del resto de los imports: si el
+    que revienta es uno de esos, ningún rastro llegaría nunca al log."""
+    caidas = tmp_path / "privada" / service.ARCHIVO_DE_CAIDAS
+
+    assert _correr_como_servicio(tmp_path, "platformdirs").returncode != 0
+    assert "platformdirs" in caidas.read_text(encoding="utf-8")
+    assert not list((tmp_path / "config").rglob("fiscalberry.log")), "no llegó a tener log"
+
+    _correr_como_servicio(tmp_path, "fiscalberry.common.service_controller")
+
+    (registro,) = (tmp_path / "config").rglob("fiscalberry.log")
+    registro = registro.read_text(encoding="utf-8")
+    assert registro.index("dejó este rastro") < registro.index("platformdirs") \
+        < registro.index("service_controller")
+    assert caidas.read_text(encoding="utf-8") == ""
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +267,62 @@ def test_el_rastro_de_la_caida_anterior_pasa_al_log_y_el_archivo_se_vacia(tmp_pa
     assert archivo.read_text(encoding="utf-8") == ""
 
 
+def test_del_rastro_queda_una_copia_entera(tmp_path, caplog):
+    """Al log va recortado si es enorme, y el archivo se vacía para no
+    informarlo dos veces: la copia es lo que queda para mirarlo completo."""
+    rastro = "Fatal Python error: Segmentation fault\n" + "relleno\n" * 10000
+    (tmp_path / service.ARCHIVO_DE_CAIDAS).write_text(rastro, encoding="utf-8")
+    (tmp_path / service.ARCHIVO_DE_CAIDAS_ANTERIOR).write_text("el de otra vez", encoding="utf-8")
+
+    with caplog.at_level(logging.ERROR, logger="AndroidService"):
+        service.informar_caida_anterior(str(tmp_path))
+
+    assert (tmp_path / service.ARCHIVO_DE_CAIDAS_ANTERIOR).read_text(encoding="utf-8") == rastro
+    assert service.ARCHIVO_DE_CAIDAS_ANTERIOR in caplog.text, "el log dice dónde está entero"
+
+
+def test_si_no_se_puede_guardar_la_copia_el_rastro_se_informa_igual(tmp_path, caplog):
+    (tmp_path / service.ARCHIVO_DE_CAIDAS).write_text("Fatal Python error\n", encoding="utf-8")
+    (tmp_path / service.ARCHIVO_DE_CAIDAS_ANTERIOR).mkdir()
+
+    with caplog.at_level(logging.ERROR, logger="AndroidService"):
+        service.informar_caida_anterior(str(tmp_path))
+
+    assert "Fatal Python error" in caplog.text
+    assert (tmp_path / service.ARCHIVO_DE_CAIDAS).read_text(encoding="utf-8") == ""
+
+
+def test_de_un_error_nativo_llega_al_log_la_senal_y_el_hilo_que_se_cayo(tmp_path, caplog):
+    """Con un error nativo de verdad, en un proceso con los hilos que tiene el
+    servicio. faulthandler escribe primero la señal y la pila del hilo que se
+    cayó y después la de todos los demás: al log iba solo el final."""
+    hijo = (
+        "import faulthandler, threading\n"
+        "from fiscalberry.android.app import service\n"
+        "service.registrar_caidas(%r)\n"
+        "def ocioso(n=8):\n"
+        "    if n: return ocioso(n - 1)\n"
+        "    threading.Event().wait(30)\n"
+        "for i in range(12):\n"
+        "    threading.Thread(target=ocioso, name='hilo-%%d' %% i, daemon=True).start()\n"
+        "def imprimir_por_bluetooth():\n"
+        "    faulthandler._sigsegv()\n"
+        "hilo = threading.Thread(target=imprimir_por_bluetooth, name='impresion')\n"
+        "hilo.start(); hilo.join()\n" % str(tmp_path))
+    salida = subprocess.run([sys.executable, "-c", hijo], capture_output=True, text=True,
+                            env=_entorno_con_src(), timeout=60)
+    assert salida.returncode < 0, "tiene que haber muerto por la señal"
+
+    with caplog.at_level(logging.ERROR, logger="AndroidService"):
+        service.informar_caida_anterior(str(tmp_path))
+
+    (registro,) = caplog.records
+    informado = registro.getMessage()
+    assert "Segmentation fault" in informado
+    assert "Current thread" in informado
+    assert "imprimir_por_bluetooth" in informado
+
+
 def test_el_rastro_se_informa_una_sola_vez(tmp_path, caplog):
     (tmp_path / service.ARCHIVO_DE_CAIDAS).write_text("Fatal Python error\n", encoding="utf-8")
 
@@ -221,15 +333,22 @@ def test_el_rastro_se_informa_una_sola_vez(tmp_path, caplog):
     assert caplog.text.count("Fatal Python error") == 1
 
 
-def test_de_un_rastro_enorme_pasa_solo_el_final(tmp_path, caplog):
+def test_de_un_rastro_enorme_pasan_el_principio_y_el_final(tmp_path, caplog):
+    """El principio es lo que importa (la señal y el hilo que se cayó); el
+    final es lo último que se anotó. Se recorta el medio."""
     (tmp_path / service.ARCHIVO_DE_CAIDAS).write_text(
-        "viejo\n" * 5000 + "lo último\n", encoding="utf-8")
+        "Fatal Python error: Segmentation fault\nCurrent thread 0x7f (most recent call first):\n"
+        + "del medio\n" * 20000 + "lo último\n", encoding="utf-8")
 
     with caplog.at_level(logging.ERROR, logger="AndroidService"):
         service.informar_caida_anterior(str(tmp_path))
 
-    assert "lo último" in caplog.text
-    assert len(caplog.text) < 6000
+    (registro,) = caplog.records
+    informado = registro.getMessage()
+    assert "Segmentation fault" in informado and "Current thread" in informado
+    assert informado.rstrip().endswith("lo último")
+    assert "recortado" in informado
+    assert len(informado) < service.MAXIMO_DEL_RASTRO + 500
 
 
 def test_sin_rastro_no_dice_nada(tmp_path, caplog):
