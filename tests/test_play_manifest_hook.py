@@ -183,6 +183,77 @@ def test_sin_el_vigia_no_pasa_el_control(hook):
     assert len(problemas) == 1 and "Vigia" in problemas[0]
 
 
+VIGIA_ABRE = '<service android:name="com.paxapos.fiscalberry.Vigia"'
+RECEPTOR_ABRE = '<receiver android:name="com.paxapos.fiscalberry.BootReceiver"'
+SERVICIO_ABRE = '<service android:name="com.paxapos.fiscalberry.ServiceFiscalberryservice"'
+PANTALLA_ABRE = '<activity android:name="org.kivy.android.PythonActivity"'
+
+
+@pytest.mark.parametrize("apagado, nombre", [
+    (lambda m: m.replace(VIGIA_ABRE, VIGIA_ABRE + ' android:enabled="false"'), "Vigia"),
+    (lambda m: m.replace(RECEPTOR_ABRE + '\n                  android:enabled="true"',
+                         RECEPTOR_ABRE + '\n                  android:enabled="false"'),
+     "BootReceiver"),
+    (lambda m: m.replace(SERVICIO_ABRE, SERVICIO_ABRE + ' android:enabled="false"'),
+     "ServiceFiscalberryservice"),
+    (lambda m: m.replace("<application ", '<application android:enabled="false" ', 1),
+     "<application>"),
+    # Un valor que recién se conoce en el equipo no se puede dar por bueno.
+    (lambda m: m.replace(VIGIA_ABRE, VIGIA_ABRE + ' android:enabled="@bool/vigilar"'), "Vigia"),
+    (lambda m: m.replace(VIGIA_ABRE, VIGIA_ABRE + ' android:enabled="@7F050001"'), "Vigia"),
+])
+def test_una_declaracion_apagada_frena_el_build(hook, apagado, nombre):
+    """Con android:enabled="false" la declaración está pero Android no la usa:
+    el servicio no arranca, el receptor no recibe o el vigía no se programa."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    mal = apagado(listo)
+    assert mal != listo
+
+    problemas = hook.problemas_del_manifest(mal)
+
+    assert len(problemas) == 1
+    assert nombre in problemas[0] and "android:enabled" in problemas[0]
+
+
+def test_encendido_a_proposito_pasa_el_control(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    encendido = listo.replace(VIGIA_ABRE, VIGIA_ABRE + ' android:enabled="true"')
+    assert encendido != listo
+
+    assert hook.problemas_del_manifest(encendido) == []
+
+
+@pytest.mark.parametrize("abre, nombre", [
+    (VIGIA_ABRE, "Vigia"),
+    (RECEPTOR_ABRE, "BootReceiver"),
+    (PANTALLA_ABRE, "PythonActivity"),
+])
+def test_en_el_proceso_del_servicio_no_puede_correr_nada_mas(hook, abre, nombre):
+    """El vigía da al servicio por vivo si existe su proceso. Si ahí corriera
+    otra cosa (el propio vigía, por ejemplo: Android crea el proceso para
+    correrlo), el proceso existiría siempre y el servicio caído no se volvería
+    a iniciar nunca."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    mal = listo.replace(abre, abre + ' android:process=":service_fiscalberryservice"')
+    assert mal != listo
+
+    problemas = hook.problemas_del_manifest(mal)
+
+    assert len(problemas) == 1
+    assert nombre in problemas[0] and ":service_fiscalberryservice" in problemas[0]
+
+
+def test_la_app_entera_no_puede_correr_en_el_proceso_del_servicio(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    mal = listo.replace(
+        "<application ", '<application android:process=":service_fiscalberryservice" ', 1)
+    assert mal != listo
+
+    problemas = hook.problemas_del_manifest(mal)
+
+    assert problemas and all(":service_fiscalberryservice" in p for p in problemas)
+
+
 def test_el_boton_atras_le_sigue_llegando_a_la_app(hook):
     """Con target 36, sin este atributo Android 16 no le avisa "atrás" a SDL/Kivy."""
     app = _application(hook.parchear_manifest_play(MANIFEST_P4A))

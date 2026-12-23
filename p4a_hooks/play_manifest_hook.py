@@ -61,6 +61,8 @@ VIGIA = "com.paxapos.fiscalberry.Vigia"
 PROCESO_DEL_SERVICIO = ":service_fiscalberryservice"
 # Android no programa un trabajo cuyo servicio no exija este permiso.
 PERMISO_DE_TRABAJOS = "android.permission.BIND_JOB_SERVICE"
+# Lo que Android corre en un proceso de la app.
+_COMPONENTES = ("activity", "service", "receiver", "provider")
 
 # Permisos que NO pueden estar en el build de Play, con el motivo.
 PERMISOS_PROHIBIDOS = {
@@ -274,6 +276,18 @@ def problemas_del_manifest(contenido):
                 "el servicio %s corre en el proceso %r y el vigía lo busca en %r"
                 % (servicio.get(A + "name"), proceso, PROCESO_DEL_SERVICIO))
 
+    # El vigía da al servicio por vivo mientras exista su proceso: ahí no puede
+    # correr nada más, o existiría siempre.
+    for componente in app:
+        if componente.tag not in _COMPONENTES or componente in servicios:
+            continue
+        proceso = componente.get(A + "process") or app.get(A + "process") or ""
+        if proceso.endswith(PROCESO_DEL_SERVICIO):
+            problemas.append(
+                "<%s> %s corre en el proceso %r, que tiene que ser solo del servicio de "
+                "impresión: el vigía lo daría siempre por vivo"
+                % (componente.tag, componente.get(A + "name"), proceso))
+
     # --- receptor de arranque ------------------------------------------------
     receptores = [r for r in app.findall("receiver") if r.get(A + "name") == BOOT_RECEIVER]
     if len(receptores) != 1:
@@ -299,6 +313,17 @@ def problemas_del_manifest(contenido):
         if vigia.get(A + "exported") != "false":
             problemas.append("el <service> del vigía no puede estar exportado "
                              '(android:exported="false")')
+
+    # --- nada apagado ----------------------------------------------------------
+    # Una declaración con android:enabled="false" está, pero Android no la usa.
+    # Tampoco sirve un valor que recién se resuelve en el equipo (@bool/...).
+    for elemento in [app] + servicios + receptores + vigias:
+        encendido = elemento.get(A + "enabled")
+        if encendido not in (None, "true"):
+            problemas.append(
+                "%s tiene android:enabled=%r: Android no lo usaría (tiene que ser "
+                '"true" o no estar)'
+                % (elemento.get(A + "name") or "<%s>" % elemento.tag, encendido))
 
     return problemas
 

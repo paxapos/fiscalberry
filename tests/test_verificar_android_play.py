@@ -570,6 +570,8 @@ def test_un_app_bundle_depurable_no_se_puede_publicar(verificador, tmp_path):
     (("android.permission.POST_NOTIFICATIONS", "android.permission.REQUEST_INSTALL_PACKAGES"),
      "REQUEST_INSTALL_PACKAGES"),
     ((' android:dataExtractionRules="@7F0F0000"', ""), "dataExtractionRules"),
+    (('android:enabled="true" android:exported="false">',
+      'android:enabled="false" android:exported="false">'), "android:enabled"),
 ])
 def test_lo_que_se_controla_en_el_apk_se_controla_tambien_en_el_app_bundle(
         verificador, tmp_path, cambio, problema):
@@ -624,3 +626,20 @@ def test_un_valor_que_solo_viene_compilado_tambien_se_entiende(verificador):
 
     assert len(problemas) == 1 and "depurable" in problemas[0]
     assert "target API 36" in resumen
+
+
+def test_un_apagado_que_solo_viene_compilado_tambien_se_ve(verificador):
+    """El "false" de un android:enabled es, compilado, un booleano en cero: que
+    no se lea como "no dice nada"."""
+    falso = _campo(7, _campo(8, 0))                 # Item.prim.boolean_value
+
+    def atributos(nombre, texto):
+        compilado = falso if nombre == "{%s}enabled" % ANDROID else b""
+        return _atributo_proto(nombre, "" if compilado else texto, compilado)
+
+    xml = verificador.manifest_de_bundle_como_texto(
+        manifest_de_bundle(MANIFEST_COMPILADO, atributos))
+    problemas, _ = verificador.problemas_del_manifest_compilado(xml, 24, release=True)
+
+    assert len(problemas) == 1
+    assert "BootReceiver" in problemas[0] and "android:enabled" in problemas[0]
