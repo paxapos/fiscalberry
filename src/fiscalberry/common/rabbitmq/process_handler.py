@@ -14,9 +14,12 @@ Estados:
                                  +--------venció o adelantaron la espera--+
 
 Cada `configurar` que cambia la conexión abre una corrida nueva, con su propia
-señal de stop que no se limpia ni se reusa: un hilo viejo que quedó trabado en
-DNS o en el connect sale solo cuando se destraba, sin conectarse ni tocar nada
-de la corrida que lo reemplazó.
+señal de stop que no se limpia ni se reusa: un hilo viejo que tarda en salir no
+conecta ni toca nada de la corrida que lo reemplazó.
+
+Ningún hilo de acá queda atado a lo que tarde la red: resolver el nombre y
+abrir el socket corre en un hilo aparte que el consumer deja de esperar cuando
+vence su plazo o le piden cortar (ver `mqtt_compat.Apertura`).
 """
 
 import functools
@@ -164,8 +167,9 @@ class RabbitMQProcessHandler:
     def stop(self, timeout: float = 5) -> None:
         """Frena la conexión y espera, como mucho `timeout` segundos, a su hilo.
 
-        Si el hilo está trabado (DNS, connect) no se lo espera más: queda
-        frenado y sale solo cuando se destraba, sin llegar a conectarse.
+        Un intento que estaba resolviendo el nombre o abriendo el socket se
+        abandona sin esperarlo: sale solo cuando el sistema lo suelta, sin
+        llegar a presentarse al broker.
         """
         with self._estado_lock:
             corrida, self._corrida = self._corrida, None
@@ -181,7 +185,7 @@ class RabbitMQProcessHandler:
         if corrida.hilo.is_alive():
             logger.warning(
                 "MQTT: el hilo de conexión no terminó en %s s; queda frenado y "
-                "sale solo cuando se destrabe", timeout)
+                "sale solo", timeout)
         logger.info("MQTT detenido.")
 
     def estado(self) -> dict:
@@ -240,7 +244,9 @@ class RabbitMQProcessHandler:
     def reconectar(self, motivo: str) -> None:
         """Tira el socket actual y conecta de nuevo ya (el equipo cambió de red).
 
-        Detenido, no hace nada.
+        Un intento que todavía estaba resolviendo el nombre o abriendo el
+        socket también se abandona: salió por la red anterior y puede tardar
+        lo que tarde en vencer. Detenido, no hace nada.
         """
         with self._estado_lock:
             corrida = self._corrida
@@ -305,8 +311,8 @@ class RabbitMQProcessHandler:
             try:
                 consumer = self._crear_consumer(corrida)
                 with self._estado_lock:
-                    # reconectar() tira la conexión en curso; una que todavía
-                    # no abrió el socket ya sale por la red nueva.
+                    # Un reconectar() que llegó sin conexión en curso (durante
+                    # la espera) queda cumplido con esta, que recién empieza.
                     corrida.reconectar_ya = False
                     corrida.consumer = consumer
                     if corrida is self._corrida and self._estado != "conectando":

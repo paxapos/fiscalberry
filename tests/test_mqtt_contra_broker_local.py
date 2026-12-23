@@ -557,3 +557,105 @@ def test_un_binding_que_falla_se_reintenta_con_mqtt_conectado_y_se_ve_en_el_esta
     assert _esperar(lambda: len(binding.intentos) == 3)
     assert _esperar(lambda: handler.estado()["ultimo_error"] is None)
     assert len(broker.conexiones) == 1, "el reintento no depende de que MQTT se caiga"
+
+
+# ---------------------------------------------------------------------------
+# Una red sin DNS no deja al equipo atado a lo que tarde el sistema
+# ---------------------------------------------------------------------------
+
+HOST_LENTO = "broker.lento.ejemplo"
+
+
+@pytest.fixture
+def dns(monkeypatch):
+    """
+    Resolución de nombres que el test puede trabar, como en un wifi con portal
+    cautivo. `colgar` dice cuántas resoluciones de `HOST_LENTO` quedan
+    esperando hasta `soltar.set()`; las demás contestan enseguida 127.0.0.1.
+    """
+    original = socket.getaddrinfo
+    control = SimpleNamespace(colgar=0, trabada=threading.Event(), soltar=threading.Event(),
+                              pedidas=0, lock=threading.Lock())
+
+    def resolver(host, *args, **kwargs):
+        if host != HOST_LENTO:
+            return original(host, *args, **kwargs)
+        with control.lock:
+            control.pedidas += 1
+            colgar = control.colgar > 0
+            if colgar:
+                control.colgar -= 1
+        if colgar:
+            control.trabada.set()
+            control.soltar.wait(10)
+        return original("127.0.0.1", *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
+    monkeypatch.setattr(consumer_mod, "_trabados", consumer_mod._IntentosTrabados())
+    yield control
+    control.soltar.set()
+
+
+def _con_client_id(broker):
+    """Las conexiones en las que el equipo llegó a presentarse (mandó el CONNECT)."""
+    return [con for con in broker.conexiones if con.client_id]
+
+
+def test_con_el_dns_colgado_el_intento_se_abandona_y_stop_no_lo_espera(
+        handler, broker, dns, monkeypatch):
+    monkeypatch.setattr(consumer_mod.RabbitMQConsumer, "PLAZO_PARA_ABRIR", 0.3)
+    dns.colgar = 100
+
+    _start_rabbit(handler, broker, host=HOST_LENTO)
+
+    assert dns.trabada.wait(3)
+    assert handler.estado()["estado"] == "conectando"
+    assert _esperar(lambda: handler.estado()["estado"] == "esperando", plazo=2)
+    assert "no se pudo abrir la conexión" in handler.estado()["ultimo_error"]
+
+    t0 = time.monotonic()
+    handler.stop(timeout=5)
+    assert time.monotonic() - t0 < 1.0
+
+    dns.soltar.set()
+    time.sleep(0.3)
+    assert _con_client_id(broker) == [], "un intento abandonado no se presenta al broker"
+
+
+def test_reconectar_con_el_dns_colgado_conecta_ya_por_la_red_nueva(
+        handler, broker, dns, monkeypatch):
+    """
+    El equipo estaba en un wifi sin DNS y cambia de red. La resolución que
+    quedó trabada en la red vieja no se espera: se abre otro intento ya, y
+    cuando el viejo se destraba no se presenta ni patea al nuevo.
+    """
+    monkeypatch.setattr(ph, "MINIMO_ENTRE_INTENTOS", 30)
+    monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 30)
+    dns.colgar = 1
+    _start_rabbit(handler, broker, host=HOST_LENTO)
+    assert dns.trabada.wait(3)
+
+    handler.reconectar("cambió la red")
+
+    assert _esperar(handler.esta_conectado, plazo=2)
+    assert dns.pedidas == 2
+
+    dns.soltar.set()
+    time.sleep(0.4)
+    assert len(_con_client_id(broker)) == 1
+    assert handler.esta_conectado()
+    assert handler.estado()["reconexiones"] == 0
+
+
+def test_configurar_otra_cosa_con_el_dns_colgado_no_espera_al_intento_viejo(
+        handler, broker, dns):
+    dns.colgar = 1
+    _start_rabbit(handler, broker, host=HOST_LENTO)
+    assert dns.trabada.wait(3)
+
+    t0 = time.monotonic()
+    _start_rabbit(handler, broker)
+
+    broker.esperar_conexion(1, plazo=2)
+    assert _esperar(handler.esta_conectado, plazo=2)
+    assert time.monotonic() - t0 < 2.0

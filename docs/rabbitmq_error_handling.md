@@ -44,7 +44,7 @@ intento es un `RabbitMQConsumer` nuevo (`common/rabbitmq/consumer.py`).
 | Estado       | Qué significa                                                          |
 | ------------ | ---------------------------------------------------------------------- |
 | `detenido`   | No hay configuración del broker o se pidió `stop()`.                    |
-| `conectando` | Resolviendo DNS, abriendo el socket o esperando CONNACK y SUBACK.       |
+| `conectando` | Resolviendo DNS, abriendo el socket o esperando CONNACK y SUBACK. Tiene plazo: 30 s para abrir y 20 s para suscribirse. |
 | `conectado`  | El broker confirmó la suscripción (SUBACK). Recién acá llegan trabajos. |
 | `esperando`  | El intento falló o la conexión se cortó; falta para el próximo intento. |
 
@@ -64,7 +64,9 @@ salvo que falte el binding AMQP (ver más abajo).
   cuando vuelve la red, y `configurar()` cuando el servidor repite la misma
   configuración.
 - `reconectar(motivo)`: tira el socket y conecta ya. Lo llama el servicio cuando
-  el equipo cambió de red.
+  el equipo cambió de red. Un intento que todavía estaba resolviendo el nombre o
+  abriendo el socket también se abandona (salió por la red anterior) y se abre
+  otro en el momento.
 - `configurar(data, cola)` (evento `start_rabbit`) es idempotente: con la misma
   configuración del broker no toca una conexión que anda. Solo la reemplaza si
   cambió host, puerto, usuario, contraseña, TLS, CA, vhost o cola.
@@ -77,9 +79,17 @@ salvo que falte el binding AMQP (ver más abajo).
 - Keepalive MQTT de 30 s. Al socket se le prende keepalive de TCP (15 s quieto,
   sondas cada 5 s) y `TCP_USER_TIMEOUT` de 20 s donde existe, así un enlace que
   murió sin avisar se nota en más o menos 30 s.
-- Connect TCP: 10 s por dirección (5 s con paho 1.x). CONNACK + SUBACK: 20 s.
-- `stop()` espera como mucho su `timeout` (5 s). Un hilo trabado en DNS no se
-  espera más: queda frenado y, cuando se destraba, sale sin conectarse.
+- Abrir la conexión (resolver el nombre, conectar y negociar TLS): 30 s en
+  total. La resolución de DNS no tiene plazo propio ni forma de cortarla, así
+  que la apertura corre en un hilo aparte (`mqtt-apertura`) y quien la espera
+  deja de esperar cuando vence el plazo o cuando le piden cortar (`stop()`,
+  `reconectar()`, otra configuración). El intento abandonado sale solo cuando el
+  sistema lo suelta: no manda el CONNECT y cierra lo que haya abierto. Con 3
+  intentos abandonados todavía trabados no se abre otro hasta que se liberen.
+- Connect TCP: 10 s por dirección (5 s con paho 1.x). CONNACK + SUBACK: 20 s
+  desde que la conexión abrió.
+- `stop()` espera como mucho su `timeout` (5 s) y no depende de la red: un
+  intento que estaba abriendo se abandona.
 
 ### Mensajes
 

@@ -354,9 +354,27 @@ class TrabajosSinGuardar:
             self._job_id, self._veces = None, 0
 
 
+class _IntentosTrabados:
+    """Intentos de conexión abandonados que el sistema todavía no soltó."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._aperturas = []
+
+    def agregar(self, apertura):
+        with self._lock:
+            self._aperturas.append(apertura)
+
+    def cuantos(self):
+        with self._lock:
+            self._aperturas = [a for a in self._aperturas if a.trabada()]
+            return len(self._aperturas)
+
+
 _bindings = BindingsAmqp()
 _comandos = ComandosDeControl()
 _sin_guardar = TrabajosSinGuardar()
+_trabados = _IntentosTrabados()
 
 
 class _Frenado(Exception):
@@ -387,8 +405,15 @@ class RabbitMQConsumer:
     KEEPALIVE_SECONDS = 30
     # Plazo del connect TCP por dirección y del handshake TLS.
     CONNECT_TIMEOUT_SECONDS = 10
-    # Con el socket abierto, plazo para que lleguen el CONNACK y el SUBACK.
+    # Plazo de toda la apertura: resolver el nombre (que por sí solo no tiene
+    # plazo), conectar y negociar TLS. Alcanza para dos direcciones y el
+    # handshake; pasado esto el intento se abandona.
+    PLAZO_PARA_ABRIR = 30
+    # Con la conexión abierta, plazo para que lleguen el CONNACK y el SUBACK.
     ESPERA_DE_SUSCRIPCION = 20
+    # Con esta cantidad de intentos abandonados que el sistema todavía no soltó
+    # (DNS que no contesta) no se abre otro: cada uno es un hilo colgado.
+    MAXIMO_DE_INTENTOS_TRABADOS = 3
     # Cada cuánto se revisa que el hilo de red de paho siga vivo.
     REVISION_DEL_HILO_DE_RED = 5
 
@@ -421,8 +446,14 @@ class RabbitMQConsumer:
         self._tls_servidor = tls
 
         self._lock = threading.Lock()
+        # La conexión terminó (o no va a empezar). No se limpia nunca.
         self._fin = threading.Event()
+        # Despierta a `atender()`: pasó algo que cambia lo que hay que esperar.
+        self._novedad = threading.Event()
         self._motivo = None
+        # time.monotonic() desde el que la conexión está abierta y con su hilo
+        # de red andando; None mientras se resuelve el nombre o se conecta.
+        self._abierta_en = None
         self._suscripto = False
         # Si el broker no tenía la sesión de este equipo, la cola es nueva. Hasta
         # que el CONNACK diga otra cosa se supone que sí: crear un binding de
@@ -439,42 +470,77 @@ class RabbitMQConsumer:
 
         Devuelve el motivo del corte (texto corto), o None si el corte fue
         porque activaron `parar`. No lanza excepciones.
+
+        Nunca queda atado a lo que tarde la red: la apertura corre en su hilo
+        (`mqtt_compat.Apertura`) y acá solo se la espera, con plazo. Un corte
+        pedido mientras abre vuelve enseguida y el intento queda abandonado.
         """
         if self._frenado():
             return self._resultado()
+        trabados = _trabados.cuantos()
+        if trabados >= self.MAXIMO_DE_INTENTOS_TRABADOS:
+            return (f"hay {trabados} intentos de conexión trabados "
+                    "(el DNS o la red no contestan)")
         try:
             client = self._crear_cliente()
         except Exception as e:
             return f"no se pudo preparar el cliente MQTT: {e}"
 
+        inicio = time.monotonic()
+        apertura = mqtt_compat.Apertura(
+            client, self.host, self.port, self.KEEPALIVE_SECONDS,
+            functools.partial(self._al_abrir, client))
         try:
-            try:
-                client.connect(self.host, self.port, keepalive=self.KEEPALIVE_SECONDS)
-            except _Frenado:
-                return self._resultado()
-            except Exception as e:
-                return f"{type(e).__name__}: {e}"
-            if self._frenado():
-                return self._resultado()
-
-            client.loop_start()
-            vence = time.monotonic() + self.ESPERA_DE_SUSCRIPCION
             while True:
-                espera = self.REVISION_DEL_HILO_DE_RED
-                if not self._suscripto:
-                    espera = min(espera, max(0.0, vence - time.monotonic()))
-                if self._fin.wait(espera) or self._parar.is_set():
+                # Se limpia antes de mirar: lo que cambie después de mirar
+                # vuelve a activar el aviso y la espera de abajo no lo pierde.
+                self._novedad.clear()
+                if self._frenado():
                     break
-                if not self._suscripto and time.monotonic() >= vence:
-                    self._terminar("el broker no confirmó la suscripción a tiempo")
-                elif not mqtt_compat.loop_vivo(client):
+                ahora = time.monotonic()
+                abierta_en = self._abierta_en
+                if abierta_en is None:
+                    vence = inicio + self.PLAZO_PARA_ABRIR
+                    vencido = (f"no se pudo abrir la conexión en {self.PLAZO_PARA_ABRIR:g} s "
+                               "(el DNS o la red no contestan)")
+                elif not self._suscripto:
+                    vence = abierta_en + self.ESPERA_DE_SUSCRIPCION
+                    vencido = "el broker no confirmó la suscripción a tiempo"
+                else:
+                    vence = None
+                if vence is not None and ahora >= vence:
+                    self._terminar(vencido)
+                    break
+                if abierta_en is not None and not mqtt_compat.loop_vivo(client):
                     self._terminar("el hilo de red de MQTT terminó solo")
+                    break
+                espera = self.REVISION_DEL_HILO_DE_RED
+                if vence is not None:
+                    espera = min(espera, vence - ahora)
+                self._novedad.wait(espera)
             return self._resultado()
         finally:
-            # Quien dependía de esta conexión (el reintento del binding) se entera.
+            # Quien dependía de esta conexión (la apertura, el reintento del
+            # binding) se entera de que terminó.
             self._fin.set()
-            if not mqtt_compat.frenar(client):
+            if apertura.abandonar():
+                _trabados.agregar(apertura)
+                logger.info(
+                    "MQTT: se deja de esperar un intento de conexión a %s:%s que "
+                    "seguía sin abrir", self.host, self.port)
+            elif not mqtt_compat.frenar(client):
                 logger.warning("MQTT: el hilo de red no terminó a tiempo al cerrar la conexión")
+
+    def _al_abrir(self, client, error):
+        """Terminó la apertura (corre en su hilo). `error` es None si abrió."""
+        if error is None and not self._frenado():
+            client.loop_start()
+            self._abierta_en = time.monotonic()
+            self._novedad.set()
+        elif error is None or isinstance(error, _Frenado):
+            self._terminar("corte pedido")
+        else:
+            self._terminar(f"{type(error).__name__}: {error}")
 
     def cortar(self, motivo=None):
         """Corta esta conexión desde cualquier hilo. `atender()` vuelve enseguida."""
@@ -485,6 +551,7 @@ class RabbitMQConsumer:
             if self._motivo is None:
                 self._motivo = motivo
         self._fin.set()
+        self._novedad.set()
 
     def _frenado(self):
         return self._parar.is_set() or self._fin.is_set()

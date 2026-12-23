@@ -224,6 +224,99 @@ def test_un_corte_pedido_antes_de_atender_no_conecta(cliente):
     assert cliente.conexiones == []
 
 
+def _trabar_la_apertura(cliente):
+    """El connect queda trabado, como un DNS que no contesta, hasta `soltar.set()`."""
+    trabado, soltar = threading.Event(), threading.Event()
+
+    def esperar():
+        trabado.set()
+        soltar.wait(10)
+
+    cliente.al_abrir_socket = esperar
+    return trabado, soltar
+
+
+def test_un_corte_mientras_resuelve_dns_vuelve_enseguida_y_ese_intento_no_se_presenta(cliente):
+    """
+    Antes el corte recién se veía cuando el DNS contestaba: mientras tanto el
+    equipo figuraba "conectando" y no había forma de empezar de nuevo.
+    """
+    trabado, soltar = _trabar_la_apertura(cliente)
+    c = _consumer()
+    hilo, resultado = _atender_en_hilo(c)
+    assert trabado.wait(3)
+
+    t0 = time.monotonic()
+    c.cortar("cambió la red")
+    hilo.join(timeout=3)
+
+    assert not hilo.is_alive()
+    assert time.monotonic() - t0 < 1.0
+    assert resultado["motivo"] == "cambió la red"
+
+    soltar.set()
+    assert _esperar(lambda: cliente.cortes == 1), "el intento abandonado cierra lo que abrió"
+    assert cliente.conexiones == [], "y no manda el CONNECT"
+    assert not cliente.loop
+
+
+def test_si_la_conexion_no_abre_a_tiempo_se_abandona_el_intento(cliente, monkeypatch):
+    monkeypatch.setattr(RabbitMQConsumer, "PLAZO_PARA_ABRIR", 0.2)
+    trabado, soltar = _trabar_la_apertura(cliente)
+    try:
+        t0 = time.monotonic()
+        motivo = _consumer().atender()
+        tardo = time.monotonic() - t0
+    finally:
+        soltar.set()
+
+    assert "no se pudo abrir la conexión" in motivo
+    assert tardo < 1.5
+    assert _esperar(lambda: cliente.cortes == 1)
+    assert cliente.conexiones == []
+
+
+def test_con_varios_intentos_trabados_no_se_abre_otro_mas(cliente, monkeypatch):
+    """Un DNS que no contesta no puede dejar un hilo colgado más por cada intento."""
+    monkeypatch.setattr(RabbitMQConsumer, "PLAZO_PARA_ABRIR", 0.05)
+    monkeypatch.setattr(RabbitMQConsumer, "MAXIMO_DE_INTENTOS_TRABADOS", 2)
+    monkeypatch.setattr(consumer_mod, "_trabados", consumer_mod._IntentosTrabados())
+    trabado, soltar = _trabar_la_apertura(cliente)
+    try:
+        motivos = [_consumer().atender() for _ in range(4)]
+        hilos = [t for t in threading.enumerate() if t.name == "mqtt-apertura"]
+    finally:
+        soltar.set()
+
+    assert len(hilos) == 2
+    assert "trabados" in motivos[2] and "trabados" in motivos[3]
+
+    # Cuando el sistema los suelta se vuelve a intentar normalmente.
+    assert _esperar(lambda: consumer_mod._trabados.cuantos() == 0)
+    cliente.al_abrir_socket = None
+    c = _consumer()
+    hilo, _ = _atender_en_hilo(c)
+    assert _esperar(lambda: cliente.loop)
+    c.cortar()
+    hilo.join(timeout=3)
+
+
+def test_el_plazo_de_la_suscripcion_corre_desde_que_abrio_la_conexion(cliente, monkeypatch):
+    """Un DNS lento no le come el plazo al CONNACK y al SUBACK."""
+    monkeypatch.setattr(RabbitMQConsumer, "ESPERA_DE_SUSCRIPCION", 0.3)
+    demora = 0.4
+    cliente.al_abrir_socket = lambda: time.sleep(demora)
+    c = _consumer()
+
+    t0 = time.monotonic()
+    motivo = c.atender()
+    tardo = time.monotonic() - t0
+
+    assert "suscripción a tiempo" in motivo
+    assert tardo >= demora + 0.25
+    assert tardo < demora + 1.5, "el plazo se nota cuando vence, no en la revisión siguiente"
+
+
 def test_avisa_suscripto_recien_con_el_suback(cliente):
     avisos = []
     c = _consumer(al_suscribirse=lambda: avisos.append("suscripto"))

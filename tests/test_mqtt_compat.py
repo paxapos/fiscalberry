@@ -321,3 +321,145 @@ def test_frenar_avisa_cuando_el_loop_termino():
             pass
 
     assert mqtt_compat.frenar(ClienteSano(), espera=1) is True
+
+
+# ---------------------------------------------------------------------------
+# Abrir la conexión sin quedar atado a lo que tarde el DNS
+# ---------------------------------------------------------------------------
+
+class ClienteQueAbre:
+    """Lo que `Apertura` usa de paho. `demora` traba el connect, como un DNS que no contesta."""
+
+    def __init__(self, error=None):
+        import threading
+
+        self.error = error
+        self.trabado = threading.Event()
+        self.soltar = None
+        self.connects = []
+        self.cierres = 0
+        self.on_socket_open = None
+
+    def connect(self, host, port, keepalive=60):
+        if self.soltar is not None:
+            self.trabado.set()
+            self.soltar.wait(10)
+        if self.error:
+            raise self.error
+        # paho avisa con el socket abierto y recién después manda el CONNECT.
+        if self.on_socket_open:
+            self.on_socket_open(self, None, object())
+        self.connects.append((host, port, keepalive))
+
+    def disconnect(self):
+        self.cierres += 1
+
+    def loop_stop(self):
+        pass
+
+
+def _esperar(condicion, plazo=3.0):
+    import time
+
+    vence = time.monotonic() + plazo
+    while time.monotonic() < vence:
+        if condicion():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_la_apertura_corre_en_su_hilo_y_avisa_cuando_abrio():
+    import threading
+
+    avisos = []
+    cliente = ClienteQueAbre()
+
+    mqtt_compat.Apertura(cliente, "broker", 1883, 30,
+                         lambda error: avisos.append((error, threading.current_thread().name)))
+
+    assert _esperar(lambda: avisos)
+    assert avisos == [(None, "mqtt-apertura")]
+    assert cliente.connects == [("broker", 1883, 30)]
+
+
+def test_la_apertura_avisa_el_error_de_connect():
+    avisos = []
+    error = ConnectionRefusedError(111, "Connection refused")
+
+    apertura = mqtt_compat.Apertura(ClienteQueAbre(error), "broker", 1883, 30, avisos.append)
+
+    assert _esperar(lambda: avisos)
+    assert avisos == [error]
+    assert apertura.abandonar() is False, "ya terminó: el cliente es de quien la pidió"
+
+
+def test_una_apertura_abandonada_no_manda_el_connect_y_cierra_lo_que_abrio():
+    """
+    La resolución de DNS no tiene plazo ni forma de cortarla. Quien espera deja
+    de esperar; el intento sigue hasta que el sistema lo suelta y ahí no puede
+    presentarse al broker: patearía al cliente que lo reemplazó.
+    """
+    import threading
+
+    avisos = []
+    cliente = ClienteQueAbre()
+    cliente.soltar = threading.Event()
+    apertura = mqtt_compat.Apertura(cliente, "broker", 1883, 30, avisos.append)
+    assert cliente.trabado.wait(3)
+
+    assert apertura.abandonar() is True
+    assert apertura.trabada() is True
+    cliente.soltar.set()
+
+    assert _esperar(lambda: cliente.cierres == 1)
+    assert _esperar(lambda: not apertura.trabada())
+    assert cliente.connects == [], "no llegó a mandar el CONNECT"
+    assert avisos == [], "a quien la abandonó no se le avisa nada"
+
+
+def test_la_apertura_respeta_el_aviso_de_socket_abierto_que_ya_tenia_el_cliente():
+    vistos = []
+    cliente = ClienteQueAbre()
+    cliente.on_socket_open = lambda client, userdata, sock: vistos.append(sock)
+    avisos = []
+
+    mqtt_compat.Apertura(cliente, "broker", 1883, 30, avisos.append)
+
+    assert _esperar(lambda: avisos)
+    assert len(vistos) == 1
+
+
+def test_conectar_con_plazo_no_espera_mas_que_el_plazo():
+    import threading
+    import time
+
+    cliente = ClienteQueAbre()
+    cliente.soltar = threading.Event()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            mqtt_compat.conectar_con_plazo(cliente, "broker", 1883, 60, plazo=0.2)
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        cliente.soltar.set()
+
+    assert _esperar(lambda: cliente.cierres == 1), "el intento abandonado se cierra solo"
+    assert cliente.connects == []
+
+
+def test_conectar_con_plazo_devuelve_el_error_de_connect():
+    cliente = ClienteQueAbre(ConnectionRefusedError(111, "Connection refused"))
+
+    with pytest.raises(ConnectionRefusedError):
+        mqtt_compat.conectar_con_plazo(cliente, "broker", 1883, 60, plazo=2)
+
+    assert cliente.cierres == 0, "si connect falló, cerrar es de quien llamó"
+
+
+def test_conectar_con_plazo_vuelve_cuando_abrio():
+    cliente = ClienteQueAbre()
+
+    mqtt_compat.conectar_con_plazo(cliente, "broker", 1883, 60, plazo=2)
+
+    assert cliente.connects == [("broker", 1883, 60)]

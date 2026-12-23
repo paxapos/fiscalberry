@@ -9,7 +9,8 @@ Centraliza:
   - Interpretación del "reason code" de conexión en ambas versiones.
   - Un solo cliente vivo por client id dentro del proceso (core#473).
   - Confirmación manual de mensajes (PUBACK), con lo que cambia entre 1.x y 2.x.
-  - Opciones del socket para notar rápido un enlace muerto, y cierre acotado.
+  - Opciones del socket para notar rápido un enlace muerto, y apertura y cierre
+    acotados (`Apertura`, `frenar`).
   - Lectura de configuración TLS local y aplicación de `tls_set()` (Fase 5).
 
 Todo es opt-in y retrocompatible: sin configuración TLS (ni en config.ini ni
@@ -80,6 +81,101 @@ def frenar(client, espera=ESPERA_DE_CIERRE):
     cierre.start()
     cierre.join(espera)
     return not cierre.is_alive()
+
+
+class _Abandonada(Exception):
+    """Dejaron de esperar esta apertura: no hay que mandar el CONNECT."""
+
+
+class Apertura:
+    """`client.connect()` en un hilo aparte, para poder dejar de esperarlo.
+
+    `connect` de paho resuelve el nombre, abre el socket y negocia TLS sin
+    devolver el control, y la resolución de DNS no tiene plazo ni forma de
+    cortarla: con una red sin DNS, quien conecta queda trabado lo que tarde el
+    sistema. Acá quien espera puede `abandonar()`. El intento abandonado sigue
+    hasta que el sistema lo suelta, no manda el CONNECT (con el mismo client id
+    patearía al cliente que lo reemplazó) y cierra lo que haya abierto.
+
+    `al_terminar(error)` corre en el hilo de la apertura cuando `connect` volvió
+    y nadie abandonó: `error` es None si la conexión quedó abierta (falta
+    `loop_start()`) o la excepción de `connect`. Desde ahí el cliente es de
+    quien pidió la apertura, que es quien lo cierra.
+    """
+
+    def __init__(self, client, host, port, keepalive, al_terminar):
+        self._client = client
+        self._al_terminar = al_terminar
+        self._lock = threading.Lock()
+        self._termino = False
+        self._abandonada = False
+        self._avisar_socket_abierto = client.on_socket_open
+        client.on_socket_open = self._al_abrir_el_socket
+        self._hilo = threading.Thread(
+            target=self._abrir, args=(host, port, keepalive), name="mqtt-apertura", daemon=True)
+        self._hilo.start()
+
+    def abandonar(self):
+        """Deja de esperar la apertura.
+
+        Devuelve True si seguía en curso: el intento se cierra solo y a
+        `al_terminar` no se lo llama. False si ya había terminado (y
+        `al_terminar` ya corrió): el cliente es de quien llama.
+        """
+        with self._lock:
+            if self._termino:
+                return False
+            self._abandonada = True
+            return True
+
+    def trabada(self):
+        """True mientras un intento abandonado sigue sin que el sistema lo suelte."""
+        return self._abandonada and self._hilo.is_alive()
+
+    def _al_abrir_el_socket(self, client, userdata, sock):
+        # paho llama acá con el socket ya abierto y ANTES de mandar el CONNECT.
+        if self._abandonada:
+            raise _Abandonada()
+        if self._avisar_socket_abierto is not None:
+            self._avisar_socket_abierto(client, userdata, sock)
+
+    def _abrir(self, host, port, keepalive):
+        error = None
+        try:
+            self._client.connect(host, port, keepalive=keepalive)
+        except Exception as e:
+            error = e
+        with self._lock:
+            self._termino = True
+            abandonada = self._abandonada
+            if not abandonada:
+                try:
+                    self._al_terminar(error)
+                except Exception:
+                    logger.exception("MQTT: error atendiendo el fin de la apertura")
+        if abandonada:
+            frenar(self._client)
+
+
+def conectar_con_plazo(client, host, port, keepalive, plazo):
+    """`client.connect()` que no espera más de `plazo` segundos.
+
+    Lanza lo que lance `connect`; ahí cerrar el cliente es de quien llama. Si
+    vence el plazo lanza TimeoutError y el intento queda abandonado: se cierra
+    solo y quien llama no tiene que tocar más ese cliente.
+    """
+    termino = threading.Event()
+    resultado = []
+
+    def al_terminar(error):
+        resultado.append(error)
+        termino.set()
+
+    apertura = Apertura(client, host, port, keepalive, al_terminar)
+    if not termino.wait(plazo) and apertura.abandonar():
+        raise TimeoutError(f"no se pudo abrir la conexión en {plazo:g} s")
+    if resultado[0] is not None:
+        raise resultado[0]
 
 
 def loop_vivo(client):
