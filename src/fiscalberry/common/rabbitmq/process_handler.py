@@ -57,10 +57,8 @@ class _Espera(Reintentos):
         super().__init__(minimo=minimo, maximo=maximo)
         self._avisar = avisar
 
-    def proxima_espera(self):
-        segundos = super().proxima_espera()
+    def al_esperar(self, segundos):
         self._avisar(segundos)
-        return segundos
 
 
 class _Corrida:
@@ -81,6 +79,8 @@ class _Corrida:
         self.rechazada = False
         self.sin_conexion_desde = time.monotonic()
         self.conectado_desde = None
+        # Cuándo empezó el intento en curso, mientras no haya conectado.
+        self.intento_desde = None
         self.fallos = 0
         self.ultimo_motivo = None
         self.corte = None
@@ -307,6 +307,7 @@ class RabbitMQProcessHandler:
         self._esperar_al_hilo_anterior(corrida)
         while not corrida.parar.is_set():
             consumer = None
+            corrida.intento_desde = time.monotonic()
             try:
                 consumer = self._crear_consumer(corrida)
                 with self._estado_lock:
@@ -324,7 +325,7 @@ class RabbitMQProcessHandler:
             if corrida.parar.is_set() or not self._anotar_corte(corrida, consumer, motivo):
                 break
             espera = corrida.esperando_con
-            if espera is not None and espera.esperar(corrida.parar):
+            if espera is not None and espera.esperar(corrida.parar, desde=corrida.intento_desde):
                 break
         logger.debug("MQTT: fin del hilo de conexión")
 
@@ -363,6 +364,9 @@ class RabbitMQProcessHandler:
             if corrida.conectado_desde is not None:
                 duracion = ahora - corrida.conectado_desde
                 corrida.conectado_desde = None
+                # Andaba y se cortó: la espera va desde el corte. Si nunca
+                # conectó, lo que tardó en fallar ya cuenta como espera.
+                corrida.intento_desde = None
                 corrida.sin_conexion_desde = ahora
                 corrida.fallos = 0
                 if duracion >= CONEXION_ESTABLE:

@@ -606,3 +606,47 @@ def test_configurar_recibe_solo_lo_que_mando_el_servidor():
     import inspect
     parametros = list(inspect.signature(RabbitMQProcessHandler.configurar).parameters)
     assert parametros == ["self", "data"]
+
+
+# ---------------------------------------------------------------------------
+# La espera se cuenta desde que empezó el intento
+# ---------------------------------------------------------------------------
+
+def test_un_intento_que_tarda_en_fallar_no_suma_su_demora_a_la_espera(
+        handler, monkeypatch, caplog):
+    """Contra una red muda cada intento tarda en darse por vencido. Si además
+    se esperaba la pausa entera, el equipo pasaba casi un minuto sin probar."""
+    monkeypatch.setattr(ph, "MINIMO_ENTRE_INTENTOS", 1.0)
+    monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 1.0)
+    empezaron = []
+
+    def colgado(consumer):
+        empezaron.append(time.monotonic())
+        time.sleep(0.8)
+        return "el broker no confirmó la suscripción a tiempo"
+
+    ConsumerFalso.al_atender = colgado
+
+    with caplog.at_level(logging.WARNING, logger=ph.logger.name):
+        handler.configurar(_del_servidor())
+        assert _esperar(lambda: len(empezaron) >= 2)
+
+    # Un segundo (más o menos el jitter) entre un intento y el otro, no 1,8.
+    assert empezaron[1] - empezaron[0] < 1.4
+    # Y el log dice lo que falta de verdad, no la pausa entera.
+    aviso = next(r.getMessage() for r in caplog.records if "reintenta en" in r.getMessage())
+    segundos = float(aviso.split("reintenta en ")[1].split(" s")[0])
+    assert segundos <= 0.5, aviso
+
+
+def test_tras_el_corte_de_una_conexion_que_andaba_espera_la_pausa_entera(handler, monkeypatch):
+    monkeypatch.setattr(ph, "MINIMO_ENTRE_INTENTOS", 0.5)
+    monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 0.5)
+    consumer = _conectado(handler)
+    time.sleep(0.6)
+
+    corte = time.monotonic()
+    consumer.caer()
+
+    assert _esperar(lambda: len(ConsumerFalso.creados) == 2)
+    assert time.monotonic() - corte >= 0.35

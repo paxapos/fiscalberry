@@ -604,6 +604,9 @@ def _con_client_id(broker):
 def test_con_el_dns_colgado_el_intento_se_abandona_y_stop_no_lo_espera(
         handler, broker, dns, monkeypatch):
     monkeypatch.setattr(consumer_mod.RabbitMQConsumer, "PLAZO_PARA_ABRIR", 0.3)
+    # Una pausa más larga que el intento, para verlo esperando.
+    monkeypatch.setattr(ph, "MINIMO_ENTRE_INTENTOS", 5)
+    monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 5)
     dns.colgar = 100
 
     _start_rabbit(handler, broker, host=HOST_LENTO)

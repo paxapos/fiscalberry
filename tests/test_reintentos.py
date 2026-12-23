@@ -112,3 +112,63 @@ def test_informa_cuanto_falta_para_el_proximo_intento():
     parar.set()
     hilo.join(2)
     assert r.segundos_restantes() is None
+
+
+def test_lo_que_tardo_en_fallar_el_intento_cuenta_como_espera():
+    """Un intento que se queda colgado contra una red muda tarda en fallar. La
+    espera se cuenta desde que empezó: entre un intento y el siguiente nunca
+    pasa más que el tope."""
+    r = Reintentos(minimo=30, maximo=30, rng=sin_azar)
+    empezo = time.monotonic() - 29.9
+
+    inicio = time.monotonic()
+    assert r.esperar(threading.Event(), desde=empezo) is False
+    assert time.monotonic() - inicio < 2
+
+
+def test_un_intento_que_tardo_mas_que_la_espera_se_reintenta_enseguida():
+    r = Reintentos(minimo=5, maximo=5, rng=sin_azar)
+
+    inicio = time.monotonic()
+    assert r.esperar(threading.Event(), desde=time.monotonic() - 20) is False
+    assert time.monotonic() - inicio < 1
+
+
+def test_un_intento_que_fallo_enseguida_espera_lo_de_siempre():
+    r = Reintentos(minimo=0.3, maximo=0.3, rng=sin_azar)
+
+    inicio = time.monotonic()
+    assert r.esperar(threading.Event(), desde=inicio) is False
+    assert time.monotonic() - inicio >= 0.25
+
+
+def test_lo_que_falta_se_informa_descontando_lo_que_tardo_el_intento():
+    r = Reintentos(minimo=30, maximo=30, rng=sin_azar)
+    parar = threading.Event()
+    hilo = threading.Thread(
+        target=r.esperar, args=(parar,), kwargs={"desde": time.monotonic() - 20}, daemon=True)
+    hilo.start()
+    try:
+        vence = time.monotonic() + 2
+        while r.segundos_restantes() is None and time.monotonic() < vence:
+            time.sleep(0.01)
+        assert 8 < r.segundos_restantes() <= 10
+    finally:
+        parar.set()
+        hilo.join(2)
+
+
+def test_avisa_cuanto_va_a_esperar_de_verdad():
+    """Lo que queda en el log es lo que falta, ya descontado lo que tardó el intento."""
+    avisos = []
+
+    class ConAviso(Reintentos):
+        def al_esperar(self, segundos):
+            avisos.append(segundos)
+
+    r = ConAviso(minimo=0.3, maximo=0.3, rng=sin_azar)
+    r.esperar(threading.Event(), desde=time.monotonic() - 0.2)
+    r.esperar(threading.Event(), desde=time.monotonic() - 5)
+
+    assert 0.05 < avisos[0] <= 0.1
+    assert avisos[1] == 0

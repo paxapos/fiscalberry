@@ -16,6 +16,7 @@ Sin red: Socket.IO, MQTT, la red y la espera entre reintentos son dobles.
 
 import signal
 import threading
+import time
 
 import pytest
 
@@ -34,11 +35,13 @@ class ReintentosFalsos:
         self.reinicios = 0
         self.adelantos = 0
         self.restante = None
+        self.desde = []
         self._espera_real = espera_real
         self.soltar = threading.Event()
 
-    def esperar(self, parar):
+    def esperar(self, parar, desde=None):
         self.esperas += 1
+        self.desde.append(desde)
         if not self._espera_real:
             return parar.is_set()
         self.restante = 12.34
@@ -148,6 +151,29 @@ def test_entre_un_intento_y_el_siguiente_hace_la_pausa(controlador):
 
     controlador._reintentos.soltar.set()
     assert esperar_hasta(lambda: controlador.sio.intentos == 2)
+
+
+def test_la_pausa_se_cuenta_desde_que_empezo_el_intento_que_no_conecto(controlador):
+    """Un intento contra una red muda tarda en fallar: esa demora ya es espera."""
+    controlador._reintentos = ReintentosFalsos(espera_real=True)
+    controlador.sio.al_intentar = lambda sio: time.sleep(0.3)
+    antes = time.monotonic()
+    controlador.arrancar()
+
+    assert esperar_hasta(lambda: controlador._reintentos.esperas == 1)
+    despues = time.monotonic()
+    desde = controlador._reintentos.desde[0]
+    assert desde is not None
+    assert antes <= desde <= despues - 0.25
+
+
+def test_tras_una_conexion_que_anduvo_la_pausa_se_cuenta_desde_el_corte(controlador):
+    controlador._reintentos = ReintentosFalsos(espera_real=True)
+    controlador.sio.ultima_duracion = 12
+    controlador.arrancar()
+
+    assert esperar_hasta(lambda: controlador._reintentos.esperas == 1)
+    assert controlador._reintentos.desde == [None]
 
 
 def test_una_conexion_corta_no_reinicia_la_escala_de_esperas(controlador):

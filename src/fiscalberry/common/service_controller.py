@@ -439,6 +439,10 @@ class ServiceController:
     def _mantener_socketio(self, parar):
         """Conecta Socket.IO una y otra vez hasta que pidan parar."""
         while not parar.is_set():
+            empezo = time.monotonic()
+            # Lo que tardó en fallar un intento que no conectó ya cuenta como
+            # espera; tras una conexión que anduvo, la espera va desde el corte.
+            esperar_desde = empezo
             try:
                 with self._conexion_lock:
                     if parar.is_set():
@@ -448,11 +452,14 @@ class ServiceController:
                     hilo.join(timeout=1.0)
                 if parar.is_set():
                     break
-                if self.sio.duracion_de_la_ultima_conexion() >= self.CONEXION_ESTABLE_SECONDS:
+                duracion = self.sio.duracion_de_la_ultima_conexion()
+                if duracion > 0:
+                    esperar_desde = None
+                if duracion >= self.CONEXION_ESTABLE_SECONDS:
                     self._reintentos.reiniciar()
             except Exception as e:
                 logger.error(f"Error en el intento de conexión de Socket.IO: {e}", exc_info=True)
-            if self._reintentos.esperar(parar):
+            if self._reintentos.esperar(parar, desde=esperar_desde):
                 break
         logger.debug("Hilo de reconexión de Socket.IO terminado.")
 
