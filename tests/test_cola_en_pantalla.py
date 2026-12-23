@@ -264,6 +264,7 @@ def test_botones_de_la_pantalla_principal(monkeypatch):
         rabbitMqConnected = BooleanProperty(True)
         serviceRunning = BooleanProperty(True)
         printer_wizard_available = BooleanProperty(False)
+        service_toggle_available = BooleanProperty(True)
         queued_jobs = NumericProperty(0)
         queue_busy = BooleanProperty(False)
 
