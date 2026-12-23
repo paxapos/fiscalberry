@@ -35,6 +35,10 @@ MANIFEST_P4A = """<?xml version="1.0" encoding="utf-8"?>
         <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
         <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
         <uses-permission android:name="android.permission.WAKE_LOCK" />
+        <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+        <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+        <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+        <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
         <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
         <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
         <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
@@ -316,11 +320,29 @@ def test_un_permiso_que_play_no_acepta_frena_el_build(hook, permiso):
     assert len(problemas) == 1 and permiso in problemas[0]
 
 
+@pytest.mark.parametrize("marca, sirve", [
+    (' android:usesPermissionFlags="neverForLocation"', True),
+    (' android:usesPermissionFlags="0x10000"', True),    # como queda en el APK compilado
+    (' android:usesPermissionFlags="65536"', True),
+    ("", False),
+])
+def test_buscar_bluetooth_tiene_que_declarar_que_no_es_para_ubicar(hook, marca, sirve):
+    manifest = MANIFEST_P4A.replace(' android:usesPermissionFlags="neverForLocation"', marca)
+
+    problemas = hook.problemas_del_manifest(hook.parchear_manifest_play(manifest))
+
+    assert [p for p in problemas if "BLUETOOTH_SCAN" in p] == problemas
+    assert (not problemas) is sirve
+
+
 @pytest.mark.parametrize("permiso", [
     "FOREGROUND_SERVICE_CONNECTED_DEVICE",  # sin él startForeground() revienta (API 34+)
     "RECEIVE_BOOT_COMPLETED",               # sin él el receptor nunca recibe nada
     "POST_NOTIFICATIONS",
     "INTERNET",
+    "ACCESS_NETWORK_STATE",                 # sin él no se entera de que volvió la red
+    "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+    "BLUETOOTH_CONNECT",
 ])
 def test_si_falta_un_permiso_necesario_se_frena_el_build(hook, permiso):
     linea = '        <uses-permission android:name="android.permission.%s" />\n' % permiso

@@ -95,11 +95,15 @@ PERMISOS_PROHIBIDOS = {
 # Permisos sin los cuales la app no funciona.
 PERMISOS_NECESARIOS = (
     "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.ACCESS_WIFI_STATE",
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
     "android.permission.RECEIVE_BOOT_COMPLETED",
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.WAKE_LOCK",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+    "android.permission.BLUETOOTH_CONNECT",
     # Requisito de un servicio connectedDevice: alguno de estos dos (son
     # permisos normales, se conceden al instalar).
     "android.permission.CHANGE_NETWORK_STATE",
@@ -228,6 +232,14 @@ def _tipo_de_servicio(valor):
     return "|".join(nombres) or valor
 
 
+def _sin_ubicacion(valor):
+    """¿El permiso lleva neverForLocation? Como texto o compilado ('0x10000')."""
+    try:
+        return bool(int(valor or "0", 0) & 0x10000)
+    except ValueError:
+        return "neverForLocation" in valor.split("|")
+
+
 def problemas_del_manifest(contenido):
     """Lista de problemas (texto) del manifest para Play. Vacía si está bien."""
     try:
@@ -248,6 +260,11 @@ def problemas_del_manifest(contenido):
     for permiso in PERMISOS_NECESARIOS:
         if permiso not in permisos:
             problemas.append("falta el permiso %s" % permiso.split(".")[-1])
+    for permiso in raiz.findall("uses-permission"):
+        if (permiso.get(A + "name") == "android.permission.BLUETOOTH_SCAN"
+                and not _sin_ubicacion(permiso.get(A + "usesPermissionFlags"))):
+            problemas.append("BLUETOOTH_SCAN sin neverForLocation (Android exigiría "
+                             "el permiso de ubicación)")
 
     # --- "atrás" ------------------------------------------------------------
     if app.get(A + "enableOnBackInvokedCallback") != "false":
