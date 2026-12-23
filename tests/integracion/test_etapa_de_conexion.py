@@ -86,6 +86,22 @@ def test_las_partes_comunes_pasan_contra_un_fiscalberry_de_escritorio(banco, cap
                                 "broker-2", "muerto-1"]
 
 
+def test_pasa_al_broker_cifrado_cuando_el_servidor_se_lo_manda(banco, capsys):
+    """Como en producción: MQTT por TLS, con el certificado del broker firmado
+    por una CA que no es pública y que llega en el mensaje del servidor."""
+    informe = prueba.Informe()
+    etapa = prueba.Etapa(banco, informe, _plazos_de_pc(), paso_de_sondeo=0.1)
+    assert etapa.correr("conecta e imprime", etapa.conecta_e_imprime, sanear=False)
+    assert banco.conexiones_mqtt_cifradas_del_equipo() == []
+
+    assert etapa.correr("MQTT cifrado", etapa.mqtt_cifrado)
+
+    assert informe.fallas == [], capsys.readouterr().out
+    assert "conectado a MQTT por TLS" in informe.mediciones
+    assert len(banco.conexiones_mqtt_cifradas_del_equipo()) == 1
+    assert banco.impresos() == ["arranque-1", "arranque-2", "cifrado-1", "cifrado-2"]
+
+
 def test_una_parte_que_no_se_cumple_queda_como_falla_y_las_siguientes_corren(banco, capsys):
     """El broker vuelve pero el equipo no le llega: la parte falla diciendo
     qué no pasó, y la que sigue arranca con todo andando de nuevo."""

@@ -326,6 +326,30 @@ class Etapa:
                      "tocó Socket.IO")
         self.sin_reemplazos()
 
+    def mqtt_cifrado(self):
+        """El servidor pasa a mandar el broker por TLS, con una CA propia: el
+        equipo cambia de conexión, valida el certificado con esa CA e imprime."""
+        banco, informe = self.banco, self.informe
+        if not banco.puerto_mqtt_cifrado:
+            informe.aviso("en esta máquina no hay openssl: no se prueba MQTT por TLS")
+            return
+        conexiones = len(banco.conexiones_sio_del_equipo())
+        cifradas = len(banco.conexiones_mqtt_cifradas_del_equipo())
+
+        banco.pasar_a_mqtt_cifrado()
+        informe.medir("conectado a MQTT por TLS", self.esperar(
+            "conectarse al broker por TLS",
+            lambda: len(banco.conexiones_mqtt_cifradas_del_equipo()) > cifradas,
+            self.plazos.recuperacion))
+        self.imprimir(["cifrado-1", "cifrado-2"])
+        self.una_sola_vez("cifrado-", ["cifrado-1", "cifrado-2"])
+        self.esperar("que el estado diga que MQTT está conectado",
+                     lambda: self._estado().get("mqtt_connected") is True, 15)
+        if len(banco.conexiones_sio_del_equipo()) != conexiones:
+            raise Falla("cambiar de broker hizo reciclar un Socket.IO que andaba")
+        informe.bien("pasó al broker cifrado, aceptó su certificado con la CA que mandó "
+                     "el servidor e imprimió")
+
     def la_red_queda_muda(self, mientras_tanto=None):
         """El peor corte: los paquetes dejan de pasar y nadie avisa.
         `mientras_tanto()` se llama cada pocos segundos durante el corte."""
@@ -1001,6 +1025,8 @@ def correr(opciones, adb=None, plazos=None):
             etapa.correr("Pantalla apagada, desenchufado y en reposo", etapa.en_reposo)
             etapa.correr("El vigía, con el servicio detenido y sin permiso de batería",
                          etapa.el_vigia)
+            # Al final: de acá en más MQTT no pasa por el proxy que corta la red.
+            etapa.correr("MQTT cifrado (TLS) con una CA propia", etapa.mqtt_cifrado)
         if informe.fallas:
             etapa.diagnostico()
     finally:

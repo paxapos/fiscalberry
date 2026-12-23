@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid as _uuid
 
 if __package__ in (None, ""):
@@ -26,7 +27,7 @@ if __package__ in (None, ""):
 from servidores_de_prueba import eventos as _eventos
 from servidores_de_prueba import proxy as _proxy
 from servidores_de_prueba import publicar as _publicar
-from servidores_de_prueba.broker import buscar_mosquitto
+from servidores_de_prueba.broker import buscar_mosquitto, buscar_openssl
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 FUENTES = os.path.join(os.path.dirname(os.path.dirname(AQUI)), "src")
@@ -251,6 +252,21 @@ port = {self._puerto_de_la_impresora}
         return bool(estado and estado["sio_connected"] and estado["mqtt_connected"])
 
 
+def conexiones_por_el_puerto(eventos, cliente, puerto):
+    """De los eventos del broker, las veces que `cliente` se presentó habiendo
+    entrado por `puerto`. El log del broker dice el puerto al aceptar la
+    conexión y el cliente después, con el mismo origen."""
+    puerto_de = {}
+    conexiones = []
+    for evento in eventos:
+        if evento.get("ev") == "mqtt_entrada":
+            puerto_de[evento.get("origen")] = evento.get("puerto")
+        elif (evento.get("ev") == "mqtt_conexion" and evento.get("cliente") == cliente
+              and puerto_de.get(evento.get("origen")) == puerto):
+            conexiones.append(evento)
+    return conexiones
+
+
 class Banco:
     """
     Todo levantado en `carpeta`. Usar `levantar()` y, al final, `detener()`.
@@ -270,19 +286,32 @@ class Banco:
         os.makedirs(carpeta, exist_ok=True)
 
         puerto_broker = puerto_libre()
+        carpeta_del_broker = os.path.join(carpeta, "mosquitto")
+        # El broker atiende además por TLS, con una CA propia. Los equipos van
+        # ahí recién cuando se llama a `pasar_a_mqtt_cifrado()`.
+        self.puerto_mqtt_cifrado = puerto_libre() if buscar_openssl() else None
+        con_tls = []
+        if self.puerto_mqtt_cifrado:
+            con_tls = ["--tls-puerto", str(self.puerto_mqtt_cifrado), "--tls-direccion", LOCAL]
+            if direccion != LOCAL:
+                con_tls += ["--tls-direccion", direccion]
         self.broker = Servidor(
             "broker", "broker.py",
-            ["--puerto", str(puerto_broker), "--carpeta", os.path.join(carpeta, "mosquitto"),
-             "--persistente"],
+            ["--puerto", str(puerto_broker), "--carpeta", carpeta_del_broker,
+             "--persistente"] + con_tls,
             carpeta, puerto_broker)
         self.proxy_mqtt = Proxy("proxy-mqtt", puerto_broker, carpeta)
 
         puerto_pasarela = puerto_libre()
+        con_tls = []
+        if self.puerto_mqtt_cifrado:
+            con_tls = ["--mqtt-tls-puerto", str(self.puerto_mqtt_cifrado),
+                       "--mqtt-ca", os.path.join(carpeta_del_broker, "ca.pem")]
         self.pasarela = Servidor(
             "pasarela", "pasarela.py",
             ["--puerto", str(puerto_pasarela), "--mqtt-host", direccion,
              "--mqtt-puerto", str(self.proxy_mqtt.puerto), "--tenant", TENANT,
-             "--ping-interval", str(ping_interval), "--ping-timeout", str(ping_timeout)],
+             "--ping-interval", str(ping_interval), "--ping-timeout", str(ping_timeout)] + con_tls,
             carpeta, puerto_pasarela)
         self.proxy_sio = Proxy("proxy-sio", puerto_pasarela, carpeta)
 
@@ -333,6 +362,24 @@ class Banco:
         """Las veces que el equipo se presentó al broker (un evento por CONNECT aceptado)."""
         return [e for e in self.broker.eventos("mqtt_conexion")
                 if e.get("cliente") == self.equipo.cliente_mqtt]
+
+    def pasar_a_mqtt_cifrado(self):
+        """Desde ahora la pasarela informa el broker por TLS, y se lo avisa al
+        equipo conectado, que tiene que cambiarse de conexión."""
+        pedido = urllib.request.Request(
+            f"http://{LOCAL}:{self.pasarela.puerto}/prueba/mqtt-cifrado",
+            data=json.dumps({"activo": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+        # Sin el proxy que pueda tener configurado esta máquina: es local.
+        abridor = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with abridor.open(pedido, timeout=10) as respuesta:
+            if not json.load(respuesta).get("activo"):
+                raise RuntimeError("la pasarela no pudo pasar al broker cifrado")
+
+    def conexiones_mqtt_cifradas_del_equipo(self):
+        """Las veces que el equipo se presentó al broker por la puerta TLS."""
+        return conexiones_por_el_puerto(
+            self.broker.eventos(), self.equipo.cliente_mqtt, self.puerto_mqtt_cifrado)
 
     def reemplazos_mqtt_del_equipo(self):
         """Las veces que el broker cerró una conexión del equipo porque llegó

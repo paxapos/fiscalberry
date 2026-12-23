@@ -35,6 +35,31 @@ from servidores_de_prueba.eventos import Registro
 NAMESPACE = "/paxaprinter"
 
 
+def config_del_broker(opciones, uuid, cifrado):
+    """Lo que viaja en `start_rabbit`. Con `cifrado`, el broker por TLS y la
+    autoridad que firmó su certificado, como texto."""
+    broker = {
+        "host": opciones.mqtt_host,
+        "mqtt_port": str(opciones.mqtt_puerto),
+        "user": opciones.usuario,
+        "password": opciones.clave,
+        "vhost": "/",
+        "queue": uuid,
+    }
+    if cifrado:
+        with open(opciones.mqtt_ca, encoding="utf-8") as archivo:
+            broker.update(mqtt_port=str(opciones.mqtt_tls_puerto), use_tls=True,
+                          ca_cert=archivo.read())
+    return {
+        "RabbitMq": broker,
+        "Paxaprinter": {
+            "tenant": opciones.tenant,
+            "alias": "prueba",
+            "site_name": "Servidores de prueba",
+        },
+    }
+
+
 def crear_app(opciones, registro):
     sio = socketio.AsyncServer(
         async_mode="aiohttp",
@@ -45,33 +70,20 @@ def crear_app(opciones, registro):
     app = web.Application()
     sio.attach(app)
 
-    def config_del_broker(uuid):
-        return {
-            "RabbitMq": {
-                "host": opciones.mqtt_host,
-                "mqtt_port": str(opciones.mqtt_puerto),
-                "user": opciones.usuario,
-                "password": opciones.clave,
-                "vhost": "/",
-                "queue": uuid,
-            },
-            "Paxaprinter": {
-                "tenant": opciones.tenant,
-                "alias": "prueba",
-                "site_name": "Servidores de prueba",
-            },
-        }
+    cifrado = {"activo": False}
+    equipos = {}
 
     async def mandar_start_rabbit(sid, uuid):
         # Después de confirmar la conexión, como la pasarela real: lo que se
         # emite antes el cliente lo descarta.
         await asyncio.sleep(opciones.demora_start_rabbit)
         try:
-            await sio.emit("start_rabbit", config_del_broker(uuid), to=sid, namespace=NAMESPACE)
+            await sio.emit("start_rabbit", config_del_broker(opciones, uuid, cifrado["activo"]),
+                           to=sid, namespace=NAMESPACE)
         except Exception as e:
             registro.anotar("start_rabbit", sid=sid, uuid=uuid, enviado=False, error=str(e))
             return
-        registro.anotar("start_rabbit", sid=sid, uuid=uuid, enviado=True)
+        registro.anotar("start_rabbit", sid=sid, uuid=uuid, enviado=True, cifrado=cifrado["activo"])
 
     @sio.event(namespace=NAMESPACE)
     async def connect(sid, environ, auth=None):
@@ -79,10 +91,12 @@ def crear_app(opciones, registro):
         registro.anotar("sio_conexion", sid=sid, uuid=uuid,
                         version=environ.get("HTTP_X_VERSION"),
                         origen=environ.get("REMOTE_ADDR"))
+        equipos[sid] = uuid
         sio.start_background_task(mandar_start_rabbit, sid, uuid)
 
     @sio.event(namespace=NAMESPACE)
     async def disconnect(sid, *motivo):
+        equipos.pop(sid, None)
         registro.anotar("sio_desconexion", sid=sid,
                         motivo=str(motivo[0]) if motivo else None)
 
@@ -97,6 +111,17 @@ def crear_app(opciones, registro):
                         job_id=cuerpo.get("jobId"), ok=cuerpo.get("ok"), cuerpo=cuerpo)
         return web.json_response({"ok": True})
 
+    async def mqtt_cifrado(pedido):
+        """Para la prueba, no es de PaxaPos: desde ahora el broker que se informa
+        es el cifrado (o deja de serlo), y se les avisa a los equipos conectados."""
+        cuerpo = await _json(pedido)
+        cifrado["activo"] = bool(cuerpo.get("activo")) and opciones.mqtt_tls_puerto is not None
+        registro.anotar("mqtt_cifrado", activo=cifrado["activo"], equipos=len(equipos))
+        for sid, uuid in list(equipos.items()):
+            sio.start_background_task(mandar_start_rabbit, sid, uuid)
+        return web.json_response({"ok": True, "activo": cifrado["activo"]})
+
+    app.router.add_post("/prueba/mqtt-cifrado", mqtt_cifrado)
     app.router.add_post("/discover.json", discover)
     app.router.add_post("/{tenant}/printers/impresiones/confirmar.json", confirmar)
     return app
@@ -120,6 +145,10 @@ def leer_opciones(argv=None):
                         help="host del broker que se le informa al equipo en start_rabbit")
     parser.add_argument("--mqtt-puerto", type=int, default=1883,
                         help="puerto MQTT que se le informa al equipo")
+    parser.add_argument("--mqtt-tls-puerto", type=int, default=None,
+                        help="puerto TLS del broker, para cuando se pide el broker cifrado")
+    parser.add_argument("--mqtt-ca", default=None,
+                        help="archivo con la autoridad que firmó el certificado del broker")
     parser.add_argument("--usuario", default="fiscalberry")
     parser.add_argument("--clave", default="fiscalberry")
     parser.add_argument("--tenant", default="emulador-ci")

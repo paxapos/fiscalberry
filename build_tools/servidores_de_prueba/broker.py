@@ -47,6 +47,7 @@ _PR_SET_PDEATHSIG = 1
 
 # (evento, expresión sobre la línea de mosquitto sin su marca de tiempo)
 _LINEAS = [
+    ("mqtt_entrada", re.compile(r"New connection from (?P<origen>\S+) on port (?P<puerto>\d+)")),
     ("mqtt_conexion", re.compile(
         r"New client connected from (?P<origen>\S+) as (?P<cliente>\S+) "
         r"\(p\d+, c(?P<limpia>\d), k(?P<keepalive>\d+)")),
@@ -77,6 +78,10 @@ def interpretar(linea):
         encontrado = expresion.search(texto)
         if not encontrado:
             continue
+        if evento == "mqtt_entrada":
+            # Todavía no se sabe quién es: lo dice el `mqtt_conexion` del mismo origen.
+            return evento, {"origen": encontrado.group("origen"),
+                            "puerto": int(encontrado.group("puerto")), "linea": texto}
         datos = {"cliente": encontrado.group("cliente"), "linea": texto}
         if evento == "mqtt_conexion":
             datos["origen"] = encontrado.group("origen")
@@ -86,6 +91,49 @@ def interpretar(linea):
     return "mqtt_log", {"linea": texto}
 
 
+def buscar_openssl():
+    """La ruta del ejecutable de openssl, o None si no está instalado."""
+    return shutil.which("openssl")
+
+
+def _openssl(carpeta, *argumentos):
+    resultado = subprocess.run(
+        [buscar_openssl(), *argumentos], cwd=carpeta, capture_output=True, text=True)
+    if resultado.returncode != 0:
+        sys.exit(f"openssl {argumentos[0]} falló:\n{resultado.stderr}")
+
+
+def hacer_certificados(carpeta, direcciones):
+    """
+    Deja en `carpeta` una autoridad certificante propia (`ca.pem`) y el
+    certificado del broker firmado por ella (`servidor.pem`, `servidor.key`),
+    válido para las `direcciones` por las que lo ven los equipos.
+
+    Como un broker de producción con una CA que no es pública: el equipo solo
+    lo acepta si el servidor le manda esa CA.
+    """
+    with open(os.path.join(carpeta, "ca.cnf"), "w", encoding="utf-8") as archivo:
+        archivo.write(
+            "[req]\ndistinguished_name = nombre\nx509_extensions = de_ca\nprompt = no\n"
+            "[nombre]\nCN = CA de prueba de Fiscalberry\n"
+            "[de_ca]\nbasicConstraints = critical,CA:TRUE\n"
+            "keyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n")
+    with open(os.path.join(carpeta, "servidor.cnf"), "w", encoding="utf-8") as archivo:
+        archivo.write(
+            "basicConstraints = CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage = serverAuth\nsubjectKeyIdentifier = hash\n"
+            "authorityKeyIdentifier = keyid\n"
+            "subjectAltName = " + ",".join(f"IP:{direccion}" for direccion in direcciones) + "\n")
+    _openssl(carpeta, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+             "-config", "ca.cnf", "-keyout", "ca.key", "-out", "ca.pem")
+    _openssl(carpeta, "req", "-new", "-newkey", "rsa:2048", "-nodes",
+             "-subj", "/CN=Broker de prueba de Fiscalberry",
+             "-keyout", "servidor.key", "-out", "servidor.csr")
+    _openssl(carpeta, "x509", "-req", "-in", "servidor.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+             "-CAcreateserial", "-days", "2", "-extfile", "servidor.cnf", "-out", "servidor.pem")
+    return os.path.join(carpeta, "ca.pem")
+
+
 def _configuracion(opciones, carpeta):
     lineas = [
         f"listener {opciones.puerto} {opciones.host}",
@@ -93,7 +141,9 @@ def _configuracion(opciones, carpeta):
         # Sin esto mosquitto, corrido como root, cambia de usuario y no puede
         # escribir en la carpeta de trabajo.
         f"user {pwd.getpwuid(os.geteuid()).pw_name}",
-        "log_dest stdout",
+        # Por la salida de errores, que no se acumula: por la estándar, hacia
+        # otro programa, las versiones viejas de mosquitto entregan el log tarde.
+        "log_dest stderr",
         "log_type all",
         "connection_messages true",
         "log_timestamp true",
@@ -106,6 +156,10 @@ def _configuracion(opciones, carpeta):
                    "autosave_interval 1", "autosave_on_changes false"]
     else:
         lineas.append("persistence false")
+    if opciones.tls_puerto:
+        # Al final: el certificado es de la puerta que se declara justo antes.
+        lineas += [f"listener {opciones.tls_puerto} {opciones.host}",
+                   f"certfile {carpeta}/servidor.pem", f"keyfile {carpeta}/servidor.key"]
     ruta = os.path.join(carpeta, "mosquitto.conf")
     with open(ruta, "w", encoding="utf-8") as archivo:
         archivo.write("\n".join(lineas) + "\n")
@@ -125,6 +179,12 @@ def leer_opciones(argv=None):
     parser.add_argument("--host", default="127.0.0.1",
                         help="dirección en la que escucha (0.0.0.0 para un emulador)")
     parser.add_argument("--puerto", type=int, default=1883)
+    parser.add_argument("--tls-puerto", type=int, default=None,
+                        help="escuchar además por TLS en este puerto, con una CA propia "
+                             "que queda en <carpeta>/ca.pem")
+    parser.add_argument("--tls-direccion", action="append", default=None,
+                        help="dirección por la que los equipos ven al broker, para el "
+                             "certificado (se puede repetir; default: 127.0.0.1)")
     parser.add_argument("--carpeta", default=None,
                         help="dónde dejar la configuración y los datos (default: una temporal)")
     parser.add_argument("--persistente", action="store_true",
@@ -143,6 +203,10 @@ def main(argv=None):
     carpeta = opciones.carpeta or tempfile.mkdtemp(prefix="broker-de-prueba-")
     os.makedirs(carpeta, exist_ok=True)
     registro = Registro(opciones.eventos)
+    if opciones.tls_puerto:
+        if buscar_openssl() is None:
+            sys.exit("No se encontró openssl, que hace falta para --tls-puerto.")
+        hacer_certificados(carpeta, opciones.tls_direccion or ["127.0.0.1"])
     proceso = subprocess.Popen(
         [ejecutable, "-c", _configuracion(opciones, carpeta)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
