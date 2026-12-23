@@ -631,7 +631,8 @@ def test_el_build_no_actualiza_el_pip_del_entorno_de_p4a():
                   if linea.strip() and not linea.startswith("#")]
 
     # Una versión exacta: con un rango, pip se actualizaría igual dentro del rango.
-    assert len(lineas) == 1 and lineas[0].startswith("pip==")
+    de_pip = [linea for linea in lineas if linea.split("=")[0].split("<")[0].split(">")[0] == "pip"]
+    assert len(de_pip) == 1 and de_pip[0].startswith("pip==")
 
     compilan = [paso for paso in workflow["jobs"]["build"]["steps"]
                 if "buildozer -v android" in paso.get("run", "")]
