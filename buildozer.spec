@@ -49,17 +49,18 @@ version.filename = %(source.dir)s/fiscalberry/version.py
 # NOTE: Dependencias COMPLETAS verificadas del proyecto:
 # - python-escpos: appdirs, argcomplete, importlib-resources, Pillow, python-barcode, PyYAML, qrcode, setuptools, six
 # - python-socketio: python-engineio, bidict, simple-websocket, wsproto, h11
+# - bidict: typing-extensions (la pide en Python menor a 3.12, y este APK lleva 3.11)
 # - Kivy: filetype (para carga de imágenes)
 # - Proyecto: requests (urllib3, certifi, idna, chardet), platformdirs, pyjnius, pika, pyserial, pyusb
 # COMPATIBILIDAD: Todas las dependencias son compatibles con Android API 22-35 (Android 5.1.1 - 16)
 # NOTA: SQLite3 viene integrado con python3, no se especifica separadamente
 
 # GUI MODE (default) - CON Kivy:
-requirements = hostpython3,python3,kivy,python-escpos,python-barcode,appdirs,argcomplete,importlib-resources,pyyaml,setuptools,six,qrcode,pillow,pyserial,pyusb,python-socketio[client],python-engineio,websocket-client,bidict,simple-websocket,wsproto,h11,requests,urllib3,certifi,idna,chardet,platformdirs,pyjnius,pika,filetype,paho-mqtt
+requirements = hostpython3,python3,kivy,python-escpos,python-barcode,appdirs,argcomplete,importlib-resources,pyyaml,setuptools,six,qrcode,pillow,pyserial,pyusb,python-socketio[client],python-engineio,websocket-client,bidict,typing-extensions,simple-websocket,wsproto,h11,requests,urllib3,certifi,idna,chardet,platformdirs,pyjnius,pika,filetype,paho-mqtt
 
 # CLI MODE - SIN Kivy (descomentar y comentar línea arriba):
 # APK resultante: ~12-15 MB vs ~49 MB (GUI)
-#requirements = hostpython3,python3,pyjnius,pika,python-socketio[client],python-engineio,python-escpos,qrcode,pillow,pyserial,pyusb,requests,platformdirs,bidict,simple-websocket,wsproto,h11,urllib3,certifi,idna,chardet,python-barcode,appdirs,setuptools,six,pyyaml,importlib-resources,filetype,argcomplete
+#requirements = hostpython3,python3,pyjnius,pika,python-socketio[client],python-engineio,python-escpos,qrcode,pillow,pyserial,pyusb,requests,platformdirs,bidict,typing-extensions,simple-websocket,wsproto,h11,urllib3,certifi,idna,chardet,python-barcode,appdirs,setuptools,six,pyyaml,importlib-resources,filetype,argcomplete
 
 
 # (str) Presplash of the application
