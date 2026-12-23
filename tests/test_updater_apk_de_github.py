@@ -125,53 +125,17 @@ def test_la_version_nueva_se_le_entrega_al_instalador_y_la_descarga_se_borra(equ
     assert equipo.borrados == [str(tmp_path / "st")]
 
 
-def test_la_version_que_el_usuario_todavia_no_acepto_no_se_baja_otra_vez(equipo):
-    updater = service.UpdaterService()
-    updater.check_once()
-
-    estado, detalle = updater.check_once()
-
-    assert (estado, detalle) == ("ofrecida", "99.0.0")
-    assert len(equipo.descargas) == 1
-    assert len(equipo.entregados) == 1
-
-
-def test_si_sale_otra_version_si_se_baja(equipo):
-    updater = service.UpdaterService()
-    updater.check_once()
-    equipo.publicar("99.1.0")
-
-    estado, detalle = updater.check_once()
-
-    assert (estado, detalle) == ("aplicado", "99.1.0")
-    assert len(equipo.descargas) == 2
-
-
-def test_el_pedido_remoto_de_actualizar_la_vuelve_a_ofrecer(equipo):
-    """Soporte manda `upgrade` con alguien frente al equipo para aceptar."""
-    updater = service.UpdaterService()
-    updater.check_once()
-
-    assert updater.request_check()["accepted"] is True
-    _esperar_chequeo_remoto()
-
-    assert updater.last_result == ("aplicado", "99.0.0")
-    assert len(equipo.entregados) == 2
-
-
-def test_si_no_se_pudo_entregar_no_queda_como_ofrecida(equipo, monkeypatch):
+def test_si_no_se_pudo_entregar_es_un_error_y_la_descarga_se_borra(equipo, monkeypatch, tmp_path):
     def falla(apk, version, previa):
         raise appliers.ApplyError("el APK descargado no pasó la verificación local")
 
     monkeypatch.setattr(appliers, "apply_android", falla)
-    updater = service.UpdaterService()
 
-    assert updater.check_once()[0] == "error"
-    assert updater.check_once()[0] == "error"
-    assert len(equipo.descargas) == 2
+    assert service.UpdaterService().check_once()[0] == "error"
+    assert equipo.borrados == [str(tmp_path / "st")]
 
 
-def test_con_impresiones_pendientes_no_se_ofrece_nada(equipo, monkeypatch):
+def test_con_impresiones_pendientes_no_se_entrega_nada(equipo, monkeypatch):
     monkeypatch.setattr(service, "spooler_idle", lambda: False)
     updater = service.UpdaterService()
 

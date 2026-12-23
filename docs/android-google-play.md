@@ -29,6 +29,12 @@ consultar nada (`android_puede_completar_la_instalacion` en
 `common/updater/appliers.py`) y no baja el APK; el comando remoto `upgrade`
 contesta que ese equipo se actualiza a mano.
 
+Para que ese APK se actualice solo no alcanza con agregar el receptor: hacen
+falta también su entrada en el manifest, una notificación para que el usuario
+abra la confirmación, y guardar en disco qué versión ya se le ofreció. Sin eso
+último el APK (~44 MB) se volvería a bajar en cada chequeo y tras cada
+reinicio del servicio, hasta que el usuario acepte.
+
 ## Qué cambia en la variante de Play
 
 - **Permisos**: no pide ubicación ni almacenamiento, y no declara el permiso

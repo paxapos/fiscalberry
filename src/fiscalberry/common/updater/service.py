@@ -89,9 +89,6 @@ class UpdaterService:
         self._stop = threading.Event()
         self._thread = None
         self.last_result = None
-        # Android: la versión que ya se le entregó al instalador del sistema y
-        # espera que el usuario la acepte.
-        self._ofrecida = None
 
     # -- configuración ----------------------------------------------------
 
@@ -175,10 +172,6 @@ class UpdaterService:
         if impedimento:
             return {"accepted": False, "current": VERSION, "reason": impedimento[1]}
 
-        # Quien lo pide tiene a alguien frente al equipo: la versión que quedó
-        # esperando la confirmación del usuario se le vuelve a ofrecer.
-        self._ofrecida = None
-
         # El lock se toma acá y lo suelta el hilo al terminar: así "aceptado"
         # significa que el chequeo realmente va a correr.
         if not _CHECK_LOCK.acquire(blocking=False):
@@ -209,8 +202,7 @@ class UpdaterService:
 
         Estados: al-dia, revertida, sin-artefacto, sin-checksums, ocupado,
                  descartado, aplicado, error, tienda (la actualiza Google Play),
-                 manual (este APK no puede instalar: se actualiza a mano),
-                 ofrecida (Android: el usuario todavía no aceptó esa versión).
+                 manual (este APK no puede instalar: se actualiza a mano).
         """
         if not _CHECK_LOCK.acquire(blocking=False):
             # "ocupado" hace que el bucle periódico reintente pronto.
@@ -259,13 +251,6 @@ class UpdaterService:
             logger.warning("La versión %s se revirtió en este equipo porque no "
                            "arrancaba: no se vuelve a instalar.", release.version)
             return ("revertida", release.version)
-
-        if release.version == self._ofrecida:
-            # En Android instala el usuario, cuando acepta: hasta entonces la
-            # versión no cambia, y sin esto se bajaría el APK en cada chequeo.
-            logger.debug("La versión %s ya está esperando que el usuario la "
-                         "acepte.", release.version)
-            return ("ofrecida", release.version)
 
         direccion = release_source.compare(release.version, VERSION)
         verbo = "Actualizando" if direccion > 0 else "Volviendo atrás"
@@ -385,7 +370,6 @@ class UpdaterService:
             return ("ocupado", "cola de impresión no vacía")
         appliers.apply_android(apk, release.version, VERSION)
         staging.cleanup(dir_staging)
-        self._ofrecida = release.version
         return ("aplicado", release.version)
 
     def _aplicar_source(self, tarball, release, dir_staging):
