@@ -40,3 +40,25 @@ def get_android_context():
             logger.debug(f"Sin contexto desde {clase}: {e}")
 
     return None
+
+
+def get_declared_permissions():
+    """
+    Permisos que declara el APK instalado, tal como los ve Android en este
+    equipo: los que el manifest limita con `maxSdkVersion` a una versión más
+    vieja no figuran. None si no se pudieron leer (o no es Android).
+
+    Sirve para no pedir permisos que esta variante del APK no declara: Android
+    los rechaza al instante y sin diálogo, y quedarían "faltantes" para siempre.
+    """
+    try:
+        contexto = get_android_context()
+        if contexto is None:
+            return None
+        GET_PERMISSIONS = 4096  # PackageManager.GET_PERMISSIONS
+        info = contexto.getPackageManager().getPackageInfo(
+            contexto.getPackageName(), GET_PERMISSIONS)
+        return [str(permiso) for permiso in (info.requestedPermissions or [])]
+    except Exception as e:
+        logger.debug(f"No se pudieron leer los permisos declarados: {e}")
+        return None

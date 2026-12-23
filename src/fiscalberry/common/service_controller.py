@@ -87,6 +87,7 @@ class ServiceController:
         self.discover_thread = None
         self._zombie_reconnects = 0
         self.updater = None
+        self.heartbeat = None
         # Una actualización recién se da por buena cuando el servicio conecta.
         # Ver updater/commit_guard.py: "el binario ejecuta" no es lo mismo que
         # "el servicio funciona", y solo lo segundo evita la reversión.
@@ -273,6 +274,7 @@ class ServiceController:
 
         self._start_updater()
         self._start_print_spooler()
+        self._start_heartbeat()
 
         # SocketIO NO puede conectar mientras el discover está en vuelo.
         #
@@ -410,6 +412,34 @@ class ServiceController:
             except Exception as e:
                 logger.debug(f"Error deteniendo el actualizador: {e}")
 
+    def _start_heartbeat(self):
+        """
+        Arranca el heartbeat MQTT si `[Heartbeat] enabled = true` (opt-in).
+
+        Que falle no puede impedir que el servicio de impresión levante.
+        """
+        try:
+            from fiscalberry.common.heartbeat import HeartbeatPublisher
+            from fiscalberry.common.ComandosHandler import get_print_spooler
+            self._stop_heartbeat()
+            self.heartbeat = HeartbeatPublisher(
+                configberry=self.configberry,
+                process_handler=self.sio.rabbit_handler,
+                spooler_getter=get_print_spooler,
+            )
+            self.heartbeat.start()
+        except Exception as e:
+            logger.warning(f"No se pudo iniciar el heartbeat: {e}")
+
+    def _stop_heartbeat(self):
+        heartbeat = getattr(self, 'heartbeat', None)
+        if heartbeat is not None:
+            try:
+                heartbeat.stop()
+            except Exception as e:
+                logger.debug(f"Error deteniendo el heartbeat: {e}")
+            self.heartbeat = None
+
     def _start_print_spooler(self):
         """
         Fuerza la creación (lazy hasta ahora) del spooler durable al arrancar
@@ -495,6 +525,7 @@ class ServiceController:
         logger.debug("Requesting SIO services stop (CLI mode)...")
         self._stop_event.set()
         self._stop_updater()
+        self._stop_heartbeat()
         self._stop_print_spooler()
 
         self.sio.stop()
@@ -532,6 +563,7 @@ class ServiceController:
         logger.debug("Requesting SIO services stop (GUI mode)...")
         self._stop_event.set()
         self._stop_updater()
+        self._stop_heartbeat()
         self._stop_print_spooler()
 
         self.sio.stop()
@@ -567,6 +599,7 @@ class ServiceController:
         """Detiene solo los servicios sin llamar a sys.exit() - para uso interno."""
         logger.debug("Requesting SIO services stop...")
         self._stop_updater()
+        self._stop_heartbeat()
         # Antes que _stop_event (#224): con él termina el bucle principal y, en la
         # CLI, el proceso, aunque el spooler siga esperando al trabajo en vuelo.
         self._stop_print_spooler()

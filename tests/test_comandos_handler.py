@@ -138,10 +138,10 @@ def test_sync_print_mode_flag(monkeypatch):
 
 def test_compute_job_id_stable_and_uses_jobid():
     # jobId explícito manda.
-    assert CH._compute_job_id({"jobId": "fixed", "a": 1}) == "fixed"
+    assert CH.compute_job_id({"jobId": "fixed", "a": 1}) == "fixed"
     # Sin jobId: sha1 estable e independiente del orden de claves.
-    a = CH._compute_job_id({"printerName": "p", "a": 1, "b": 2})
-    b = CH._compute_job_id({"b": 2, "printerName": "p", "a": 1})
+    a = CH.compute_job_id({"printerName": "p", "a": 1, "b": 2})
+    b = CH.compute_job_id({"b": 2, "printerName": "p", "a": 1})
     assert a == b and len(a) == 40
 
 
