@@ -14,7 +14,8 @@ on:
         description: >-
           Opcional. Tag de un release YA publicado al que le falta el APK
           (ej. v3.6.7): compila Android con el código de ese tag y sube el APK
-          y su línea en SHA256SUMS. Vacío = build normal.
+          y su línea en SHA256SUMS. Vacío = build normal. Solo publica si se
+          corre sobre v3.0.x: desde otra rama deja los artefactos y nada más.
         required: false
         default: ""
 
@@ -37,6 +38,19 @@ jobs:
       completar: ${{ steps.get.outputs.completar }}
       ref: ${{ steps.get.outputs.ref }}
     steps:
+      - name: Controlar la rama
+        env:
+          COMPLETAR_TAG: ${{ inputs.completar_tag }}
+        run: |
+          if [ "$GITHUB_REF" = "refs/heads/v3.0.x" ]; then
+            exit 0
+          fi
+          if [ -n "$COMPLETAR_TAG" ]; then
+            echo "::error::completar_tag solo se puede usar sobre la rama v3.0.x (esta corrida es de $GITHUB_REF)"
+            exit 1
+          fi
+          echo "::notice::Corrida sobre $GITHUB_REF: compila y deja los artefactos, pero no publica un release (eso es solo desde v3.0.x)."
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -605,8 +619,10 @@ jobs:
     # Publicar el release aunque Android falle: con que Linux y Windows compilen,
     # se publica con los binarios disponibles. Android es best-effort (su build es
     # frágil) y NO debe bloquear el release del resto de plataformas.
+    # Solo desde la rama de release: a mano se puede correr sobre cualquiera.
     if: >-
       always() &&
+      github.ref == 'refs/heads/v3.0.x' &&
       needs.version.outputs.exists == 'false' &&
       needs.build-linux.result == 'success' &&
       needs.build-windows.result == 'success'
@@ -735,7 +751,7 @@ jobs:
   # ============================================
   completar-release:
     needs: [version, build-android]
-    if: needs.version.outputs.completar == 'true'
+    if: needs.version.outputs.completar == 'true' && github.ref == 'refs/heads/v3.0.x'
     runs-on: ubuntu-latest
     steps:
       - name: Download Android Artifact

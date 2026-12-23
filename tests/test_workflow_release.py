@@ -117,3 +117,31 @@ def test_el_apk_lleva_las_versiones_de_conexion_fijadas(android, tmp_path):
     fijadas = con_archivo.stdout.strip().splitlines()[-1].partition("=")[2]
     assert os.path.isabs(fijadas) and os.path.samefile(
         fijadas, os.path.join(RAIZ, "build_tools", "versiones_de_conexion.txt"))
+
+
+# ---------------------------------------------------------------------------
+# Quién puede publicar
+# ---------------------------------------------------------------------------
+
+def test_solo_se_publica_desde_la_rama_de_release(workflow):
+    """"Run workflow" se puede tocar sobre cualquier rama: desde una de trabajo
+    con una versión sin tag salía un release público con código sin mergear, y
+    los equipos de escritorio se actualizan solos."""
+    assert workflow[True]["push"]["branches"] == ["v3.0.x"]
+    for job in ("create-release", "completar-release"):
+        condicion = workflow["jobs"][job]["if"]
+        assert RAMA in condicion and "||" not in condicion, job
+
+
+@pytest.mark.parametrize("rama, tag, sigue", [
+    ("refs/heads/v3.0.x", "v3.6.7", True),
+    ("refs/heads/otra", "v3.6.7", False),
+    ("refs/heads/otra", "", True),
+])
+def test_completar_desde_otra_rama_corta_antes_de_compilar(workflow, tmp_path, rama, tag, sigue):
+    paso = _paso(workflow["jobs"]["version"], "Controlar la rama")
+    assert _orden(workflow["jobs"]["version"]).index("Controlar la rama") == 0
+
+    resultado = _correr(paso["run"], tmp_path, GITHUB_REF=rama, COMPLETAR_TAG=tag)
+
+    assert (resultado.returncode == 0) is sigue, resultado.stdout
