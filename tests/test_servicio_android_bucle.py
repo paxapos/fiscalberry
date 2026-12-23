@@ -61,7 +61,8 @@ def bucle(monkeypatch):
     equipo.reloj = 1000.0
     equipo.duracion = 0          # lo que dura cada corrida de los servicios
     equipo.espera = 12.0         # lo que manda esperar `Reintentos` cada vez
-    equipo.publicado = []        # (motivo, segundos que faltan) de cada publicación
+    equipo.publicado = []        # (motivo, segundos que faltan) de cada espera publicada
+    equipo.publicado_al_detener = []
     equipo.siestas = []
 
     class Controlador:
@@ -81,7 +82,10 @@ def bucle(monkeypatch):
 
         @staticmethod
         def publicar_espera(motivo, segundos, desde):
-            equipo.publicado.append((motivo, segundos))
+            if segundos is None:
+                equipo.publicado_al_detener.append(motivo)
+            else:
+                equipo.publicado.append((motivo, segundos))
 
         def start(self):
             equipo.pasos.append("servicios")
@@ -357,6 +361,141 @@ def test_un_reinicio_pedido_no_publica_ninguna_espera(bucle):
     assert bucle.publicado == [] and bucle.siestas == []
 
 
+@pytest.mark.parametrize("final", ["reinicio", "error", "solos", "desvinculan"])
+def test_al_detener_los_servicios_publica_que_no_hay_conexion(bucle, final):
+    """Lo último que publicó la corrida puede ser "conectado", y nadie lo
+    corrige hasta la siguiente."""
+    bucle.libreto = [final]
+
+    bucle.correr()
+
+    assert len(bucle.publicado_al_detener) == 1
+
+
+def test_si_no_se_llego_a_armar_no_hay_nada_que_detener_ni_que_publicar(bucle):
+    bucle.libreto = ["no arma"]
+
+    bucle.correr()
+
+    assert bucle.publicado_al_detener == []
+
+
+def test_mientras_tarda_en_detener_sigue_publicando(bucle, monkeypatch):
+    """Cerrar contra una red muerta, o esperar un ticket, puede llevar más de
+    lo que la pantalla espera (20 s) antes de dar al servicio por caído."""
+    import threading
+
+    siguio = threading.Event()
+
+    class Controlador(service.ServiceController):
+        STATUS_WRITE_INTERVAL_SECONDS = 0.01
+
+        def detener_para_reiniciar(self):
+            assert siguio.wait(timeout=3)
+
+        @staticmethod
+        def publicar_espera(motivo, segundos, desde):
+            bucle.publicado_al_detener.append(motivo)
+            if len(bucle.publicado_al_detener) >= 3:
+                siguio.set()
+
+    monkeypatch.setattr(service, "ServiceController", Controlador)
+    bucle.libreto = ["reinicio"]
+
+    bucle.correr()
+
+    assert len(bucle.publicado_al_detener) >= 3
+
+
+def test_si_detener_falla_el_bucle_sigue(bucle, monkeypatch, caplog):
+    def explota(self):
+        raise RuntimeError("no se pudo cerrar")
+
+    monkeypatch.setattr(service.ServiceController, "detener_para_reiniciar", explota)
+    bucle.libreto = ["reinicio", "reinicio"]
+
+    assert bucle.correr() == "seguía"
+
+    assert bucle.pasos.count("servicios") == 2
+    assert "no se pudo cerrar" in caplog.text
+
+
+def test_en_un_reinicio_pedido_la_pantalla_no_dice_que_esta_conectado(monkeypatch, tmp_path):
+    """Con el controlador y el archivo de estado de verdad: entre que se
+    cierran las conexiones y la corrida siguiente, lo que se lee es que no hay
+    conexión, y no el "Listo para imprimir" que había quedado."""
+    import threading
+
+    from fiscalberry.common import service_controller as sc
+    from fiscalberry.common import service_status
+    from soporte_sio import ConfigFalso, SioFalso, esperar_hasta
+
+    monkeypatch.setattr(service_status, "_status_file_path",
+                        lambda: str(tmp_path / "service_status.json"))
+    monkeypatch.setattr(
+        "fiscalberry.common.single_instance.acquire_single_instance_lock", lambda: True)
+    monkeypatch.setattr(sc, "send_discover_in_thread",
+                        lambda: threading.Thread(target=lambda: None))
+    for nombre in ("_start_updater", "_start_heartbeat", "_start_print_spooler",
+                   "_stop_print_spooler"):
+        monkeypatch.setattr(sc.ServiceController, nombre, lambda self: None)
+    monkeypatch.setattr(sc.ServiceController, "PASO_SECONDS", 0.01)
+    monkeypatch.setattr(sc.ServiceController, "_instance", None)
+    monkeypatch.setattr(sc.ServiceController, "_proveedores_de_estado", {})
+    monkeypatch.setattr(service, "service_controller", None)
+    cerrando, seguir = threading.Event(), threading.Event()
+    corridas = []
+
+    class Sio(SioFalso):
+        def stop(self):
+            super().stop()
+            self.rabbit_handler.conectado = False
+            cerrando.set()
+            seguir.wait(timeout=5)
+
+    def armar(self):
+        if corridas:
+            raise _Corte()
+        corridas.append(self)
+        self._estado_inicial()
+        self._update_confirmed = True
+        self.configberry = ConfigFalso(adoptado=True)
+        self.sio = Sio()
+        self.sio.conectar_hasta_que_suelten()
+        self.sio.rabbit_handler.conectado = True
+
+    monkeypatch.setattr(sc.ServiceController, "__init__", armar)
+
+    def correr():
+        try:
+            service.mantener_servicios(service.Vinculacion(lambda: _Config()), _Salud())
+        except _Corte:
+            pass
+
+    bucle = threading.Thread(target=correr, daemon=True)
+    bucle.start()
+
+    def conectado():
+        estado = service_status.read_status()
+        return estado is not None and (estado["sio_connected"] or estado["mqtt_connected"])
+
+    assert esperar_hasta(conectado)
+    pide = threading.Thread(target=corridas[0].solicitar_reinicio, args=("restart",),
+                            daemon=True)
+    pide.start()
+    assert cerrando.wait(timeout=3)
+    try:
+        assert esperar_hasta(lambda: not conectado(), segundos=1)
+        estado = service_status.read_status()
+        assert estado is not None, "el proceso sigue vivo: el archivo no se borra"
+        assert estado["fase"] == "reintentando"
+    finally:
+        seguir.set()
+        pide.join(timeout=5)
+        bucle.join(timeout=5)
+    assert not bucle.is_alive()
+
+
 def test_un_motivo_larguisimo_no_va_entero_al_estado(bucle):
     """El archivo se reescribe cada 5 s y lo lee la pantalla cada 2."""
     bucle.error = RuntimeError("x" * 5000)
@@ -567,8 +706,13 @@ def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(
     config = _Config()
 
     class Controlador:
+        STATUS_WRITE_INTERVAL_SECONDS = 5
         _cortar = threading.Event()
         _reinicio = False
+
+        @staticmethod
+        def publicar_espera(motivo, segundos, desde):
+            pass
 
         @staticmethod
         def agregar_al_estado(clave, proveedor):

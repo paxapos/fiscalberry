@@ -826,6 +826,38 @@ def _detener_los_servicios_por_desvinculacion():
         controlador.solicitar_reinicio("el equipo se desvinculó")
 
 
+def _publicar_espera(motivo, segundos, desde):
+    try:
+        ServiceController.publicar_espera(motivo, segundos, desde)
+    except Exception as e:
+        logger.debug(f"No se pudo publicar que los servicios están detenidos: {e}")
+
+
+def _detener_publicando(controlador):
+    """
+    Detiene los servicios y, mientras tanto, publica que no hay conexión: lo
+    último que publicó la corrida puede ser "conectado". Detener puede llevar
+    más de lo que la pantalla espera antes de dar al servicio por caído.
+    """
+    def detener():
+        try:
+            # No stop(): fuera de la GUI termina el proceso, y con él el
+            # servicio. Y sin borrar el estado: este proceso sigue a cargo de
+            # imprimir, y sin el archivo la pantalla lo da por caído.
+            controlador.detener_para_reiniciar()
+        except Exception as e:
+            logger.error(f"Error al detener los servicios: {e}")
+
+    desde = time.time()
+    hilo = threading.Thread(target=detener, daemon=True, name="detener-los-servicios")
+    hilo.start()
+    while True:
+        _publicar_espera("los servicios se están deteniendo", None, desde)
+        hilo.join(ServiceController.STATUS_WRITE_INTERVAL_SECONDS)
+        if not hilo.is_alive():
+            return
+
+
 def _detener_servicios():
     """
     Frena los servicios y espera a sus hilos. Devuelve True si se detuvieron
@@ -835,13 +867,7 @@ def _detener_servicios():
     controlador, service_controller = service_controller, None
     pedido = False
     if controlador is not None:
-        try:
-            # No stop(): fuera de la GUI termina el proceso, y con él el
-            # servicio. Y sin borrar el estado: este proceso sigue a cargo de
-            # imprimir, y sin el archivo la pantalla lo da por caído.
-            controlador.detener_para_reiniciar()
-        except Exception as e:
-            logger.error(f"Error al detener los servicios: {e}")
+        _detener_publicando(controlador)
         try:
             pedido = controlador.consumir_reinicio_solicitado()
         except Exception as e:
@@ -878,10 +904,7 @@ def _esperar_publicando(segundos, motivo, reloj, dormir):
         falta = vence - reloj()
         if falta <= 0:
             return
-        try:
-            ServiceController.publicar_espera(motivo, falta, desde)
-        except Exception as e:
-            logger.debug(f"No se pudo publicar la espera para volver a arrancar: {e}")
+        _publicar_espera(motivo, falta, desde)
         dormir(min(falta, ServiceController.STATUS_WRITE_INTERVAL_SECONDS))
 
 

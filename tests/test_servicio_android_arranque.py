@@ -65,12 +65,18 @@ def servicio(monkeypatch):
     estado = {"adoptado": [False], "pasos": pasos}
 
     class Controlador:
+        STATUS_WRITE_INTERVAL_SECONDS = 5
+
         def __init__(self):
             pasos.append("controlador")
 
         @staticmethod
         def agregar_al_estado(clave, proveedor):
             pasos.append("estado:" + clave)
+
+        @staticmethod
+        def publicar_espera(motivo, segundos, desde):
+            pass
 
         def start(self):
             pasos.append("servicios")
