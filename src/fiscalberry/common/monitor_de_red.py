@@ -5,7 +5,9 @@ Monitor de red: le dice al servicio cuándo conviene reconectar YA.
 El servicio lo consulta una vez por segundo desde su bucle principal. No usa
 callbacks de Android a propósito: pyjnius no puede extender la clase abstracta
 `ConnectivityManager.NetworkCallback`, y una consulta por segundo desde Python
-funciona igual en las dos variantes del APK sin código Java de por medio.
+funciona en las dos variantes del APK, desde Android 6.0, sin código Java de por
+medio. En Android 5.1 `getActiveNetwork` no existe: no hay novedades y
+`hay_red()` da None.
 
 Avisa de dos cosas:
 

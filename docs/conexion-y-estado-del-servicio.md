@@ -186,7 +186,9 @@ vuelve a arrancar enseguida, sin la espera que aplica cuando `start()` termina
 por un error. El pedido se consume una sola vez.
 
 Un reinicio pedido no borra el archivo de estado: el proceso sigue a cargo de
-imprimir y la corrida siguiente lo reescribe apenas empieza.
+imprimir. Mientras los servicios se detienen, el bucle publica que no hay
+conexión (`publicar_espera` con `segundos=None`, cada 5 s), y la corrida
+siguiente lo reescribe apenas empieza.
 
 ### Entre una corrida y la siguiente
 
@@ -200,7 +202,8 @@ armarlo. Lo que queda en el archivo tiene la forma de siempre:
 
 - `fase`: `reintentando`.
 - `sio`: sin conexión, con el motivo en `ultimo_error` y los segundos que
-  faltan en `proximo_intento_en`.
+  faltan en `proximo_intento_en` (`null` mientras los servicios se están
+  deteniendo: todavía no se sabe cuánto falta).
 - `mqtt`: `estado: detenido`.
 - `red`: `null` (sin controlador no hay monitor de red).
 - El estado de impresión y lo registrado con `agregar_al_estado`.
@@ -437,6 +440,12 @@ formas de detener pasan por ella. El orden es: actualizador, heartbeat, spooler
 (espera al trabajo en vuelo), y recién después se corta el bucle y se cierran
 las conexiones. Mientras el spooler espera, el bucle sigue publicando el
 estado. Cada paso tiene un tope de tiempo.
+
+Las detenciones van de a una: si llega otra mientras hay una en curso, espera a
+que termine. Al ticket en vuelo se lo espera una sola vez (30 s): si no terminó,
+el spooler queda en pausa y la detención siguiente no lo vuelve a esperar.
+Cuando el proceso va a terminar (señal, actualización, `restart` en la CLI),
+después de borrar el archivo de estado nadie más lo escribe.
 
 Las que detienen sin que nada vuelva a arrancar los servicios en ese proceso
 pasan por `_stop_services_only()`, que además borra el archivo de estado:

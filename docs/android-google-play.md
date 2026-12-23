@@ -58,7 +58,9 @@ de arranque, sin vigía y sin avisos. En un equipo que lo tiene instalado:
   siempre, pero sin nadie que lo levante o avise las veces que no lo hace.
 
 Las mejoras de conexión (Socket.IO, MQTT, reintentos, estado en pantalla) son
-Python compartido y sí le llegan. Una excepción: en Android 5.1 no reacciona a
+Python compartido y sí le llegan, desde la versión siguiente a v3.7.0: los APK de
+v3.6.8, v3.6.9 y v3.7.0 salieron sin `typing-extensions`, no pueden importar
+Socket.IO y hay que reemplazarlos por uno más nuevo. Una excepción: en Android 5.1 no reacciona a
 los cambios de red, porque la consulta que usa (`getActiveNetwork`) existe desde
 Android 6.0; ahí la reconexión depende solo de los keepalive y de los
 reintentos.
@@ -315,8 +317,11 @@ pasarela, el broker y la impresora), no de lo que la app dice de sí misma:
   trabajo se imprime;
 - con el servicio detenido y sin el permiso de batería, se corre el vigía a
   mano: o lo vuelve a iniciar o deja el aviso de que no está imprimiendo, sin
-  que nada se cierre con error. En Android 7.0 el vigía no se puede correr a
-  mano (el comando llegó en 7.1) y esa parte solo se informa.
+  que nada se cierre con error. En Android 7.0 el comando para correrlo a mano
+  no se lo permite a root, así que la prueba lo corre como `shell`; si ahí
+  tampoco se puede, esa parte solo se informa;
+- MQTT por TLS con una CA propia: no se presenta a un broker cuyo certificado no
+  firmó la CA que mandó el servidor, y con la CA correcta se conecta e imprime.
 
 Cada corrida deja en el log una línea `MEDICIONES api=NN {...}` con lo que
 tardó cada cosa. Los plazos de la prueba (`Plazos`, en el script) salen de
@@ -346,11 +351,14 @@ lleva el APK, sin Kivy (los tests de pantalla se saltean:
 
 ## Cómo sacar el App Bundle para subir a Play
 
-1. Actions → **Android (variante Google Play)** → *Run workflow*, con
-   **"Firmar el App Bundle"** tildado.
+1. Actions → **Android (variante Google Play)** → *Run workflow*, **sobre la
+   rama `v3.0.x`** (GitHub propone `main`), con **"Firmar el App Bundle"**
+   tildado. Desde otra rama, o si la clave está mal cargada, la corrida corta en
+   el primer minuto.
 2. Esperar a que termine entera: el job **Firmar el App Bundle** corre al
    final, después de los tres emuladores. Si alguno falla no se firma nada y
-   no queda ningún App Bundle firmado para bajar.
+   no queda ningún App Bundle firmado para bajar. Esta corrida compila desde
+   cero, sin el caché del proyecto, y tarda más que las otras.
 3. Bajar el artefacto `fiscalberry-play-aab-firmado`.
 4. Subir el `.aab` en Play Console (primero a prueba interna o cerrada).
 
