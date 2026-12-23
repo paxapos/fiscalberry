@@ -252,10 +252,21 @@ port = {self._puerto_de_la_impresora}
 
 
 class Banco:
-    """Todo levantado en `carpeta`. Usar `levantar()` y, al final, `detener()`."""
+    """
+    Todo levantado en `carpeta`. Usar `levantar()` y, al final, `detener()`.
 
-    def __init__(self, carpeta, ping_interval=25, ping_timeout=20):
+    El equipo es, por omisión, un Fiscalberry de escritorio en esta máquina.
+    Para probar otro (la app en un emulador de Android) se pasa `direccion`,
+    que es cómo ese equipo ve a esta máquina (10.0.2.2 desde un emulador, que
+    llega así al 127.0.0.1 de acá), y `crear_equipo`, que recibe la URL del
+    servidor y el puerto de la impresora y devuelve el equipo: algo con
+    `uuid`, `cliente_mqtt` y `matar()`.
+    """
+
+    def __init__(self, carpeta, ping_interval=25, ping_timeout=20, direccion=LOCAL,
+                 crear_equipo=None):
         self.carpeta = carpeta
+        self.direccion = direccion
         os.makedirs(carpeta, exist_ok=True)
 
         puerto_broker = puerto_libre()
@@ -269,7 +280,7 @@ class Banco:
         puerto_pasarela = puerto_libre()
         self.pasarela = Servidor(
             "pasarela", "pasarela.py",
-            ["--puerto", str(puerto_pasarela), "--mqtt-host", LOCAL,
+            ["--puerto", str(puerto_pasarela), "--mqtt-host", direccion,
              "--mqtt-puerto", str(self.proxy_mqtt.puerto), "--tenant", TENANT,
              "--ping-interval", str(ping_interval), "--ping-timeout", str(ping_timeout)],
             carpeta, puerto_pasarela)
@@ -280,8 +291,11 @@ class Banco:
             "impresora", "impresora.py", ["--puerto", str(puerto_impresora)],
             carpeta, puerto_impresora)
 
-        self.equipo = Equipo(
-            carpeta, f"http://{LOCAL}:{self.proxy_sio.puerto}", puerto_impresora)
+        if crear_equipo is None:
+            def crear_equipo(url_del_servidor, puerto_de_la_impresora):
+                return Equipo(carpeta, url_del_servidor, puerto_de_la_impresora)
+        self.url_del_servidor = f"http://{direccion}:{self.proxy_sio.puerto}"
+        self.equipo = crear_equipo(self.url_del_servidor, puerto_impresora)
         self._servidores = [self.broker, self.proxy_mqtt, self.pasarela, self.proxy_sio,
                             self.impresora]
 
@@ -292,6 +306,9 @@ class Banco:
 
     def detener(self):
         self.equipo.matar()
+        self.detener_servidores()
+
+    def detener_servidores(self):
         for servidor in reversed(self._servidores):
             servidor.matar()
 
@@ -306,6 +323,11 @@ class Banco:
         for ticket in self.impresora.eventos("ticket"):
             impresos.extend(_publicar.trabajos_en(ticket.get("texto", "")))
         return impresos
+
+    def conexiones_sio_del_equipo(self):
+        """Las veces que el equipo abrió una conexión de Socket.IO con la pasarela."""
+        return [e for e in self.pasarela.eventos("sio_conexion")
+                if e.get("uuid") == self.equipo.uuid]
 
     def conexiones_mqtt_del_equipo(self):
         """Las veces que el equipo se presentó al broker (un evento por CONNECT aceptado)."""
