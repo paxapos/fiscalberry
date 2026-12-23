@@ -254,10 +254,10 @@ terminar() {
         fi
         # El servicio reintenta solo cuando sus tareas se caen; que haya pasado
         # no es una falla, pero conviene verlo.
-        reinicios="$(grep -c "Error en servicio" "$archivo" || true)"
+        reinicios="$(grep -c "Los servicios se detuvieron" "$archivo" || true)"
         if [ "${reinicios:-0}" -gt 0 ]; then
             echo "  aviso: en '$nombre' el servicio reinició sus tareas $reinicios vez/veces:"
-            grep "Error en servicio" "$archivo" | tail -n 3 | cut -c1-240 | sed 's/^/    /'
+            grep "Los servicios se detuvieron" "$archivo" | tail -n 3 | cut -c1-240 | sed 's/^/    /'
         fi
         trazas="$(grep -c "Traceback (most recent call last)" "$archivo" || true)"
         if [ "${trazas:-0}" -gt 0 ]; then

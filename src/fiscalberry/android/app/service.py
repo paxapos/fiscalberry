@@ -199,6 +199,13 @@ PLAZO_PARA_CONECTAR_SEGUNDOS = 60
 # arranque: si después falla, la espera vuelve a empezar de abajo.
 CORRIDA_ESTABLE_SEGUNDOS = 60
 
+# Cada cuánto se repite en el log la traza completa de un mismo error.
+TRAZA_CADA_SEGUNDOS = 3600
+
+# Cómo empieza la línea del log de cada caída de los servicios. La cuenta
+# build_tools/probar_en_emulador.sh: tienen que coincidir.
+SERVICIOS_DETENIDOS = "Los servicios se detuvieron"
+
 service_controller = None
 _wakelock = None
 _wifi_lock = None
@@ -732,7 +739,18 @@ def _detener_servicios():
     return pedido
 
 
-def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None):
+def _en_palabras(segundos):
+    segundos = int(segundos)
+    if segundos < 60:
+        return f"{segundos} s"
+    minutos = segundos // 60
+    if minutos < 60:
+        return f"{minutos} min"
+    return f"{minutos // 60} h {minutos % 60} min"
+
+
+def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None,
+                       reloj=time.monotonic):
     """
     Corre los servicios mientras el equipo siga vinculado; vuelve recién
     cuando se desvinculó. No hay error que lo haga salir: un servicio que
@@ -741,8 +759,8 @@ def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None
 
     - Si los servicios terminan porque pidieron reiniciarlos, arrancan de
       nuevo enseguida.
-    - Si terminan por un error, se espera lo que diga `Reintentos` (la misma
-      regla que usan las conexiones: de 1 a 30 segundos).
+    - Si terminan por un error, queda en el log y se espera lo que diga
+      `Reintentos` (la misma regla que usan las conexiones: de 1 a 30 segundos).
     """
     global service_controller
     reintentos = Reintentos()
@@ -750,9 +768,10 @@ def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None
     nunca = threading.Event()
     fallos = 0
     ultimo_error = None
+    ultima_traza = None
 
     while configberry.is_comercio_adoptado():
-        inicio = time.monotonic()
+        inicio = reloj()
         error = None
         try:
             service_controller = ServiceController()
@@ -769,18 +788,26 @@ def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None
             logger.info("Servicios detenidos a pedido: arrancan de nuevo.")
             continue
 
-        if time.monotonic() - inicio >= CORRIDA_ESTABLE_SEGUNDOS:
+        ahora = reloj()
+        estable = ahora - inicio >= CORRIDA_ESTABLE_SEGUNDOS
+        if estable:
             reintentos.reiniciar()
             fallos = 0
         fallos += 1
         descripcion = repr(error) if error is not None else "terminaron sin que nadie lo pidiera"
-        # La traza completa la primera vez y cuando el error cambia; el mismo
-        # error repetido, una línea cada tanto. Si no, un equipo mal
-        # configurado llena el log en un día y tapa todo lo demás.
-        if descripcion != ultimo_error:
-            ultimo_error = descripcion
-            logger.error(f"Los servicios se detuvieron ({descripcion}); se vuelven a iniciar.",
-                         exc_info=error)
+        # Toda caída después de andar un rato deja su línea: es lo único que
+        # explica un "se corta cada tanto". Lo que se dosifica es lo que
+        # llenaría el log en un día y taparía todo lo demás: la traza del
+        # mismo error, y las caídas seguidas de un equipo mal configurado.
+        con_traza = (descripcion != ultimo_error
+                     or ahora - ultima_traza >= TRAZA_CADA_SEGUNDOS)
+        if con_traza or estable:
+            logger.error(f"{SERVICIOS_DETENIDOS} después de {_en_palabras(ahora - inicio)} "
+                         f"({descripcion}); se vuelven a iniciar.",
+                         exc_info=error if con_traza else None)
+            if con_traza:
+                ultimo_error = descripcion
+                ultima_traza = ahora
         elif fallos % 10 == 0:
             logger.error(f"Los servicios siguen sin quedar andando tras {fallos} intentos "
                          f"({descripcion}).")

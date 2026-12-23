@@ -50,6 +50,8 @@ def bucle(monkeypatch):
     equipo.pasos = []
     equipo.proveedores = []
     equipo.error = RuntimeError("sio_host no configurado en config.ini")
+    equipo.reloj = 1000.0
+    equipo.duracion = 0          # lo que dura cada corrida de los servicios
 
     class Controlador:
         def __init__(self):
@@ -65,6 +67,7 @@ def bucle(monkeypatch):
 
         def start(self):
             equipo.pasos.append("servicios")
+            equipo.reloj += equipo.duracion
             if self.final == "error":
                 raise equipo.error
             if self.final == "desvinculan":
@@ -99,7 +102,8 @@ def bucle(monkeypatch):
 
     def correr():
         try:
-            service.mantener_servicios(equipo.config, equipo.salud)
+            service.mantener_servicios(equipo.config, equipo.salud,
+                                       reloj=lambda: equipo.reloj)
         except _Corte:
             return "seguía"
         return "terminó"
@@ -262,6 +266,61 @@ def test_el_mismo_error_repetido_no_llena_el_log(bucle, caplog):
     assert len(con_traza) == 1, "la traza completa, una sola vez"
     assert len(errores) == 3, "y después una línea cada 10 intentos"
     assert "25" not in errores[-1].getMessage() and "20 intentos" in errores[-1].getMessage()
+
+
+def test_despues_de_andar_un_rato_cada_caida_queda_en_el_log(bucle, caplog):
+    """Los servicios se caen cada 3 horas por lo mismo: la primera caída
+    dejaba su traza y de las siguientes no quedaba ni una línea, durante
+    semanas. Cuando el log rotaba, "se corta cada tanto" quedaba sin causa."""
+    bucle.duracion = 3 * 3600
+    bucle.libreto = ["error"] * 8
+    caplog.set_level(logging.ERROR, logger="AndroidService")
+
+    bucle.correr()
+
+    errores = [r for r in caplog.records if r.name == "AndroidService"]
+    assert len(errores) == 8
+    assert all(r.exc_info for r in errores), "con su traza: pasó más de una hora de la anterior"
+    assert all("después de 3 h 0 min" in r.getMessage() for r in errores)
+
+
+def test_la_traza_del_mismo_error_se_repite_como_mucho_una_vez_por_hora(bucle, caplog):
+    bucle.duracion = 20 * 60
+    bucle.libreto = ["error"] * 7
+    caplog.set_level(logging.ERROR, logger="AndroidService")
+
+    bucle.correr()
+
+    errores = [r for r in caplog.records if r.name == "AndroidService"]
+    assert len(errores) == 7, "una línea por caída"
+    assert [bool(r.exc_info) for r in errores] == [True, False, False, True, False, False, True]
+    assert "después de 20 min" in errores[1].getMessage()
+    assert "sio_host no configurado" in errores[1].getMessage()
+
+
+def test_las_caidas_seguidas_dicen_cuanto_duro_la_corrida(bucle, caplog):
+    bucle.duracion = 7
+    bucle.libreto = ["error"]
+    caplog.set_level(logging.ERROR, logger="AndroidService")
+
+    bucle.correr()
+
+    (error,) = [r for r in caplog.records if r.name == "AndroidService"]
+    assert error.getMessage().startswith("Los servicios se detuvieron después de 7 s")
+
+
+def test_la_prueba_en_el_emulador_cuenta_las_caidas_por_esta_misma_linea():
+    """El script avisa cuántas veces el servicio tuvo que reiniciar sus tareas
+    buscando el comienzo de esta línea en logcat: buscaba un texto que el
+    servicio ya no escribe y el aviso no podía salir nunca."""
+    import os
+
+    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(raiz, "build_tools", "probar_en_emulador.sh"),
+              encoding="utf-8") as fuente:
+        script = fuente.read()
+
+    assert script.count('"%s"' % service.SERVICIOS_DETENIDOS) == 2
 
 
 def test_un_error_distinto_vuelve_a_dejar_su_traza(bucle, caplog):
