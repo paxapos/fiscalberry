@@ -76,6 +76,8 @@ class FiscalberryApp(App):
 
     # El servicio está corriendo: es lo que dice el botón Iniciar/Detener.
     serviceRunning: bool = BooleanProperty(False)
+    # Pidieron detenerlo y todavía no terminó (espera al ticket en curso).
+    deteniendo_servicio = BooleanProperty(False)
 
     # Lo que se ve del servicio, calculado por estado_en_pantalla:
     #   'ok' verde, 'warn' ámbar, 'error' rojo.
@@ -413,7 +415,10 @@ class FiscalberryApp(App):
 
             estado = self._servicio.leer_estado()
             falta = self._servicio.revisar(estado, vinculado)
-            if falta is None:
+            if self.deteniendo_servicio:
+                # Mientras termina sigue conectado: mostrarlo "listo" confunde.
+                self._mostrar(estado_en_pantalla.sin_servicio(estado_en_pantalla.DETENIENDO))
+            elif falta is None:
                 self._mostrar(estado_en_pantalla.resumir(estado))
             else:
                 self._mostrar(estado_en_pantalla.sin_servicio(*falta))
@@ -834,6 +839,8 @@ class FiscalberryApp(App):
 
     def on_toggle_service(self):
         """Botón Iniciar/Detener de la pantalla principal (escritorio)."""
+        if self.deteniendo_servicio:
+            return
         if self._servicio.corriendo():
             self.on_stop_service()
         else:
@@ -853,14 +860,18 @@ class FiscalberryApp(App):
 
     def on_stop_service(self):
         """Detiene el servicio (solo donde corre en este proceso)."""
-        if self._stopping or not self._servicio.se_detiene_desde_la_pantalla:
+        if (self._stopping or self.deteniendo_servicio
+                or not self._servicio.se_detiene_desde_la_pantalla):
             return
         logger.info("Se detiene el servicio de impresión desde la pantalla.")
-        self.status_message = "Deteniendo el servicio…"
-        self.status_detail = ""
+        self.deteniendo_servicio = True
+        self._sondear()
         # En otro hilo: espera al ticket que se esté imprimiendo.
-        en_segundo_plano(self._servicio.detener, lambda _nada: self._sondear(),
-                         "servicio-detener")
+        en_segundo_plano(self._servicio.detener, self._servicio_detenido, "servicio-detener")
+
+    def _servicio_detenido(self, _nada=None):
+        self.deteniendo_servicio = False
+        self._sondear()
 
     def restart_service(self):
         """Comando remoto `restart` con la ventana abierta (ver ComandosHandler)."""

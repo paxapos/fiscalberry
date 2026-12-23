@@ -47,6 +47,7 @@ class ServicioLocal:
         self._controlador = None
         self._hilo = None
         self._lock = threading.Lock()
+        self._detencion = threading.Lock()
 
     def corriendo(self):
         hilo = self._hilo
@@ -110,16 +111,17 @@ class ServicioLocal:
         """
         Detiene el servicio y espera a que termine. Puede tardar unos segundos
         (espera al ticket que se esté imprimiendo): no llamar desde el hilo de
-        la pantalla.
+        la pantalla. Si ya lo están deteniendo, espera a que termine.
         """
-        controlador, hilo = self._controlador, self._hilo
-        if controlador is None or hilo is None or not hilo.is_alive():
-            return
-        try:
-            controlador.stop_for_gui()
-        except Exception as e:
-            logger.error(f"Error al detener el servicio de impresión: {e}")
-        hilo.join(timeout=10)
+        with self._detencion:
+            controlador, hilo = self._controlador, self._hilo
+            if controlador is None or hilo is None or not hilo.is_alive():
+                return
+            try:
+                controlador.stop_for_gui()
+            except Exception as e:
+                logger.error(f"Error al detener el servicio de impresión: {e}")
+            hilo.join(timeout=10)
 
     def esperar_fin(self, timeout=None):
         hilo = self._hilo

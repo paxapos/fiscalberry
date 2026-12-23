@@ -32,6 +32,7 @@ PROBLEMA = "error"
 # Por qué no hay estado del servicio.
 INICIANDO = "iniciando"   # recién pedido: todavía no publicó nada
 CAIDO = "caido"           # debería estar corriendo y no publica
+DETENIENDO = "deteniendo" # pidieron detenerlo y todavía no terminó (escritorio)
 DETENIDO = "detenido"     # lo detuvieron desde esta pantalla (escritorio)
 
 Canal = namedtuple("Canal", "texto nivel")
@@ -140,6 +141,12 @@ def sin_servicio(motivo, reinicio_en=None):
     if motivo == INICIANDO:
         canal = Canal("iniciando…", ATENCION)
         return _resumen(ATENCION, "Iniciando el servicio de impresión…", "", canal, canal)
+
+    if motivo == DETENIENDO:
+        canal = Canal("deteniendo…", ATENCION)
+        return _resumen(ATENCION, "Deteniendo el servicio…",
+                        "Si se está imprimiendo un ticket, espera a que termine.",
+                        canal, canal)
 
     if motivo == DETENIDO:
         canal = Canal("detenido", PROBLEMA)

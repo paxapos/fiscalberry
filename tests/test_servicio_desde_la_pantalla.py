@@ -519,6 +519,45 @@ def test_en_escritorio_detener_deja_el_servicio_parado(local):
     assert servicio.leer_estado() is None
 
 
+def test_en_escritorio_dos_pedidos_de_detener_no_corren_a_la_par():
+    """El segundo espera a que termine el primero, y ya no tiene nada que hacer."""
+    class Lento(ControladorFalso):
+        def __init__(self):
+            super().__init__()
+            self.deteniendo = threading.Event()
+            self.soltar = threading.Event()
+            self.a_la_par = 0
+            self.maximo_a_la_par = 0
+
+        def stop_for_gui(self):
+            self.a_la_par += 1
+            self.maximo_a_la_par = max(self.maximo_a_la_par, self.a_la_par)
+            self.deteniendo.set()
+            self.soltar.wait(5)
+            self.a_la_par -= 1
+            return super().stop_for_gui()
+
+    controlador = Lento()
+    servicio = ServicioLocal(crear_controlador=lambda: controlador)
+    servicio.iniciar()
+    assert controlador.arrancado.wait(5)
+
+    hilos = [threading.Thread(target=servicio.detener) for _ in range(2)]
+    hilos[0].start()
+    assert controlador.deteniendo.wait(5)
+    hilos[1].start()
+    hilos[1].join(timeout=0.2)
+    assert hilos[1].is_alive(), "espera al que ya está deteniendo"
+
+    controlador.soltar.set()
+    for hilo in hilos:
+        hilo.join(timeout=5)
+
+    assert controlador.llamadas == ["start", "stop"]
+    assert controlador.maximo_a_la_par == 1
+    assert servicio.corriendo() is False
+
+
 def test_en_escritorio_detener_sin_haber_iniciado_no_hace_nada(local):
     servicio, controlador = local
 

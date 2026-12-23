@@ -297,7 +297,10 @@ Estado ausente o viejo quiere decir que el servicio no está corriendo.
     Android deja iniciarlo.
   - En un equipo sin vincular no se pide nada.
 - **Escritorio**: "Servicio detenido", con el botón "Iniciar servicio". No se
-  inicia solo: lo detuvo quien está frente a la pantalla.
+  inicia solo: lo detuvo quien está frente a la pantalla. Mientras se detiene
+  (espera al ticket que se esté imprimiendo, hasta 10 s) dice "Deteniendo el
+  servicio…" aunque las conexiones sigan arriba, y el botón queda sin efecto
+  hasta que termina: dos pedidos de detener nunca corren a la par.
 
 ### La pantalla de logs
 

@@ -77,6 +77,8 @@ class ServicioFalso:
         self.inicios = 0
         self.reinicios = 0
         self.detenido_en = []
+        # Un Event: detener no vuelve hasta que lo sueltan (un ticket en curso).
+        self.detener_espera_a = None
         self.vinculado_visto = []
 
     def preparar(self):
@@ -98,6 +100,8 @@ class ServicioFalso:
 
     def detener(self):
         self.detenido_en.append(threading.current_thread())
+        if self.detener_espera_a is not None:
+            self.detener_espera_a.wait(5)
 
     def reiniciar(self):
         self.reinicios += 1
@@ -227,6 +231,12 @@ def android(salud_de_android, monkeypatch):
     monkeypatch.setattr(permisos_android, "anotar",
                         lambda permisos: Android.permisos_sin_pedir.clear())
     return Android
+
+
+def _esperar_el_hilo(nombre):
+    for hilo in threading.enumerate():
+        if hilo.name == nombre:
+            hilo.join(timeout=5)
 
 
 def _esperar_a_android(app):
@@ -493,6 +503,57 @@ def test_en_escritorio_detener_no_congela_la_ventana(armar):
     assert "Deteniendo" in app.status_message
 
 
+def test_mientras_se_detiene_la_pantalla_lo_sigue_diciendo_y_no_acepta_otro_pedido(armar):
+    """Con un ticket en curso, detener tarda. Antes el sondeo siguiente volvía
+    a pintar "Listo para imprimir" con el botón en "Detener servicio", y un
+    segundo toque lanzaba otra detención a la par."""
+    app, servicio, _ = armar(android=False)
+    servicio.estado = _estado()
+    servicio.detener_espera_a = threading.Event()
+
+    app.on_stop_service()
+    app._sondear()
+
+    assert "Deteniendo" in app.status_message
+    assert app.status_level == "warn"
+    assert app.deteniendo_servicio is True
+
+    app.on_toggle_service()
+    app.on_stop_service()
+    servicio.estado, servicio.falta = None, ("detenido", None)
+    servicio.detener_espera_a.set()
+    _esperar_el_hilo("servicio-detener")
+    _pasar_el_tiempo()
+
+    assert len(servicio.detenido_en) == 1
+    assert app.deteniendo_servicio is False
+    assert app.status_message == "Servicio detenido"
+
+
+def test_el_boton_no_se_puede_tocar_mientras_se_detiene(armar):
+    from kivy.uix.button import Button
+
+    app, servicio, _ = armar(android=False)
+    servicio.estado = _estado()
+    app._sondear()
+    servicio.detener_espera_a = threading.Event()
+    principal = app.root.get_screen("main")
+
+    def boton():
+        return next(w for w in principal.walk() if isinstance(w, Button)
+                    and "servicio" in w.text.lower())
+
+    assert (boton().text, boton().disabled) == ("Detener servicio", False)
+
+    app.on_stop_service()
+    assert (boton().text, boton().disabled) == ("Deteniendo el servicio…", True)
+
+    servicio.detener_espera_a.set()
+    _esperar_el_hilo("servicio-detener")
+    _pasar_el_tiempo()
+    assert boton().disabled is False
+
+
 def test_en_escritorio_el_boton_inicia_y_detiene(armar):
     app, servicio, _ = armar(android=False)
     antes = servicio.inicios
@@ -700,12 +761,6 @@ def test_el_aviso_se_ve_en_la_pantalla_principal(armar, android):
     textos = [w.text for w in principal.walk() if isinstance(w, Label)]
     assert app.salud_mensaje in textos
     assert principal.ids.aviso_de_salud.opacity == 1
-
-
-def _esperar_el_hilo(nombre):
-    for hilo in threading.enumerate():
-        if hilo.name == nombre:
-            hilo.join(timeout=5)
 
 
 def test_los_permisos_se_piden_al_abrir_y_no_en_cada_vuelta_al_frente(armar, android):

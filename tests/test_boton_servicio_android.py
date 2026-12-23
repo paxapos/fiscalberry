@@ -83,6 +83,7 @@ def pantalla_principal(monkeypatch):
         printer_problem_message = StringProperty("")
         printer_problem_hint = StringProperty("")
         serviceRunning = BooleanProperty(True)
+        deteniendo_servicio = BooleanProperty(False)
         printer_wizard_available = BooleanProperty(False)
         service_toggle_available = BooleanProperty(True)
 

@@ -463,20 +463,22 @@
                 # corre en el servicio en primer plano (otro proceso) y este botón
                 # no lo detiene.
                 Button:
-                    text: "Detener servicio" if app.serviceRunning else "Iniciar servicio"
+                    text: "Deteniendo el servicio…" if app.deteniendo_servicio else ("Detener servicio" if app.serviceRunning else "Iniciar servicio")
                     font_size: '15sp'
                     bold: True
                     background_normal: ''
+                    background_disabled_normal: ''
                     background_color: 0, 0, 0, 0
                     color: 1, 1, 1, 1
+                    disabled_color: 1, 1, 1, 1
                     size_hint_x: 1 if app.service_toggle_available else None
                     width: 0
                     opacity: 1 if app.service_toggle_available else 0
-                    disabled: not app.service_toggle_available
+                    disabled: app.deteniendo_servicio or not app.service_toggle_available
                     on_press: app.on_toggle_service()
                     canvas.before:
                         Color:
-                            rgba: (0.7, 0.25, 0.2, 1) if app.serviceRunning else (0.16, 0.55, 0.3, 1)
+                            rgba: (0.5, 0.5, 0.53, 1) if app.deteniendo_servicio else ((0.7, 0.25, 0.2, 1) if app.serviceRunning else (0.16, 0.55, 0.3, 1))
                         RoundedRectangle:
                             pos: self.pos
                             size: self.size

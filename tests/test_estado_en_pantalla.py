@@ -214,6 +214,15 @@ def test_el_servicio_detenido_a_mano_explica_como_volver():
     assert "Iniciar servicio" in r.detalle
 
 
+def test_mientras_se_detiene_no_figura_ni_listo_ni_detenido():
+    r = pantalla.sin_servicio(pantalla.DETENIENDO)
+
+    assert r.nivel == ATENCION
+    assert "Deteniendo" in r.mensaje
+    assert "ticket" in r.detalle
+    assert r.servidor.nivel == r.impresion.nivel == ATENCION
+
+
 def test_ningun_texto_habla_de_comercio():
     textos = []
     for r in (resumir(_estado(), ahora=AHORA),
@@ -222,6 +231,7 @@ def test_ningun_texto_habla_de_comercio():
               resumir(_estado(mqtt="detenido"), ahora=AHORA),
               pantalla.sin_servicio(pantalla.INICIANDO),
               pantalla.sin_servicio(pantalla.CAIDO, 3),
+              pantalla.sin_servicio(pantalla.DETENIENDO),
               pantalla.sin_servicio(pantalla.DETENIDO)):
         textos += [r.mensaje, r.detalle, r.servidor.texto, r.impresion.texto]
 
