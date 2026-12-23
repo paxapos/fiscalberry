@@ -120,6 +120,25 @@ def test_el_apk_lleva_las_versiones_de_conexion_fijadas(android, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# La suite que tiene que pasar antes (tests.yml)
+# ---------------------------------------------------------------------------
+
+def test_la_suite_corre_una_vez_por_commit_y_no_se_corta_la_de_un_release():
+    """Con un PR abierto corría dos veces enteras por commit, y la del commit
+    viejo seguía ocupando runners. El release llama a este workflow: su corrida,
+    y las de v3.0.x, no las puede cancelar otra."""
+    with open(os.path.join(RAIZ, ".github", "workflows", "tests.yml"), encoding="utf-8") as archivo:
+        tests = yaml.safe_load(archivo)
+    grupo = tests["concurrency"]["group"]
+    assert tests["concurrency"]["cancel-in-progress"] is True
+    assert ("(github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v3.0.x') "
+            "&& github.run_id ||") in grupo
+    assert "github.event.pull_request.head.ref || github.ref_name" in grupo
+    assert "github.event.pull_request.head.repo.full_name || github.repository" in grupo
+    assert tests["permissions"] == {"contents": "read"}
+
+
+# ---------------------------------------------------------------------------
 # Quién puede publicar
 # ---------------------------------------------------------------------------
 

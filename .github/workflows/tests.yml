@@ -9,6 +9,16 @@ on:
   pull_request:
   workflow_call:
 
+# El push a una rama con un PR abierto dispara dos corridas: con una alcanza, y
+# un commit nuevo reemplaza a la del anterior. Las de v3.0.x, y las que llama el
+# release, van cada una en su grupo: esas tienen que terminar siempre.
+concurrency:
+  group: tests-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v3.0.x') && github.run_id || format('{0}-{1}', github.event.pull_request.head.repo.full_name || github.repository, github.event.pull_request.head.ref || github.ref_name) }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   pytest:
     runs-on: ubuntu-22.04
