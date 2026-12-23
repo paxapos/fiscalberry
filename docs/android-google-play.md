@@ -212,22 +212,33 @@ adb shell dumpsys jobscheduler | grep -A3 fiscalberry.Vigia
 
 ## Qué controla el workflow
 
-`android-play.yml` corre solo cuando cambia algo del build de Android (el spec,
-los hooks, `android_src/`, los scripts de control o el propio workflow) y
-también a mano desde la pestaña Actions.
+`android-play.yml` corre cuando cambia algo que termina adentro del APK o que
+lo prueba: el código de la app (`src/fiscalberry/`, `src/main.py`), los
+`requirements*.txt`, el spec, los hooks, `android_src/`, los scripts de control
+y de prueba de `build_tools/`, los tests que corre y el propio workflow.
+También en los pull requests a `v3.0.x` y a mano desde la pestaña Actions. Un
+cambio que solo toca documentación no lo dispara.
 
-1. **Compila** el APK de prueba y el App Bundle. Desde cero tarda más de media
+1. **Corre los tests de lo que es de Android** antes de compilar: el manifest,
+   el verificador, el Java propio contra dobles de Android y el Python del
+   servicio y de la pantalla que solo corre en Android (`tests/test_*android*.py`
+   y los de los scripts de este workflow). Si fallan no se gasta el build.
+2. **Compila** el APK de prueba y el App Bundle. Desde cero tarda más de media
    hora; lo compilado queda en caché para las corridas siguientes mientras no
-   cambien el spec, los hooks ni `android_src/`.
-2. **Controla los archivos compilados** (`build_tools/verificar_android_play.py`):
+   cambien el spec, los hooks, `android_src/` ni las versiones fijadas.
+3. **Controla los archivos compilados** (`build_tools/verificar_android_play.py`):
    target y Android mínimo, versionCode, permisos, servicio, receptor de
    arranque y vigía (declarados, encendidos y sin nada más corriendo en el
    proceso del servicio), que no se copien los datos a otro equipo, las tres
    arquitecturas, librerías alineadas a 16 KB (también los módulos que van
-   dentro del paquete de Python) y las clases Java propias. El manifest se lee
-   del APK de prueba y también del App Bundle, que es lo que se publica; en el
-   App Bundle además se controla que no sea depurable.
-3. **Prueba el APK en emuladores** con Android 7, 11 y 16
+   dentro del paquete de Python), las clases Java propias y las versiones de
+   las bibliotecas de conexión (ver más abajo). El manifest se lee del APK de
+   prueba y también del App Bundle, que es lo que se publica; en el App Bundle
+   además se controla que no sea depurable.
+4. **Ensaya la firma** del App Bundle con una clave hecha en el momento, que se
+   descarta: así no se descubre que la firma está rota el día que hay que
+   publicar.
+5. **Prueba el APK en emuladores** con Android 7, 11 y 16
    (`build_tools/probar_en_emulador.sh`): que instala y abre, que sin vincular
    no queda el servicio corriendo, que vinculado el servicio vuelve solo al
    reiniciar y al actualizar, que si el servicio muere con la app en segundo
@@ -236,23 +247,88 @@ también a mano desde la pestaña Actions.
    el servicio ya corriendo sin que un proceso deje afuera al otro, y que con
    la app abierta cinco minutos sin red nada se cae (informa la memoria, los
    hilos y los archivos abiertos de cada proceso al empezar y al terminar).
-   Deja capturas de pantalla y los logs como artefactos, y un resumen en el
-   log de la corrida.
+   Al final **prueba las conexiones** (ver abajo). Una app que deja de
+   responder (un cartel de "la aplicación no responde" en el log del sistema)
+   hace fallar la corrida en cualquier etapa. Deja capturas de pantalla y los
+   logs como artefactos, y un resumen en el log de la corrida.
+6. **Firma el App Bundle** con la clave de release, solo si se pidió a mano y
+   solo si todo lo anterior pasó en los tres emuladores.
 
-Los emuladores no reemplazan a un equipo de verdad: no hay impresoras, ni
-Bluetooth, ni las restricciones de batería de cada fabricante.
+### La prueba de conexiones
+
+Hasta la última etapa el emulador no tiene red y la app nunca se conecta a
+nada. En la última (`build_tools/probar_conexion_en_emulador.py`) el runner
+levanta los servidores de `build_tools/servidores_de_prueba/` (una pasarela
+Socket.IO como la de PaxaPos, un broker MQTT de verdad, una impresora de red y
+un proxy que corta el tráfico) y la app instalada se apunta a ellos por
+dirección (`10.0.2.2` es, desde el emulador, la máquina que lo corre). El
+emulador sigue sin poder resolver nombres, así que la app no puede llegar al
+PaxaPos de verdad; la prueba lo comprueba antes de abrirla.
+
+Lo que se da por bueno o por malo sale de lo que vieron los servidores (la
+pasarela, el broker y la impresora), no de lo que la app dice de sí misma:
+
+- se conecta a Socket.IO y a MQTT e imprime dos trabajos, una vez cada uno;
+- tiene tomados el candado de CPU y el de Wi-Fi, está en primer plano con su
+  notificación y el vigía está programado;
+- se cae la pasarela: lo nota, sigue imprimiendo por MQTT, y cuando vuelve se
+  reconecta sin tocar la conexión MQTT;
+- se cae el broker: lo nota, y cuando vuelve se reconecta e imprime en orden lo
+  que quedó pendiente;
+- la red deja de pasar tráfico sin cerrar nada (lo que hace un router colgado):
+  lo nota por los latidos y vuelve sola;
+- Android mata el proceso del servicio: vuelve solo, se conecta e imprime una
+  sola vez lo que se publicó mientras estaba muerto, en menos de dos minutos;
+- con la pantalla apagada, desenchufado y en reposo profundo (Doze), con el
+  permiso de batería dado: las conexiones siguen arriba sin reconectar y un
+  trabajo se imprime;
+- con el servicio detenido y sin el permiso de batería, se corre el vigía a
+  mano: o lo vuelve a iniciar o deja el aviso de que no está imprimiendo, sin
+  que nada se cierre con error. En Android 7.0 el vigía no se puede correr a
+  mano (el comando llegó en 7.1) y esa parte solo se informa.
+
+Cada corrida deja en el log una línea `MEDICIONES api=NN {...}` con lo que
+tardó cada cosa. Los plazos de la prueba (`Plazos`, en el script) salen de
+esas mediciones más un margen: si una corrida empieza a tardar bastante más,
+falla.
+
+Los emuladores no reemplazan a un equipo de verdad: no hay impresoras USB ni
+Bluetooth, la red es la del emulador y no un Wi-Fi que se va y vuelve, y no
+están las restricciones de batería de cada fabricante.
+
+### Las versiones de las bibliotecas de conexión
+
+`build_tools/versiones_de_conexion.txt` fija la versión exacta de
+python-socketio, python-engineio, websocket-client, simple-websocket, paho-mqtt
+y pika. Es un archivo de restricciones de pip que usan los `requirements*.txt`
+(los tests y los instaladores de PC) y el build de Android
+(`build_tools/p4a_pip_constraints.txt`): lo que se prueba en la CI es lo que va
+adentro del APK. El verificador lee las versiones que quedaron dentro del APK,
+las muestra y falla si alguna no es la fijada. Para actualizar una biblioteca
+se cambia en ese archivo solo, y la corrida de CI la prueba en PC y en los
+emuladores antes de que llegue a un equipo. `certifi` no se fija a propósito:
+son los certificados raíz y tienen que ser los últimos.
+
+Además de Python 3.11, `tests.yml` corre la suite en Python 3.14, que es el que
+lleva el APK, sin Kivy (los tests de pantalla se saltean:
+`tests/soporte_sin_kivy.py`) y con las pruebas contra servidores de verdad.
 
 ## Cómo sacar el App Bundle para subir a Play
 
 1. Actions → **Android (variante Google Play)** → *Run workflow*, con
    **"Firmar el App Bundle"** tildado.
-2. Cuando termina, bajar el artefacto `fiscalberry-play-aab-firmado`.
-3. Subir el `.aab` en Play Console (primero a prueba interna o cerrada).
+2. Esperar a que termine entera: el job **Firmar el App Bundle** corre al
+   final, después de los tres emuladores. Si alguno falla no se firma nada y
+   no queda ningún App Bundle firmado para bajar.
+3. Bajar el artefacto `fiscalberry-play-aab-firmado`.
+4. Subir el `.aab` en Play Console (primero a prueba interna o cerrada).
 
 Para firmar hacen falta los secrets `ANDROID_KEYSTORE_BASE64` y
 `ANDROID_KEYSTORE_PASSWORD` (los mismos del APK de GitHub Releases; el alias
-de la clave es `fiscalberry`). Sin tildar la firma el workflow igual compila y
-controla todo, pero el `.aab` que deja no se puede subir.
+de la clave es `fiscalberry`). El App Bundle se compila siempre sin firmar
+(artefacto `fiscalberry-play-aab-sin-firmar`, que no se puede subir) y lo que
+se firma es ese mismo archivo, ya controlado, con
+`build_tools/firmar_app_bundle.sh`.
 
 ## El número de versión
 
