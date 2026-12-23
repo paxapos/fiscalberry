@@ -164,12 +164,38 @@ def manifest_de_bundle(xml, atributos=None):
     return _nodo_proto(ET.fromstring(xml), atributos)
 
 
-def paquete_python(modulos):
-    """libpybundle.so: el tar.gz con el código Python y sus módulos nativos."""
+VERSIONES_DE_CONEXION = os.path.join(RAIZ, "build_tools", "versiones_de_conexion.txt")
+
+
+def versiones_fijadas():
+    """{biblioteca: versión} de build_tools/versiones_de_conexion.txt."""
+    fijadas = {}
+    with open(VERSIONES_DE_CONEXION, encoding="utf-8") as archivo:
+        for linea in archivo:
+            linea = linea.split("#")[0].strip()
+            if linea:
+                nombre, version = linea.split("==")
+                fijadas[nombre] = version
+    return fijadas
+
+
+def bibliotecas_instaladas(versiones):
+    """Lo que deja pip en site-packages por cada biblioteca instalada."""
+    return {"_python_bundle/site-packages/%s-%s.dist-info/METADATA"
+            % (nombre.replace("-", "_"), version): b"Metadata-Version: 2.4\n"
+            for nombre, version in versiones.items()}
+
+
+def paquete_python(modulos, versiones=None):
+    """libpybundle.so: el tar.gz con el código Python y sus módulos nativos.
+
+    `versiones`: {biblioteca: versión} instaladas; por omisión, las fijadas."""
     destino = io.BytesIO()
     with tarfile.open(fileobj=destino, mode="w:gz") as tar:
         archivos = {"_python_bundle/stdlib.zip": b"PK\x05\x06" + b"\0" * 18,
                     "_python_bundle/site-packages/kivy/__init__.pyc": b"\0" * 16}
+        archivos.update(bibliotecas_instaladas(
+            versiones_fijadas() if versiones is None else versiones))
         archivos.update(modulos)
         for nombre, datos in archivos.items():
             miembro = tarfile.TarInfo(nombre)
@@ -204,8 +230,9 @@ def armar_paquete(ruta, libs, prefijo="lib", clases=True, reglas_de_copia=True,
     return str(ruta)
 
 
-def libs_de_una_app(alineacion_64=16384, modulos=None):
-    """`modulos`: {arquitectura: {ruta dentro del paquete de Python: binario}}."""
+def libs_de_una_app(alineacion_64=16384, modulos=None, versiones=None):
+    """`modulos`: {arquitectura: {ruta dentro del paquete de Python: binario}}.
+    `versiones`: las bibliotecas instaladas en el paquete de Python."""
     libs = {}
     for abi, bits, maquina, alineacion in (("arm64-v8a", 64, ARM64, alineacion_64),
                                            ("armeabi-v7a", 32, ARM, 4096),
@@ -218,7 +245,7 @@ def libs_de_una_app(alineacion_64=16384, modulos=None):
         libs[abi] = {
             "libpython3.14.so": elf([alineacion, alineacion], bits, maquina),
             "libSDL2.so": elf([alineacion], bits, maquina),
-            "libpybundle.so": paquete_python(del_paquete),
+            "libpybundle.so": paquete_python(del_paquete, versiones),
         }
     return libs
 
@@ -643,3 +670,100 @@ def test_un_apagado_que_solo_viene_compilado_tambien_se_ve(verificador):
 
     assert len(problemas) == 1
     assert "BootReceiver" in problemas[0] and "android:enabled" in problemas[0]
+
+
+# ---------------------------------------------------------------------------
+# Las bibliotecas de conexión: una sola versión para los tests, la PC y el APK
+# ---------------------------------------------------------------------------
+
+DE_CONEXION = ("python-socketio", "python-engineio", "websocket-client",
+               "simple-websocket", "paho-mqtt", "pika")
+
+
+def test_las_bibliotecas_de_conexion_tienen_la_version_fijada():
+    fijadas = versiones_fijadas()
+    assert sorted(fijadas) == sorted(DE_CONEXION)
+    # Los certificados raíz tienen que poder actualizarse solos.
+    assert "certifi" not in fijadas
+
+
+@pytest.mark.parametrize("requisitos", [
+    "requirements.txt", "requirements.cli.txt", "requirements.kivy.txt"])
+def test_lo_que_se_instala_en_la_pc_usa_las_versiones_fijadas(requisitos):
+    with open(os.path.join(RAIZ, requisitos), encoding="utf-8") as archivo:
+        lineas = [linea.strip() for linea in archivo]
+    assert "-c build_tools/versiones_de_conexion.txt" in lineas
+
+
+def test_el_build_de_android_usa_las_versiones_fijadas():
+    ruta = os.path.join(RAIZ, "build_tools", "p4a_pip_constraints.txt")
+    with open(ruta, encoding="utf-8") as archivo:
+        lineas = [linea.strip() for linea in archivo]
+    # Relativo al propio archivo: así lo resuelve pip.
+    assert "-c versiones_de_conexion.txt" in lineas
+
+
+def test_setup_py_no_toma_las_opciones_de_pip_por_dependencias():
+    """setup.py arma install_requires con las líneas de requirements.txt: una
+    opción de pip ("-c ...") ahí adentro hace fallar la instalación."""
+    import ast
+
+    with open(os.path.join(RAIZ, "setup.py"), encoding="utf-8") as archivo:
+        arbol = ast.parse(archivo.read())
+    funcion = next(nodo for nodo in arbol.body
+                   if isinstance(nodo, ast.FunctionDef) and nodo.name == "load_requirements")
+    espacio = {}
+    exec(compile(ast.Module(body=[funcion], type_ignores=[]), "setup.py", "exec"), espacio)
+    requisitos = espacio["load_requirements"](os.path.join(RAIZ, "requirements.txt"))
+    assert requisitos
+    assert not [linea for linea in requisitos if linea.startswith("-")]
+
+
+def test_el_informe_dice_las_versiones_de_conexion_que_van_en_el_paquete(verificador, tmp_path):
+    ruta = armar_paquete(tmp_path / "app.aab", libs_de_una_app(), prefijo="base/lib")
+    problemas, informe = verificador.verificar(
+        ruta, arquitecturas=("arm64-v8a", "armeabi-v7a", "x86_64"))
+    assert problemas == []
+    fijadas = versiones_fijadas()
+    linea = next(linea for linea in informe if "python-socketio" in linea)
+    for nombre in DE_CONEXION:
+        assert "%s %s" % (nombre, fijadas[nombre]) in linea
+
+
+def test_una_biblioteca_de_conexion_en_otra_version_no_pasa(verificador, tmp_path):
+    """El caché del build puede traer un paquete de Python armado antes de
+    cambiar la versión fijada: lo que vale es lo que quedó adentro del APK."""
+    versiones = dict(versiones_fijadas(), **{"paho-mqtt": "1.6.1"})
+    ruta = armar_paquete(tmp_path / "app.apk",
+                         libs_de_una_app(versiones=versiones), prefijo="base/lib")
+    problemas, _ = verificador.verificar(
+        ruta, arquitecturas=("arm64-v8a", "armeabi-v7a", "x86_64"))
+    assert len(problemas) == 3      # una por arquitectura
+    for problema in problemas:
+        assert "paho-mqtt" in problema and "1.6.1" in problema
+        assert versiones_fijadas()["paho-mqtt"] in problema
+
+
+def test_si_falta_una_biblioteca_de_conexion_no_pasa(verificador, tmp_path):
+    versiones = versiones_fijadas()
+    del versiones["websocket-client"]
+    ruta = armar_paquete(tmp_path / "app.aab",
+                         libs_de_una_app(versiones=versiones), prefijo="base/lib")
+    problemas, _ = verificador.verificar(
+        ruta, arquitecturas=("arm64-v8a", "armeabi-v7a", "x86_64"))
+    assert len(problemas) == 3
+    assert all("websocket-client" in problema and "no está" in problema
+               for problema in problemas)
+
+
+def test_el_nombre_de_la_biblioteca_se_compara_como_lo_hace_pip(verificador):
+    """pip escribe la carpeta con guiones bajos y a veces con mayúsculas."""
+    paquete = paquete_python({}, versiones={})
+    assert verificador.versiones_del_paquete_python(paquete) == {}
+    paquete = paquete_python({
+        "_python_bundle/site-packages/Paho_MQTT-2.2.0.dist-info/METADATA": b"",
+        "_python_bundle/site-packages/setuptools/_vendor/tomli-2.4.0.dist-info/METADATA": b"",
+    }, versiones={})
+    # Lo que otra biblioteca trae adentro para sí misma no es lo instalado.
+    assert verificador.versiones_del_paquete_python(paquete) == {"paho-mqtt": "2.2.0"}
+

@@ -4,7 +4,7 @@ from setuptools import setup, find_packages
 def load_requirements(filename):
     with open(filename, "r") as req_file:
         return [line.strip() for line in req_file
-                if line.strip() and not line.startswith("#")]
+                if line.strip() and not line.startswith(("#", "-"))]
 
 
 setup(

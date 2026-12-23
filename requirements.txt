@@ -2,6 +2,10 @@
 # Última actualización: 2025-07-19
 # Usa las últimas versiones estables de todas las dependencias
 
+# Las versiones de Socket.IO, MQTT y AMQP están fijadas en un solo archivo,
+# el mismo que usa el build de Android.
+-c build_tools/versiones_de_conexion.txt
+
 # Core dependencies
 python-escpos[all]>=3.0
 python-socketio[client]

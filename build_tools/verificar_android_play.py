@@ -20,6 +20,9 @@ perfecto y recién falla al subirlo a Play Console (o peor, en el equipo).
   - lo mismo para los módulos compilados que van DENTRO del paquete de Python
     (libpybundle.so es un tar.gz): Play no los mira, pero Android los carga
     igual y en un equipo con páginas de 16 KB uno mal alineado cierra la app
+  - las bibliotecas de conexión (Socket.IO, MQTT, AMQP) en la versión fijada en
+    build_tools/versiones_de_conexion.txt: las que quedaron ADENTRO del paquete
+    de Python, que con el caché del build pueden no ser las que se pidieron
   - las clases Java propias (BootReceiver, FiscalberryService, Vigia...) en el dex
   - el recurso con las reglas para que los datos no se copien a otro equipo
 
@@ -35,6 +38,7 @@ import argparse
 import importlib.util
 import io
 import os
+import re
 import struct
 import sys
 import tarfile
@@ -60,6 +64,8 @@ MANIFEST_DEL_BUNDLE = "base/manifest/AndroidManifest.xml"
 MAQUINAS = {"arm64-v8a": 183, "armeabi-v7a": 40, "x86_64": 62, "x86": 3}
 
 PT_LOAD = 1
+VERSIONES_DE_CONEXION = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "versiones_de_conexion.txt")
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +161,62 @@ def revisar_paquete_python(datos, abi):
                 "%s: el módulo de Python %s está alineado a %d bytes: en un equipo "
                 "con páginas de 16 KB no carga" % (abi, nombre, alineacion))
     return problemas, de_pc, de_android
+
+
+def _nombre_de_pip(nombre):
+    """El nombre de una biblioteca como lo compara pip (PEP 503)."""
+    return re.sub(r"[-_.]+", "-", nombre).lower()
+
+
+def versiones_fijadas(ruta=VERSIONES_DE_CONEXION):
+    """{biblioteca: versión} de build_tools/versiones_de_conexion.txt."""
+    fijadas = {}
+    with open(ruta, encoding="utf-8") as archivo:
+        for linea in archivo:
+            linea = linea.split("#")[0].strip()
+            if not linea:
+                continue
+            nombre, _, version = linea.partition("==")
+            fijadas[_nombre_de_pip(nombre)] = version.strip()
+    return fijadas
+
+
+def versiones_del_paquete_python(datos):
+    """{biblioteca: versión} de lo que pip instaló en el paquete de Python:
+    una carpeta `<nombre>-<versión>.dist-info` por biblioteca, directo en
+    site-packages. None si no se puede leer."""
+    versiones = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(datos), mode="r:gz") as tar:
+            for nombre in tar.getnames():
+                partes = nombre.split("/")
+                if "site-packages" not in partes:
+                    continue
+                resto = partes[partes.index("site-packages") + 1:]
+                if not resto or not resto[0].endswith(".dist-info"):
+                    continue
+                biblioteca, _, version = resto[0][:-len(".dist-info")].rpartition("-")
+                if biblioteca:
+                    versiones[_nombre_de_pip(biblioteca)] = version
+    except (tarfile.TarError, OSError, EOFError, zlib.error):
+        return None
+    return versiones
+
+
+def problemas_de_versiones(instaladas, fijadas, abi):
+    problemas = []
+    for nombre, version in sorted(fijadas.items()):
+        if nombre not in instaladas:
+            problemas.append(
+                "%s: %s no está en el paquete de Python (se esperaba la versión %s)"
+                % (abi, nombre, version))
+        elif instaladas[nombre] != version:
+            problemas.append(
+                "%s: %s quedó en la versión %s y la fijada en %s es %s (si se "
+                "cambió a propósito, el caché del build trae un paquete viejo)"
+                % (abi, nombre, instaladas[nombre],
+                   os.path.basename(VERSIONES_DE_CONEXION), version))
+    return problemas
 
 
 def _es_libreria_de_la_app(nombre):
@@ -400,6 +462,8 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
     """Devuelve (problemas, líneas de informe)."""
     informe = []
     paquetes_python = {}    # arquitectura: (binarios de PC, módulos de Android)
+    fijadas = versiones_fijadas()
+    de_conexion = {}        # arquitectura: {biblioteca: versión}
     with zipfile.ZipFile(ruta) as z:
         es_bundle = any(n.startswith("base/") for n in z.namelist())
         librerias = librerias_nativas(z)
@@ -412,6 +476,10 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
                 del_paquete, de_pc, de_android = revisar_paquete_python(z.read(nombre), abi)
                 problemas += del_paquete
                 paquetes_python[abi] = (de_pc, de_android)
+                instaladas = versiones_del_paquete_python(z.read(nombre))
+                if instaladas is not None:
+                    problemas += problemas_de_versiones(instaladas, fijadas, abi)
+                    de_conexion[abi] = {b: instaladas[b] for b in fijadas if b in instaladas}
 
         xml = None
         if es_bundle:
@@ -443,6 +511,14 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
                 "%-12s aviso: %d binario/s compilados para PC dentro del paquete de "
                 "Python (en Android no cargan): %s%s"
                 % (abi, len(de_pc), ", ".join(de_pc[:6]), " ..." if len(de_pc) > 6 else ""))
+    # Una línea si todas las arquitecturas llevan lo mismo (lo normal).
+    distintas = {tuple(sorted(v.items())) for v in de_conexion.values()}
+    for abi in sorted(de_conexion):
+        informe.append("%-12s conexión: %s" % (
+            abi if len(distintas) > 1 else "todas",
+            " · ".join("%s %s" % par for par in sorted(de_conexion[abi].items()))))
+        if len(distintas) == 1:
+            break
     return problemas, informe
 
 
