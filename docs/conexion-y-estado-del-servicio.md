@@ -345,6 +345,16 @@ cambió, llama a los listeners; la pantalla lo llama en cada sondeo. Todas las
 escrituras, incluida `delete_section`, van a un temporal que después reemplaza
 al archivo, así el otro proceso nunca lee uno a medio escribir.
 
+Escribir es leer el archivo, cambiarlo y volver a guardarlo, y eso lo hace uno
+solo por vez: entre hilos con un lock y entre procesos con un candado del
+sistema (`flock`) sobre `config.ini.lock`, que se suelta solo si el proceso
+muere. Así lo que escribe un proceso mientras el otro está guardando no se
+pierde. El turno se espera hasta 3 s (`PLAZO_DEL_TURNO_SECONDS`); si el otro
+proceso no lo suelta se escribe igual y queda un aviso en el log. Esperar el
+turno no frena a los que leen, y a los listeners se los llama después de
+soltarlo. No hay archivo de respaldo (`config.ini.bak`): si una escritura
+falla, queda el archivo anterior entero.
+
 ## Certificados
 
 En Android, Python no trae los certificados raíz del sistema: no existen ni el
