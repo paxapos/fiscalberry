@@ -218,6 +218,39 @@ def test_cada_controlador_nuevo_publica_la_salud(bucle):
     assert bucle.proveedores == [("salud", bucle.salud.leer)] * 2
 
 
+def test_avisa_cada_vez_que_los_servicios_terminan(bucle):
+    """Quien mantiene la notificación tiene que saber que ya hubo un intento,
+    aunque no haya llegado a publicar nada."""
+    bucle.libreto = ["no arma", "error", "reinicio"]
+    avisos = []
+
+    try:
+        service.mantener_servicios(bucle.config, bucle.salud,
+                                   al_terminar=lambda: avisos.append(len(bucle.pasos)))
+    except _Corte:
+        pass
+
+    assert len(avisos) == 3
+    assert avisos[0] == bucle.pasos.index("espera"), "antes de la espera, no después"
+
+
+def test_el_servicio_le_avisa_al_seguimiento_cuando_los_servicios_terminan(monkeypatch):
+    recibido = {}
+    monkeypatch.setattr(service, "Configberry", lambda: _Config())
+    monkeypatch.setattr(service, "crear_notificacion", lambda api: None)
+    monkeypatch.setattr(service.salud, "leer_salud", lambda: {})
+    monkeypatch.setattr(service, "retener_cpu", lambda: None)
+    monkeypatch.setattr(service, "retener_wifi", lambda: None)
+    monkeypatch.setattr(service, "detener_servicio", lambda: None)
+    monkeypatch.setattr(service, "service_controller", None)
+    monkeypatch.setattr(service, "mantener_servicios",
+                        lambda config, salud, al_terminar: recibido.update(aviso=al_terminar))
+
+    service.run_service_logic()
+
+    assert recibido["aviso"].__func__ is service.Seguimiento.los_servicios_terminaron
+
+
 def test_el_mismo_error_repetido_no_llena_el_log(bucle, caplog):
     bucle.libreto = ["error"] * 25
     caplog.set_level(logging.ERROR, logger="AndroidService")

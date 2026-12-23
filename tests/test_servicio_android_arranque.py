@@ -40,6 +40,9 @@ class _Seguimiento:
     def detener(self):
         self._pasos.append("fin del seguimiento")
 
+    def los_servicios_terminaron(self):
+        pass
+
 
 @pytest.fixture
 def servicio(monkeypatch):

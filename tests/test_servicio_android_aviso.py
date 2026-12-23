@@ -47,7 +47,7 @@ def _estado(**cambios):
 
 
 def test_con_mqtt_conectado_esta_listo_para_imprimir():
-    assert service.aviso_para(_estado(), []) == ("Listo para imprimir", "")
+    assert service.aviso_para(_estado(), [], 0) == ("Listo para imprimir", "")
 
 
 def test_listo_aunque_socketio_este_reconectando():
@@ -55,21 +55,21 @@ def test_listo_aunque_socketio_este_reconectando():
     estado = _estado(sio_connected=False, fase="reintentando",
                      sio={"conectado": False, "ultimo_error": "timeout"})
 
-    assert service.aviso_para(estado, [])[0] == "Listo para imprimir"
+    assert service.aviso_para(estado, [], 0)[0] == "Listo para imprimir"
 
 
 def test_sin_mqtt_y_con_un_error_esta_sin_conexion():
     estado = _estado(mqtt_connected=False,
                      mqtt={"estado": "esperando", "ultimo_error": "sin ruta al broker"})
 
-    assert service.aviso_para(estado, []) == ("Sin conexión, reintentando…", "")
+    assert service.aviso_para(estado, [], 0) == ("Sin conexión, reintentando…", "")
 
 
 def test_sin_red_esta_sin_conexion():
     estado = _estado(sio_connected=False, mqtt_connected=False, red=False,
                      sio={"conectado": False, "ultimo_error": None}, mqtt=None)
 
-    assert service.aviso_para(estado, [])[0] == "Sin conexión, reintentando…"
+    assert service.aviso_para(estado, [], 0)[0] == "Sin conexión, reintentando…"
 
 
 def test_en_el_primer_intento_todavia_esta_conectando():
@@ -78,11 +78,52 @@ def test_en_el_primer_intento_todavia_esta_conectando():
                      sio={"conectado": False, "ultimo_error": None},
                      mqtt={"estado": "detenido", "ultimo_error": None})
 
-    assert service.aviso_para(estado, []) == ("Conectando…", "")
+    assert service.aviso_para(estado, [], 0) == ("Conectando…", "")
+
+
+def test_suscripto_pero_sin_lo_que_falta_para_recibir_no_esta_listo():
+    """El broker confirmó la suscripción pero la cola todavía no tiene su
+    binding: no llega ningún ticket. El servicio lo dice en el error de MQTT."""
+    estado = _estado(mqtt={"estado": "conectado",
+                           "ultimo_error": "falta el binding AMQP: 403 access refused"})
+
+    assert service.aviso_para(estado, [], 0) == ("Sin conexión, reintentando…", "")
+
+
+def test_esperando_el_proximo_intento_ya_no_es_el_primero():
+    """Socket.IO se cortó sin dejar un texto de error: igual ya falló."""
+    estado = _estado(fase="reintentando", sio_connected=False, mqtt_connected=False,
+                     sio={"conectado": False, "ultimo_error": None, "proximo_intento_en": 27.3},
+                     mqtt={"estado": "detenido", "ultimo_error": None})
+
+    assert service.aviso_para(estado, [], 0)[0] == "Sin conexión, reintentando…"
+
+
+def test_mqtt_esperando_su_proximo_intento_esta_sin_conexion():
+    estado = _estado(mqtt_connected=False,
+                     mqtt={"estado": "esperando", "ultimo_error": None,
+                           "proximo_intento_en": 12.0})
+
+    assert service.aviso_para(estado, [], 0)[0] == "Sin conexión, reintentando…"
+
+
+def test_conectando_tiene_plazo():
+    """Con el servidor conectado y sin que mande los datos del broker no hay
+    ningún error que mostrar, y el servicio recicla la conexión cada tanto:
+    "Conectando…" quedaba durante horas."""
+    estado = _estado(mqtt_connected=False,
+                     mqtt={"estado": "detenido", "ultimo_error": None})
+
+    assert service.aviso_para(estado, [], 59)[0] == "Conectando…"
+    assert service.aviso_para(estado, [], 60)[0] == "Sin conexión, reintentando…"
+
+
+def test_el_plazo_no_le_saca_el_listo_a_quien_esta_recibiendo():
+    assert service.aviso_para(_estado(), [], 3600)[0] == "Listo para imprimir"
 
 
 def test_con_los_servicios_detenidos_entre_dos_intentos_esta_sin_conexion():
-    assert service.aviso_para(None, []) == ("Sin conexión, reintentando…", "")
+    assert service.aviso_para(None, [], 0) == ("Sin conexión, reintentando…", "")
 
 
 def test_una_impresora_con_problemas_va_antes_que_todo():
@@ -90,7 +131,7 @@ def test_una_impresora_con_problemas_va_antes_que_todo():
     estado = _estado(printer_problems=[{"impresora": "cocina", "titulo": "No responde",
                                         "mensaje": "Revisá que esté prendida."}])
 
-    titulo, texto = service.aviso_para(estado, ["bateria"])
+    titulo, texto = service.aviso_para(estado, ["bateria"], 0)
 
     assert titulo == "No está imprimiendo"
     assert "cocina" in texto
@@ -99,9 +140,9 @@ def test_una_impresora_con_problemas_va_antes_que_todo():
 @pytest.mark.parametrize("estado", [_estado(), None,
                                     _estado(mqtt_connected=False, red=False)])
 def test_si_falta_un_permiso_el_texto_invita_a_abrir_la_app(estado):
-    titulo_sin, _ = service.aviso_para(estado, [])
+    titulo_sin, _ = service.aviso_para(estado, [], 0)
 
-    titulo, texto = service.aviso_para(estado, ["bateria", "notificaciones"])
+    titulo, texto = service.aviso_para(estado, ["bateria", "notificaciones"], 0)
 
     assert titulo == titulo_sin, "el estado de la conexión se sigue viendo"
     assert texto == "Falta un permiso: tocá para abrir"
@@ -419,6 +460,49 @@ def test_mientras_arranca_deja_el_iniciando_que_puso_el_java(seguimiento):
     seguimiento.seguimiento.dar_una_vuelta()
 
     assert seguimiento.notificacion.mostradas == []
+
+
+def test_si_los_servicios_no_llegan_a_arrancar_no_queda_en_iniciando(seguimiento):
+    """Sin la dirección del servidor en el config, o con otro Fiscalberry
+    corriendo, los servicios fallan antes de publicar nada: la notificación
+    decía "Iniciando…" para siempre."""
+    seguimiento.estado = None
+    seguimiento.seguimiento.dar_una_vuelta()
+    assert seguimiento.notificacion.mostradas == []
+
+    seguimiento.seguimiento.los_servicios_terminaron()
+    seguimiento.seguimiento.dar_una_vuelta()
+
+    assert seguimiento.notificacion.mostradas == [("Sin conexión, reintentando…", "")]
+
+
+def test_conectando_dura_un_minuto_desde_que_arranco(seguimiento):
+    seguimiento.estado = _estado(mqtt_connected=False,
+                                 mqtt={"estado": "detenido", "ultimo_error": None})
+
+    seguimiento.ahora += 55
+    seguimiento.seguimiento.dar_una_vuelta()
+    seguimiento.ahora += 5
+    seguimiento.seguimiento.dar_una_vuelta()
+
+    assert [titulo for titulo, _ in seguimiento.notificacion.mostradas] == [
+        "Conectando…", "Sin conexión, reintentando…"]
+
+
+def test_el_minuto_se_cuenta_desde_la_ultima_vez_que_estuvo_recibiendo(seguimiento):
+    """Una hora andando y el servidor pide reiniciar los servicios: mientras
+    vuelven a conectar, sin ningún error, no es para alarmar a nadie."""
+    seguimiento.ahora += 3600
+    seguimiento.estado = _estado()
+    seguimiento.seguimiento.dar_una_vuelta()
+
+    seguimiento.estado = _estado(fase="conectando", sio_connected=False, mqtt_connected=False,
+                                 sio={"conectado": False, "ultimo_error": None},
+                                 mqtt={"estado": "detenido", "ultimo_error": None})
+    seguimiento.ahora += 5
+    seguimiento.seguimiento.dar_una_vuelta()
+
+    assert seguimiento.notificacion.mostradas[-1] == ("Conectando…", "")
 
 
 def test_un_estado_del_proceso_anterior_no_cuenta(seguimiento):

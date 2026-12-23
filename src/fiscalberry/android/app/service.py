@@ -189,6 +189,11 @@ _MOTIVOS_DE_SALIDA = {
     16: "se actualizó la app",
 }
 
+# Cuánto puede decir "Conectando…" la notificación sin que haya fallado nada.
+# Conectar lleva segundos; pasado esto, algo no anda aunque nadie haya
+# informado un error (el servidor no mandó los datos del broker, por ejemplo).
+PLAZO_PARA_CONECTAR_SEGUNDOS = 60
+
 # Una corrida de los servicios que duró esto no terminó por un problema de
 # arranque: si después falla, la espera vuelve a empezar de abajo.
 CORRIDA_ESTABLE_SEGUNDOS = 60
@@ -407,10 +412,23 @@ class SaludDelServicio:
 
 # --- notificación -----------------------------------------------------------------
 
-def aviso_para(estado, problemas_de_salud):
+def recibe_tickets(estado):
+    """
+    Si con este estado le llegan tickets al equipo. Llegan por MQTT, y no
+    alcanza con que esté conectado: suscripto pero sin algo que le falte para
+    recibir (lo dice su `ultimo_error`) no llega ninguno.
+    """
+    if not estado or not estado.get("mqtt_connected"):
+        return False
+    return not (estado.get("mqtt") or {}).get("ultimo_error")
+
+
+def aviso_para(estado, problemas_de_salud, segundos_sin_recibir):
     """
     (título, texto) de la notificación para el estado que publicó el servicio
     (None: los servicios están detenidos, entre un intento y el siguiente).
+    `segundos_sin_recibir`: hace cuánto que el equipo no está en condiciones
+    de recibir tickets.
     """
     texto = FALTA_PERMISO if problemas_de_salud else ""
     if not estado:
@@ -420,15 +438,18 @@ def aviso_para(estado, problemas_de_salud):
                                       estado.get("pending_jobs") or 0)
     if impresora:
         return NO_IMPRIME, impresora[0]
-    # Los tickets llegan por MQTT.
-    if estado.get("mqtt_connected"):
+    if recibe_tickets(estado):
         return LISTO, texto
 
     sio = estado.get("sio") or {}
     mqtt = estado.get("mqtt") or {}
-    if sio.get("ultimo_error") or mqtt.get("ultimo_error") or estado.get("red") is False:
+    ya_fallo = (sio.get("ultimo_error") or mqtt.get("ultimo_error")
+                or estado.get("red") is False
+                # Esperando el próximo intento: el anterior no anduvo, haya
+                # dejado o no un texto de error.
+                or estado.get("fase") == "reintentando" or mqtt.get("estado") == "esperando")
+    if ya_fallo or segundos_sin_recibir >= PLAZO_PARA_CONECTAR_SEGUNDOS:
         return SIN_CONEXION, texto
-    # Todavía no falló nada: está en el primer intento.
     return CONECTANDO, texto
 
 
@@ -532,7 +553,8 @@ class Seguimiento:
         self._al_desvincular = al_desvincular
         self._leer_estado = leer_estado
         self._reloj = reloj
-        self._hubo_estado = False
+        self._arrancando = True
+        self._recibia = reloj()
         self._ultima_revision = reloj()
         self._parar = threading.Event()
         self._hilo = None
@@ -565,11 +587,23 @@ class Seguimiento:
         if estado is not None and estado.get("pid") != os.getpid():
             # Lo dejó el proceso anterior del servicio: no habla de este.
             estado = None
-        if estado is None and not self._hubo_estado:
-            # Todavía arrancando: queda el "Iniciando…" que puso el Java.
+        if estado is None and self._arrancando:
+            # Queda el "Iniciando…" que puso el Java.
             return
-        self._hubo_estado = True
-        self._notificacion.mostrar(*aviso_para(estado, salud.problemas(self._salud.ultima)))
+        self._arrancando = False
+        ahora = self._reloj()
+        if recibe_tickets(estado):
+            self._recibia = ahora
+        self._notificacion.mostrar(*aviso_para(estado, salud.problemas(self._salud.ultima),
+                                               ahora - self._recibia))
+
+    def los_servicios_terminaron(self):
+        """
+        Lo avisa el bucle del servicio cada vez que los servicios terminan. Si
+        fallan antes de publicar su primer estado, sin esto la notificación
+        seguiría diciendo "Iniciando…" mientras el bucle reintenta para siempre.
+        """
+        self._arrancando = False
 
     def _revisar_vinculacion(self):
         ahora = self._reloj()
@@ -617,11 +651,12 @@ def _detener_servicios():
     return pedido
 
 
-def mantener_servicios(configberry, salud_del_servicio):
+def mantener_servicios(configberry, salud_del_servicio, al_terminar=lambda: None):
     """
     Corre los servicios mientras el equipo siga vinculado; vuelve recién
     cuando se desvinculó. No hay error que lo haga salir: un servicio que
     termina deja la notificación a la vista y nada imprimiendo detrás.
+    `al_terminar()` se llama cada vez que los servicios terminan, por lo que sea.
 
     - Si los servicios terminan porque pidieron reiniciarlos, arrancan de
       nuevo enseguida.
@@ -647,6 +682,7 @@ def mantener_servicios(configberry, salud_del_servicio):
             error = e
         finally:
             reinicio_pedido = _detener_servicios()
+        al_terminar()
 
         if reinicio_pedido:
             logger.info("Servicios detenidos a pedido: arrancan de nuevo.")
@@ -696,7 +732,8 @@ def run_service_logic():
             seguimiento.iniciar()
 
             logger.info("Comercio adoptado. Iniciando servicios...")
-            mantener_servicios(configberry, salud_del_servicio)
+            mantener_servicios(configberry, salud_del_servicio,
+                               seguimiento.los_servicios_terminaron)
 
         # Nunca se vinculó, o lo desvincularon: no hay nada que imprimir.
         # Quedarse sería una notificación fija y la CPU y el WiFi retenidos en
