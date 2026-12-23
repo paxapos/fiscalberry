@@ -107,7 +107,7 @@ class PrinterErrorDetector:
             for pattern in patterns:
                 if re.search(pattern, msg_lower, re.IGNORECASE):
                     description = cls._get_user_friendly_description(error_type)
-                    logger.info(f"Error detectado: {error_type} - {description}")
+                    logger.debug(f"Error detectado: {error_type} - {description}")
                     return error_type, description
         
         # Analizar tipo de excepción si está disponible

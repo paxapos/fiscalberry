@@ -606,3 +606,44 @@ def test_el_mismo_error_de_una_impresora_se_anota_una_vez_y_despues_cada_tanto(m
         reloj["ahora"] += CH.INTERVALO_ERROR_REPETIDO + 1
         intentar()
         assert len([r for r in caplog.records if "no-existe" in r.getMessage()]) == 2
+
+
+def test_una_impresora_caida_no_deja_una_linea_de_log_por_intento(monkeypatch, caplog):
+    """Con la impresora apagada el spooler prueba cada 30 s, por horas: después
+    del primer intento no puede quedar nada de INFO para arriba."""
+    import fiscalberry.common.printer_error_detector as detector
+    from fiscalberry.common.printer_health import PrinterHealth
+
+    salud = PrinterHealth(publicar=lambda **kw: None)
+    monkeypatch.setattr(CH, "get_printer_health", lambda: salud)
+    monkeypatch.setattr(CH, "_errores_anotados", {})
+    monkeypatch.setattr(detector, "publish_error", lambda **kw: None)
+    monkeypatch.setattr(CH.configberry, "get_config_for_printer",
+                        lambda nombre: {"driver": "Network", "host": "127.0.0.1", "port": "1"})
+
+    def intentar():
+        with pytest.raises(Exception):
+            CH._spooler_print_fn({"printerName": "cocina", "jobId": "j1", "printTexto": "hola"})
+
+    with caplog.at_level(logging.INFO):
+        intentar()
+        assert [r for r in caplog.records if r.levelno >= logging.ERROR], "la primera vez se dice"
+        caplog.clear()
+        for _ in range(3):
+            intentar()
+
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO] == []
+
+
+def test_el_log_del_cajon_no_lleva_el_contenido_del_ticket(caplog):
+    """Una venta en efectivo abre el cajón: su ticket entero (ítems, importes,
+    datos del cliente) quedaba en el log."""
+    from fiscalberry.common.EscPComandos import EscPComandos
+
+    comandos = EscPComandos(CH.printer.Dummy())
+    with caplog.at_level(logging.DEBUG):
+        comandos.run({"printTexto": "Cliente: Juan Perez, DNI 30111222", "openDrawer": True})
+
+    texto = "\n".join(r.getMessage() for r in caplog.records)
+    assert "[CAJON]" in texto and "printTexto" in texto
+    assert "Juan Perez" not in texto

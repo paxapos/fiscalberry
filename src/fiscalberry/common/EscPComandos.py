@@ -320,8 +320,10 @@ class EscPComandos():
                         params = jsonTicket[action]
 
                         if action == "openDrawer":
-                            # LOG 1: JSON completo que llega a fiscalberry
-                            logger.info("[CAJON] JSON recibido en fiscalberry: %s" % jsonTicket)
+                            # LOG 1: llegó un ticket que abre el cajón. Solo sus
+                            # acciones: el contenido son datos de la venta.
+                            logger.info("[CAJON] ticket con openDrawer recibido (acciones: %s)"
+                                        % ", ".join(str(k) for k in jsonTicket))
 
                         try:
                             if isinstance(params, list):
