@@ -1,16 +1,18 @@
-ScreenManager:
-    LoginScreen:
-        name: "login"
-    MainScreen:
-        name: "main"
-    LogScreen: # Add LogScreen here
-        name: "logs" # Give it a name for navigation
+# NOTA: el ScreenManager y sus pantallas se crean en FiscalberryApp.build()
+# (incluyendo AdoptScreen). No declarar acá un root ScreenManager o las
+# pantallas se instancian dos veces.
 
 <AdoptScreen>:
-    BoxLayout:
-        orientation: 'vertical'
-        padding: dp(20)
-        spacing: dp(20)
+    # Teléfono: todo en una columna. Tablet: el botón y el QR lado a lado.
+    # Con dos columnas, en un teléfono de 360 dp el texto del botón no entra en
+    # media pantalla y los títulos terminaban unos encima de otros.
+    angosta: self.width < dp(600)
+
+    # Deslizable: en un teléfono chico (o con un aviso largo) no entra todo, y
+    # lo que no entra tiene que seguir siendo alcanzable.
+    ScrollView:
+        do_scroll_x: False
+        bar_width: dp(4)
         canvas.before:
             Color:
                 rgba: 0.95, 0.95, 1, 1  # Fondo celeste claro
@@ -18,181 +20,213 @@ ScreenManager:
                 pos: self.pos
                 size: self.size
 
-        # Logo y título
         BoxLayout:
             orientation: 'vertical'
             size_hint_y: None
-            height: dp(120)
-            spacing: dp(10)
-            
-            
-            # Logo (string vacío - no se mostrará)
-            Image:
-                source: app.logo_image
-                size_hint_y: None
-                height: dp(60)
-                allow_stretch: True
-                keep_ratio: True
-                
-            Label:
-                text: "Vincula tu dispositivo con Paxapos"
-                font_size: '18sp'
-                bold: True
-                color: 0.1, 0.2, 0.5, 1
-                size_hint_y: None
-                height: dp(40)
-                halign: 'center'
-        
-        # Contenido principal
-        BoxLayout:
-            orientation: 'horizontal'
-            spacing: dp(40)
-            size_hint_y: None
-            height: dp(280)
-            
-            # Lado izquierdo - Botón
+            height: max(self.minimum_height, root.height)
+            padding: [dp(20), dp(20) + app.inset_top, dp(20), dp(20) + app.inset_bottom]
+            spacing: dp(16) if root.angosta else dp(20)
+
+            # Logo y título
             BoxLayout:
                 orientation: 'vertical'
-                size_hint_x: 0.5
-                spacing: dp(15)
-                
+                size_hint_y: None
+                height: self.minimum_height
+
+                # Solo si hay logo: una imagen sin archivo se dibuja como un
+                # rectángulo blanco.
+                Image:
+                    source: app.logo_image
+                    size_hint_y: None
+                    height: dp(70) if app.logo_image else 0
+                    opacity: 1 if app.logo_image else 0
+                    fit_mode: 'contain'
+
                 Label:
-                    text: "Usar navegador"
-                    font_size: '16sp'
+                    text: "Vincula tu dispositivo con Paxapos"
+                    font_size: '18sp'
                     bold: True
-                    color: 0.2, 0.2, 0.2, 1
+                    color: 0.1, 0.2, 0.5, 1
                     size_hint_y: None
-                    height: dp(30)
-                    halign: 'center'
-                
-                Button:
-                    text: "Abrir vinculación"
-                    size_hint_y: None
-                    height: dp(60)
-                    background_color: 0.2, 0.4, 0.8, 1
-                    color: 1, 1, 1, 1
-                    font_size: '15sp'
-                    on_press: root.open_adoption_link()
-                
-                Label:
-                    text: "Se abrirá la página\nde vinculación"
-                    font_size: '12sp'
-                    color: 0.5, 0.5, 0.5, 1
-                    size_hint_y: None
-                    height: dp(40)
+                    height: self.texture_size[1] + dp(8)
                     halign: 'center'
                     text_size: self.width, None
-                
-                Widget:
-            
-            # Lado derecho - QR
+
+            # Contenido principal
+            GridLayout:
+                cols: 1 if root.angosta else 2
+                spacing: dp(24) if root.angosta else dp(40)
+                size_hint_y: None
+                height: self.minimum_height
+
+                # Botón (a la izquierda en una tablet)
+                BoxLayout:
+                    id: columna_boton
+                    orientation: 'vertical'
+                    spacing: dp(12)
+                    size_hint_y: None
+                    # En dos columnas las dos miden lo mismo (la más alta) y el
+                    # relleno del final deja el contenido arriba.
+                    height: self.minimum_height if root.angosta else max(self.minimum_height, columna_qr.minimum_height)
+
+                    Label:
+                        text: "Usar navegador"
+                        font_size: '16sp'
+                        bold: True
+                        color: 0.2, 0.2, 0.2, 1
+                        size_hint_y: None
+                        height: dp(30)
+                        halign: 'center'
+
+                    Button:
+                        text: "Registrando dispositivo..." if root.registrando else "Abrir vinculación"
+                        disabled: root.registrando
+                        size_hint_y: None
+                        height: dp(60)
+                        background_color: 0.2, 0.4, 0.8, 1
+                        color: 1, 1, 1, 1
+                        font_size: '15sp'
+                        on_press: root.open_adoption_link()
+
+                    Label:
+                        text: "Se abrirá la página de vinculación"
+                        font_size: '12sp'
+                        color: 0.5, 0.5, 0.5, 1
+                        size_hint_y: None
+                        height: self.texture_size[1]
+                        halign: 'center'
+                        text_size: self.width, None
+
+                    # Solo aparece si la vinculación no se pudo preparar. Antes, sin
+                    # uuid, el botón de arriba se veía normal pero llevaba a un error
+                    # 500 del servidor, sin ninguna explicación para el usuario.
+                    Label:
+                        text: root.linkError
+                        opacity: 1 if root.linkError else 0
+                        size_hint_y: None
+                        height: self.texture_size[1] if root.linkError else 0
+                        font_size: '13sp'
+                        color: 0.8, 0.1, 0.1, 1
+                        halign: 'center'
+                        text_size: self.width, None
+
+                    # Los logs solo se podían ver DESPUÉS de vincular, que es justo
+                    # cuando ya no hacen falta: si la vinculación falla, no había
+                    # forma de ver por qué desde el dispositivo.
+                    Button:
+                        text: "Ver registro"
+                        size_hint_y: None
+                        height: dp(40)
+                        font_size: '13sp'
+                        background_normal: ''
+                        background_color: 0.85, 0.85, 0.9, 1
+                        color: 0.1, 0.2, 0.5, 1
+                        on_press: root.ir_a_logs()
+
+                    Widget:
+
+                # QR (a la derecha en una tablet)
+                BoxLayout:
+                    id: columna_qr
+                    orientation: 'vertical'
+                    spacing: dp(12)
+                    size_hint_y: None
+                    height: self.minimum_height if root.angosta else max(self.minimum_height, columna_boton.minimum_height)
+
+                    Label:
+                        text: "Escanear QR"
+                        font_size: '16sp'
+                        bold: True
+                        color: 0.2, 0.2, 0.2, 1
+                        size_hint_y: None
+                        height: dp(30)
+                        halign: 'center'
+
+                    # Contenedor del QR sin fondo. En un teléfono, mientras no
+                    # hay QR (el dispositivo todavía no quedó registrado) no se
+                    # reserva el lugar: era media pantalla en blanco que mandaba
+                    # el botón de verificar abajo de todo.
+                    AnchorLayout:
+                        size_hint_y: None
+                        height: dp(170) if (root.qrCodeLink or not root.angosta) else 0
+
+                        AsyncImage:
+                            source: root.qrCodeLink
+                            opacity: 1 if root.qrCodeLink else 0
+                            size_hint: None, None
+                            size: dp(160), dp(160)
+                            fit_mode: 'contain'
+
+                    Label:
+                        text: "Escanea con tu celular" if root.qrCodeLink else "El código aparece cuando el dispositivo queda registrado"
+                        font_size: '12sp'
+                        color: 0.5, 0.5, 0.5, 1
+                        size_hint_y: None
+                        height: self.texture_size[1]
+                        halign: 'center'
+                        text_size: self.width, None
+
+                    Widget:
+
+            # Botón de verificación manual
             BoxLayout:
                 orientation: 'vertical'
-                size_hint_x: 0.5
-                spacing: dp(15)
-                
+                size_hint_y: None
+                height: self.minimum_height
+                padding: [0 if root.angosta else dp(40), 0]
+                spacing: dp(10)
+
+                Button:
+                    text: "Ya completé la vinculación - Verificar"
+                    size_hint_y: None
+                    height: dp(50)
+                    background_color: 0.3, 0.7, 0.3, 1
+                    color: 1, 1, 1, 1
+                    font_size: '14sp'
+                    on_press: root.manual_check_adoption()
+
+                # Indicador de monitoreo
                 Label:
-                    text: "Escanear QR"
-                    font_size: '16sp'
+                    text: "Monitoreando vinculación automáticamente..." if root.is_monitoring else ""
+                    font_size: '11sp'
+                    size_hint_y: None
+                    height: dp(20)
+                    color: 0.5, 0.5, 0.5, 1
+                    halign: 'center'
+
+            # Texto explicativo
+            BoxLayout:
+                orientation: 'vertical'
+                size_hint_y: None
+                height: self.minimum_height
+                spacing: dp(6)
+                padding: [0 if root.angosta else dp(40), 0]
+
+                Label:
+                    text: "¿Qué es esto?"
+                    font_size: '14sp'
                     bold: True
                     color: 0.2, 0.2, 0.2, 1
                     size_hint_y: None
-                    height: dp(30)
+                    height: dp(25)
                     halign: 'center'
-                
-                # Contenedor del QR sin fondo
-                BoxLayout:
-                    orientation: 'vertical'
-                    size_hint_y: None
-                    height: dp(180)
-                    
-                    AsyncImage:
-                        source: root.qrCodeLink
-                        size_hint: None, None
-                        size: dp(160), dp(160)
-                        pos_hint: {'center_x': 0.5, 'center_y': 0.5}
-                        allow_stretch: True
-                        keep_ratio: True
-                        
-                    # Loading fallback
-                    Label:
-                        text: "📱 Cargando QR..."
-                        font_size: '14sp'
-                        color: 0.6, 0.6, 0.6, 1
-                        halign: 'center'
-                        pos_hint: {'center_x': 0.5, 'center_y': 0.5}
-                        opacity: 0
-                
+
                 Label:
-                    text: "Escanea con tu celular"
+                    text: "Esta vinculación conecta y habilita el servicio de impresión (Paxaprinter) con tu comercio, permitiendo imprimir tickets y facturas automáticamente desde el sistema Paxapos."
                     font_size: '12sp'
-                    color: 0.5, 0.5, 0.5, 1
+                    color: 0.4, 0.4, 0.4, 1
                     size_hint_y: None
-                    height: dp(20)
+                    height: self.texture_size[1]
                     halign: 'center'
-                
-                Widget:
-        
-        # Botón de verificación manual
-        BoxLayout:
-            orientation: 'vertical'
-            size_hint_y: None
-            height: dp(70)
-            padding: [dp(40), 0]
-            spacing: dp(10)
-            
-            Button:
-                text: "Ya completé la vinculación - Verificar"
-                size_hint_y: None
-                height: dp(50)
-                background_color: 0.3, 0.7, 0.3, 1
-                color: 1, 1, 1, 1
-                font_size: '14sp'
-                on_press: root.manual_check_adoption()
-            
-            # Indicador de monitoreo
-            Label:
-                text: "🔄 Monitoreando adopción automáticamente..." if root.is_monitoring else ""
-                font_size: '11sp'
-                size_hint_y: None
-                height: dp(20)
-                color: 0.5, 0.5, 0.5, 1
-                halign: 'center'
-        
-        # Texto explicativo
-        BoxLayout:
-            orientation: 'vertical'
-            size_hint_y: None
-            height: dp(90)
-            spacing: dp(10)
-            padding: [dp(20), 0]
-            
-            Label:
-                text: "¿Qué es esto?"
-                font_size: '14sp'
-                bold: True
-                color: 0.2, 0.2, 0.2, 1
-                size_hint_y: None
-                height: dp(25)
-                halign: 'center'
-            
-            Label:
-                text: "Esta vinculación conecta y habilita el servicio de impresión (Paxaprinter)\ncon tu comercio, permitiendo imprimir tickets y facturas automáticamente\ndesde el sistema Paxapos."
-                font_size: '12sp'
-                color: 0.4, 0.4, 0.4, 1
-                size_hint_y: None
-                height: dp(55)
-                halign: 'center'
-                text_size: self.width - dp(40), None
-                valign: 'middle'
-        
-        # Espaciador flexible
-        Widget:
+                    text_size: self.width, None
+
+            # Espaciador flexible
+            Widget:
 
 <LoginScreen>:
     BoxLayout:
         orientation: 'vertical'
-        padding: 20
+        padding: [dp(20), dp(20) + app.inset_top, dp(20), dp(20) + app.inset_bottom]
         spacing: 15
         canvas.before:
             Color:
@@ -206,8 +240,7 @@ ScreenManager:
             source: app.logo_image
             size_hint_y: None
             height: 96
-            allow_stretch: True
-            keep_ratio: True
+            fit_mode: 'contain'
 
 
         Label:
@@ -272,58 +305,294 @@ ScreenManager:
             pos: self.x, self.center_y - dp(0.5) # Center the line vertically
             size: self.width, dp(1) # Make it 1dp thick
 
+# ── Indicador circular grande de estado (verde / ámbar / rojo) ──────
+<StatusDot@Widget>:
+    dot_color: 0.86, 0.25, 0.25, 1
+    canvas:
+        Color:
+            rgba: 1, 1, 1, 0.25
+        Ellipse:
+            pos: self.center_x - dp(86), self.center_y - dp(86)
+            size: dp(172), dp(172)
+        Color:
+            rgba: self.dot_color
+        Ellipse:
+            pos: self.center_x - dp(78), self.center_y - dp(78)
+            size: dp(156), dp(156)
+
 <MainScreen>:
     BoxLayout:
         orientation: 'vertical'
-        padding: dp(25)
-        spacing: dp(20)
+        padding: [dp(28), dp(28) + app.inset_top, dp(28), dp(28) + app.inset_bottom]
+        spacing: dp(14)
         canvas.before:
             Color:
-                rgba: 0.96, 0.96, 1, 1 # Fondo más claro y limpio
+                rgba: 0.96, 0.97, 1, 1
             Rectangle:
                 pos: self.pos
                 size: self.size
 
-        # Header mejorado con mejor diseño
-        BoxLayout:
-            orientation: 'horizontal'
+        # Header minimalista
+        Label:
+            text: "Fiscalberry · Servidor de Impresión"
+            font_size: '15sp'
+            bold: True
+            color: 0.1, 0.2, 0.5, 1
             size_hint_y: None
-            height: dp(60)
-            spacing: dp(15)
+            height: dp(28)
+            halign: 'left'
+            valign: 'middle'
+            text_size: self.size
+
+        # Espaciador superior flexible
+        Widget:
+
+        # ── Señal central de estado ──────────────────────────────────
+        AnchorLayout:
+            anchor_x: 'center'
+            anchor_y: 'center'
+            size_hint_y: None
+            height: dp(190)
+
+            StatusDot:
+                dot_color: (0.16, 0.72, 0.36, 1) if app.status_level == 'ok' else ((0.95, 0.66, 0.15, 1) if app.status_level == 'warn' else (0.86, 0.25, 0.25, 1))
+
+            Label:
+                text: "!" if app.printer_problem_title else ("OK" if app.status_level == 'ok' else ("!" if app.status_level == 'warn' else "OFF"))
+                font_size: '44sp'
+                bold: True
+                color: 1, 1, 1, 1
+                halign: 'center'
+                valign: 'middle'
+
+        # Mensaje de estado grande
+        Label:
+            text: app.status_message
+            font_size: '20sp'
+            bold: True
+            color: (0.12, 0.5, 0.25, 1) if app.status_level == 'ok' else ((0.6, 0.42, 0.05, 1) if app.status_level == 'warn' else (0.6, 0.12, 0.12, 1))
+            size_hint_y: None
+            height: dp(34)
+            halign: 'center'
+            valign: 'middle'
+            text_size: self.width, None
+
+        # ── Aviso de impresora: qué pasa y qué hacer, en palabras simples ──
+        BoxLayout:
+            orientation: 'vertical'
+            size_hint_y: None
+            height: (self.minimum_height if app.printer_problem_title else 0)
+            opacity: 1 if app.printer_problem_title else 0
+            disabled: not app.printer_problem_title
+            padding: [dp(16), dp(12)] if app.printer_problem_title else [0, 0]
+            spacing: dp(6)
             canvas.before:
                 Color:
-                    rgba: 1, 1, 1, 0.8 # Fondo blanco semi-transparente
+                    rgba: (0.99, 0.91, 0.91, 1) if app.printer_problem_title else (0, 0, 0, 0)
                 RoundedRectangle:
                     pos: self.pos
                     size: self.size
                     radius: [dp(10)]
-            padding: dp(15)
-            
-            
-            # Logo (string vacío - no se mostrará)
-            Image:
-                source: app.logo_image
-                size_hint: None, None
-                size: dp(40), dp(40)
-                allow_stretch: True
-                keep_ratio: True
-                
+
             Label:
-                text: "Fiscalberry - Servidor de Impresión"
-                font_size: '18sp'
+                text: app.printer_problem_title
+                font_size: '19sp'
                 bold: True
-                halign: 'left'
-                valign: 'middle'
-                color: 0.1, 0.2, 0.5, 1
-                size_hint_x: 1
-                
+                color: 0.6, 0.1, 0.1, 1
+                size_hint_y: None
+                height: self.texture_size[1] if app.printer_problem_title else 0
+                halign: 'center'
+                text_size: self.width, None
 
+            Label:
+                text: app.printer_problem_message
+                font_size: '18sp'
+                color: 0.2, 0.08, 0.08, 1
+                size_hint_y: None
+                height: self.texture_size[1] if app.printer_problem_title else 0
+                halign: 'center'
+                text_size: self.width, None
 
-        # Panel de información del comercio mejorado
+            Label:
+                text: app.printer_problem_hint
+                font_size: '14sp'
+                color: 0.35, 0.3, 0.3, 1
+                size_hint_y: None
+                height: self.texture_size[1] if app.printer_problem_title else 0
+                halign: 'center'
+                text_size: self.width, None
+
+            BoxLayout:
+                id: acciones_de_cola
+                size_hint_y: None
+                height: dp(44) if app.printer_problem_title and app.queued_jobs else 0
+                opacity: 1 if app.printer_problem_title and app.queued_jobs else 0
+                disabled: not (app.printer_problem_title and app.queued_jobs) or app.queue_busy
+                spacing: dp(10)
+
+                Button:
+                    id: boton_imprimir_todos
+                    text: "Imprimir todos"
+                    font_size: '16sp'
+                    on_release: app.imprimir_pendientes()
+
+                Button:
+                    id: boton_descartar
+                    text: "Descartar"
+                    font_size: '16sp'
+                    on_release: app.confirmar_descarte()
+
+        # Sub-chips de canales (Socket.IO + RabbitMQ)
+        # En un teléfono el nombre y el estado no entran en un renglón por
+        # canal (se recortaba el nombre y quedaba "desconectado  desconectado"):
+        # ahí van en dos renglones.
         BoxLayout:
-            orientation: 'vertical'
+            orientation: 'horizontal'
             size_hint_y: None
-            height: dp(100)
+            height: dp(26) if root.width >= dp(600) else dp(42)
+            spacing: dp(24) if root.width >= dp(600) else dp(8)
+            padding: [dp(30) if root.width >= dp(600) else 0, 0]
+
+            Label:
+                markup: True
+                text: "[b]Socket.IO[/b]" + ("   " if root.width >= dp(600) else "\n") + ("conectado" if app.sioConnected else "desconectado")
+                font_size: '14sp'
+                color: (0.16, 0.55, 0.3, 1) if app.sioConnected else (0.6, 0.2, 0.2, 1)
+                halign: 'center'
+                valign: 'middle'
+                text_size: self.size
+
+            Label:
+                markup: True
+                text: "[b]RabbitMQ[/b]" + ("   " if root.width >= dp(600) else "\n") + ("conectado" if app.rabbitMqConnected else "desconectado")
+                font_size: '14sp'
+                color: (0.16, 0.55, 0.3, 1) if app.rabbitMqConnected else (0.6, 0.2, 0.2, 1)
+                halign: 'center'
+                valign: 'middle'
+                text_size: self.size
+
+        # Espaciador inferior flexible
+        Widget:
+
+        # Datos del comercio (línea compacta)
+        Label:
+            text: (app.siteName or 'Sin comercio') + "   ·   " + (app.siteAlias or 'Sin alias') + "   ·   v" + (app.version or '')
+            font_size: '13sp'
+            color: 0.4, 0.4, 0.45, 1
+            size_hint_y: None
+            height: dp(24)
+            halign: 'center'
+            valign: 'middle'
+            text_size: self.width, None
+
+        # ── Botonera ──────────────────────────────────────────────────
+        # Los botones que no corresponden a la plataforma se ocultan (ancho 0).
+        # La separación va en espaciadores propios y no en `spacing`: así un
+        # botón oculto no deja un hueco y la fila queda alineada a los bordes.
+        BoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(54)
+            spacing: 0
+
+            # Iniciar/detener: solo en escritorio. En Android la impresión
+            # corre en el servicio en primer plano (otro proceso) y este botón
+            # no lo detiene.
+            Button:
+                text: "Detener servicio" if app.serviceRunning else "Iniciar servicio"
+                font_size: '15sp'
+                bold: True
+                background_normal: ''
+                background_color: 0, 0, 0, 0
+                color: 1, 1, 1, 1
+                size_hint_x: 1 if app.service_toggle_available else None
+                width: 0
+                opacity: 1 if app.service_toggle_available else 0
+                disabled: not app.service_toggle_available
+                on_press: root.toggle_service()
+                canvas.before:
+                    Color:
+                        rgba: (0.7, 0.25, 0.2, 1) if app.serviceRunning else (0.16, 0.55, 0.3, 1)
+                    RoundedRectangle:
+                        pos: self.pos
+                        size: self.size
+                        radius: [dp(10)]
+
+            Widget:
+                size_hint_x: None
+                width: dp(14) if app.service_toggle_available else 0
+
+            Button:
+                text: "Ver Logs"
+                font_size: '15sp'
+                bold: True
+                background_normal: ''
+                background_color: 0, 0, 0, 0
+                color: 1, 1, 1, 1
+                # "Volver" tiene que traer acá: si antes se entró al registro
+                # desde el asistente, quedaba apuntando al asistente.
+                on_press: app.root.get_screen('logs').volver_a = 'main'; app.root.current = 'logs'
+                canvas.before:
+                    Color:
+                        rgba: 0.1, 0.2, 0.5, 1
+                    RoundedRectangle:
+                        pos: self.pos
+                        size: self.size
+                        radius: [dp(10)]
+
+            Widget:
+                size_hint_x: None
+                width: dp(14) if app.printer_wizard_available else 0
+
+            # Asistente de impresoras (#173): solo donde existe (Windows).
+            Button:
+                text: "Impresoras"
+                font_size: '15sp'
+                bold: True
+                background_normal: ''
+                background_color: 0, 0, 0, 0
+                color: 1, 1, 1, 1
+                size_hint_x: 1 if app.printer_wizard_available else None
+                width: 0
+                opacity: 1 if app.printer_wizard_available else 0
+                disabled: not app.printer_wizard_available
+                on_press: app.open_printer_setup()
+                canvas.before:
+                    Color:
+                        rgba: 0.35, 0.3, 0.6, 1
+                    RoundedRectangle:
+                        pos: self.pos
+                        size: self.size
+                        radius: [dp(10)]
+
+        # Footer minimalista
+        Label:
+            text: "ID " + (app.uuid[:8] if app.uuid else 'N/A') + "    ·    " + (app.host or 'Paxapos')
+            font_size: '10sp'
+            color: 0.55, 0.55, 0.6, 1
+            size_hint_y: None
+            height: dp(18)
+            halign: 'center'
+            valign: 'middle'
+            text_size: self.width, None
+
+<LogScreen>:
+    BoxLayout:
+        orientation: 'vertical'
+        padding: [dp(15), dp(15) + app.inset_top, dp(15), dp(15) + app.inset_bottom]
+        spacing: dp(10)
+        canvas.before:
+            Color:
+                rgba: 0.96, 0.96, 1, 1
+            Rectangle:
+                pos: self.pos
+                size: self.size
+
+        # Header con botón volver y título
+        BoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(55)
             spacing: dp(10)
             canvas.before:
                 Color:
@@ -332,163 +601,80 @@ ScreenManager:
                     pos: self.pos
                     size: self.size
                     radius: [dp(10)]
-                Color:
-                    rgba: 0.8, 0.8, 0.9, 1
-                Line:
-                    rounded_rectangle: (self.pos[0], self.pos[1], self.size[0], self.size[1], dp(10))
-                    width: 1
-            padding: dp(15)
+            padding: dp(10)
+
+            Button:
+                text: "< Volver"
+                size_hint_x: None
+                width: dp(90)
+                font_size: '13sp'
+                bold: True
+                background_normal: ''
+                background_color: 0, 0, 0, 0
+                color: 0.1, 0.2, 0.5, 1
+                # Vuelve a donde se entró: 'main' no existe como destino válido
+                # si el comercio todavía no está vinculado.
+                on_press: root.volver()
 
             Label:
-                text: "INFORMACIÓN DEL COMERCIO"
-                font_size: '14sp'
+                # En un teléfono los dos botones le dejan unos 100 dp al
+                # título: el largo no entra y quedaba cortado al medio.
+                text: "Logs en Tiempo Real" if root.width >= dp(480) else "Logs"
+                font_size: '16sp'
                 bold: True
                 color: 0.1, 0.2, 0.5, 1
-                size_hint_y: None
-                height: dp(20)
                 halign: 'center'
+                valign: 'middle'
 
-            BoxLayout:
-                orientation: 'horizontal'
-                spacing: dp(20)
-                
-                Label:
-                    text: f"Comercio: {app.siteName or 'No configurado'}"
-                    font_size: '13sp'
-                    color: 0.3, 0.3, 0.3, 1
-                    halign: 'left'
-                    valign: 'middle'
-                    text_size: self.width, None
-                    size_hint_x: 0.6
+            Button:
+                text: "Compartir" if root.en_android else "Abrir archivo"
+                size_hint_x: None
+                width: dp(100)
+                font_size: '12sp'
+                background_normal: ''
+                background_color: 0, 0, 0, 0
+                color: 0.1, 0.2, 0.8, 1
+                on_press: root.open_log_file()
 
-                Label:
-                    text: f"Dispositivo: {app.siteAlias or 'Sin alias'}"
-                    font_size: '13sp'
-                    color: 0.3, 0.3, 0.3, 1
-                    halign: 'left'
-                    valign: 'middle'
-                    text_size: self.width, None
-                    size_hint_x: 0.4
+        # Ruta del archivo de log
+        Label:
+            text: root.logFilePath if root.logFilePath else "Sin archivo de log configurado"
+            font_size: '10sp'
+            color: 0.5, 0.5, 0.5, 1
+            size_hint_y: None
+            height: dp(18)
+            halign: 'center'
+            text_size: self.size
+            # Si la ruta no entra en un renglón se ve el final (el nombre del
+            # archivo), con puntos suspensivos adelante.
+            shorten: True
+            shorten_from: 'left'
 
-        # Panel de logs en tiempo real
+        # Panel de logs con fondo oscuro (terminal style)
         BoxLayout:
             orientation: 'vertical'
-            spacing: dp(5)
             canvas.before:
                 Color:
-                    rgba: 0.1, 0.1, 0.15, 1
+                    rgba: 0.06, 0.06, 0.1, 1
                 RoundedRectangle:
                     pos: self.pos
                     size: self.size
-                    radius: [dp(10)]
-            padding: dp(10)
-
-            Label:
-                text: "REGISTRO DE ACTIVIDAD"
-                font_size: '12sp'
-                bold: True
-                color: 0.7, 0.7, 0.8, 1
-                size_hint_y: None
-                height: dp(20)
-                halign: 'left'
-                text_size: self.size
+                    radius: [dp(8)]
+            padding: dp(8)
 
             ScrollView:
-                id: main_scroll_view
+                id: scroll_view
                 do_scroll_x: False
-                scroll_y: 0  # 0 = fondo (logs más recientes)
+                scroll_y: 0
                 TextInput:
-                    id: main_log_output
-                    text: app.logs
-                    on_text: main_scroll_view.scroll_y = 0  # Auto-scroll al final cuando hay nuevos logs
+                    id: log_output
+                    text: root.logs
+                    on_text: scroll_view.scroll_y = 0
                     readonly: True
-                    font_size: '14sp'
+                    font_size: '13sp'
                     background_color: 0, 0, 0, 0
-                    foreground_color: 0.8, 0.9, 0.8, 1
+                    foreground_color: 0.75, 0.95, 0.75, 1
                     size_hint_y: None
-                    height: max(self.minimum_height, main_scroll_view.height)
+                    height: max(self.minimum_height, scroll_view.height)
                     multiline: True
                     cursor_color: 0, 0, 0, 0
-
-        # Footer mejorado
-        BoxLayout:
-            orientation: 'horizontal'
-            size_hint_y: None
-            height: dp(25)
-            spacing: dp(15)
-            canvas.before:
-                Color:
-                    rgba: 0.9, 0.9, 0.9, 0.7
-                RoundedRectangle:
-                    pos: self.pos
-                    size: self.size
-                    radius: [dp(5)]
-            padding: dp(10)
-            
-            Label:
-                text: f"ID: {app.uuid[:8] if app.uuid else 'No ID'}"
-                font_size: '10sp'
-                color: 0.4, 0.4, 0.4, 1
-                halign: "left"
-                valign: "middle"
-                size_hint_x: 0.35
-                
-            Label:
-                text: f"v{app.version if app.version else '1.0'}"
-                font_size: '10sp'
-                color: 0.4, 0.4, 0.4, 1
-                halign: "center"
-                valign: "middle"
-                size_hint_x: 0.3
-                
-            Label:
-                text: f"{app.host if app.host else 'Paxapos'}"
-                font_size: '10sp'
-                color: 0.4, 0.4, 0.4, 1
-                halign: "right"
-                valign: "middle"
-                size_hint_x: 0.35
-            
-<LogScreen>:
-    BoxLayout:
-        orientation: 'vertical'
-        padding: 10
-        spacing: 10
-
-        Label:
-            text: "Logs del Servicio"
-            font_size: 24
-            size_hint_y: None
-            height: 50
-        
-        Button:
-            text: root.logFilePath
-            font_size: 12
-            size_hint_y: None
-            height: self.texture_size[1] + dp(10) # Adjust height based on text
-            # Style to look like a clickable link
-            background_color: 0, 0, 0, 0 # Transparent background
-            color: 0.1, 0.2, 0.8, 1 # Blue color like a hyperlink
-            # Action to open the file using a method defined in the Python class
-            # Ensure 'open_log_file' method exists in your LogScreen Python class
-            on_press: root.open_log_file()
-
-        ScrollView:
-            id: scroll_view  # Agregar un ID para acceder desde Python
-            size_hint: (1, 1)
-            TextInput:
-                id: log_output
-                text: root.logs
-                readonly: True
-                font_size: 14
-                background_color: 0, 0, 0, 1  # Fondo negro
-                foreground_color: 1, 1, 1, 1  # Texto blanco
-                size_hint_y: None
-                height: self.minimum_height
-                multiline: True
-
-        Button:
-            text: "Volver"
-            size_hint_y: None
-            height: 50
-            on_press: app.root.current = "main"

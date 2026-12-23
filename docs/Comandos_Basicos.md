@@ -1,150 +1,154 @@
-***************************************
-################APK################
-***************************************
+# Compilar APK
 
-### Primeros Pasos
-
-
-# 1. Crear entorno virtual dedicado para buildozer
-python3.12 -m venv venv.buildozer
-
-# 2. Activar entorno virtual
 source venv.buildozer/bin/activate
 
-# 3. Instalar dependencias de compilación
-pip install buildozer cython
+# Limpiar build anterior
 
-# 4. Primera compilación (descarga NDK/SDK automáticamente)
+buildozer android clean
+
+# Recompilar con el código corregido
+
 buildozer android debug
 
+# Instalar en dispositivo
 
-### Comandos de Compilación
+adb install -r bin/fiscalberry-\*.apk
 
+# Verificar logs
 
-# Activar entorno (siempre antes de compilar)
-source venv.buildozer/bin/activate
+adb logcat -c && adb logcat -s python:\*
 
-# Compilar APK debug
-buildozer android debug
+# Actualizar dependencias
 
-# Compilar APK release (para distribución)
-buildozer android release
+pip install --upgrade -r requirements.txt  
+pip freeze > requirements.txt
+buildozer android clean
 
-# Limpiar build y recompilar desde cero
-buildozer android clean && buildozer android debug
+# Ejecutar aplicación en emulador
 
-
-### Instalación en Dispositivo
-
-
-# Instalar APK en dispositivo conectado
-adb install -r bin/fiscalberry-*.apk
-
-# Compilar, instalar y ejecutar en un solo comando
 buildozer android deploy run
 
+# Empaquetar para distribución
 
-### Utilidades ADB
+buildozer android release
 
+# Reiniciar servidor ADB
 
-# Reiniciar servidor ADB (si no detecta dispositivo)
-adb kill-server && adb start-server
+adb kill-server
+adb start-server
 
-# Ver logs de Python en tiempo real
-adb logcat -c && adb logcat -s "python:*"
+---
 
-# Ver TODOS los logs del dispositivo
-adb logcat
+# Activar entorno virtual
 
-# Filtrar logs por errores
-adb logcat *:E
-
-
-***************************************
-################CLI################
-***************************************
-
-### Primeros Pasos
-
-
-# 1. Ir al directorio del proyecto
-cd /mnt/datos/repos/fiscalberry
-
-# 2. Crear entorno virtual
-python3.12 -m venv venv.cli
-
-# 3. Activar entorno virtual
 source venv.cli/bin/activate
 
-# 4. Instalar dependencias
-pip install -r requirements.txt
+# Ejecutar main.py
 
-
-### Ejecutar Fiscalberry CLI
-
-
-# Activar entorno (siempre antes de ejecutar)
-source venv.cli/bin/activate
-
-# Ejecutar fiscalberry
 python -m fiscalberry.cli.main
 
+---
 
-### Actualizar Dependencias
+# Compilar versión CLI (Línea de Comandos)
 
+# Desde el directorio principal (donde están los archivos .spec)
+
+# 1. Activar el entorno virtual correspondiente
 
 source venv.cli/bin/activate
-pip install --upgrade -r requirements.txt
 
+# 2. Compilar con PyInstaller
 
-***************************************
-################GUI################
-***************************************
+pyinstaller fiscalberry-cli.spec
 
-### Primeros Pasos
+---
 
+# Compilar versión GUI (Interfaz Gráfica)
 
-# 1. Ir al directorio del proyecto
-cd /mnt/datos/repos/fiscalberry
+# Desde el directorio principal (donde están los archivos .spec)
 
-# 2. Crear entorno virtual con Python 3.12
-python3.12 -m venv venv.gui
+# 1. Activar el entorno virtual correspondiente
 
-# 3. Activar entorno virtual
 source venv.gui/bin/activate
 
-# 4. Instalar dependencias (incluye Kivy)
-pip install -r requirements.txt
+# 2. Compilar con PyInstaller
 
+pyinstaller fiscalberry-gui.spec
 
-### Ejecutar Fiscalberry GUI
+---
 
+# Comandos remotos de control
 
-# Opción 1: Usando el script instalado
-source venv.gui/bin/activate
-fiscalberry_gui
+Mensajes que manda Paxapos **sin `printerName`**; los ejecuta `ComandosHandler`
+como comandos (no se imprimen). Todos devuelven `{"rta": ...}`, o `{"err": ...}`
+si no se pudo cumplir.
 
-# Opción 2: Ruta completa (sin activar venv)
-venv.gui/bin/fiscalberry_gui
+Los comandos `reboot`, `restart` y `upgrade` solo se ejecutan si el valor es
+exactamente `true`; cualquier otro (`false`, `"true"`, `1`, `null`) se ignora, se
+loguea y responde un `err`.
 
-***************************************
-#################DEBUG#################
-***************************************
+## `reboot` — reiniciar la máquina
 
-### Ver Logs en Tiempo Real
+```json
+{"reboot": true}
+```
 
-# CLI/GUI - Ver archivo de log actual
-tail -f ~/.fiscalberry/fiscalberry.log
+**Deshabilitado por defecto.** Se habilita solo desde el `config.ini` del propio
+equipo:
 
-# Android - Ver logs de Python
-adb logcat -c && adb logcat -s "python:*"
+```ini
+[Paxaprinter]
+remote_power_commands = true
+```
 
+Con la opción apagada (o ausente) responde un `err` claro y no hace nada.
+Habilitado, ejecuta `reboot` del sistema operativo (requiere permisos de root). En
+equipos donde no existe (Windows, Android) devuelve un `err` explícito.
 
-### Buscar Errores en Logs
+## `restart` — reiniciar solo el servicio Fiscalberry
 
+```json
+{"restart": true}
+```
 
-# Buscar errores en el log
-grep -i "error\|exception\|traceback" ~/.fiscalberry/fiscalberry.log
+Mismo requisito que `reboot`: `[Paxaprinter] remote_power_commands = true` en el
+`config.ini` local; con la opción apagada responde un `err` y no hace nada.
 
-# Ver últimas 50 líneas del log
-tail -n 50 ~/.fiscalberry/fiscalberry.log
+- Con la GUI abierta (escritorio) reinicia los servicios dentro del mismo proceso.
+- Sin GUI, cierra el proceso en forma ordenada a los 3 segundos (para que la
+  respuesta alcance a salir) y lo vuelve a levantar systemd (`Restart=always`).
+- Antes de cortar deja de tomar trabajos nuevos y espera hasta 30 s a que termine
+  el que se está imprimiendo, para que no salga dos veces; lo demás queda en la
+  cola y se imprime al volver. Lo mismo pasa al cerrar por `upgrade` o por el
+  apagado del sistema (`reboot`).
+- Si el equipo no corre bajo systemd ni con GUI, no hay quién lo vuelva a
+  levantar: devuelve un `err` y no hace nada. Es el caso de Android: el servicio
+  corre en un proceso aparte, sin la App de Kivy, y no hay systemd, así que
+  `restart` responde ese `err`.
+
+## `upgrade` — buscar la última versión y aplicarla ya
+
+```json
+{"upgrade": true}
+```
+
+Hace en el momento el mismo chequeo que el updater hace cada 6 horas, contra el
+último release publicado (`releases/latest`). No se puede elegir versión: el
+equipo va a la que esté publicada como última.
+
+La respuesta es inmediata (el chequeo corre en segundo plano y puede tardar
+minutos si hay que descargar):
+
+```json
+{"rta": {"action": "upgrade",
+         "rta": {"accepted": true, "current": "3.6.9"}}}
+```
+
+- `accepted: false` trae un `reason`; el caso típico es `"ya hay un chequeo en
+  curso"` (el periódico o un pedido anterior). Reintentar más tarde.
+- Mantiene las garantías de siempre: checksum `SHA256SUMS`, selftest del binario
+  nuevo, no se aplica con impresiones pendientes (queda en `ocupado` y el
+  periódico reintenta) y reversión automática si no arranca.
+- Funciona aunque la auto-actualización esté desactivada
+  (`[Updater] enabled = false`): el pedido remoto es explícito.
+- El resultado final del chequeo queda en el log del updater.

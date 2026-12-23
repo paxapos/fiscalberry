@@ -8,11 +8,15 @@ Permite que RabbitMQ y SocketIO funcionen en segundo plano
 incluso cuando la app no está en primer plano.
 """
 
-from time import sleep
+from time import sleep, monotonic
 import os
 import sys
 
-from fiscalberry.common.fiscalberry_logger import getLogger
+from fiscalberry.common.fiscalberry_logger import getLogger, setup_file_logging
+
+# A archivo desde el arranque: este proceso no tiene UI y sus logs solo irían a
+# logcat, invisible para el usuario. La pantalla "Ver Logs" lee este archivo.
+setup_file_logging(role="service")
 logger = getLogger("AndroidService")
 
 from fiscalberry.common.service_controller import ServiceController
@@ -49,6 +53,33 @@ except ImportError:
 # Variables globales para hardware locks
 _wakelock = None
 _wifi_lock = None
+
+# Argumento con el que BootReceiver.java inicia el servicio cuando lo levanta el
+# sistema (equipo recién prendido o app recién actualizada) y no la app.
+# python-for-android lo deja en la variable PYTHON_SERVICE_ARGUMENT.
+INICIADO_POR_EL_SISTEMA = "arranque-del-sistema"
+
+
+def _lo_inicio_el_sistema():
+    return os.environ.get("PYTHON_SERVICE_ARGUMENT", "") == INICIADO_POR_EL_SISTEMA
+
+
+def detener_servicio():
+    """
+    Le dice a Android que este servicio terminó (stopSelf).
+
+    Volver de run_service_logic() no alcanza: python-for-android termina el
+    proceso con exit() sin avisarle a Android, y como el servicio es "sticky"
+    Android lo vuelve a levantar a los pocos segundos.
+    """
+    if not ANDROID_AVAILABLE:
+        return
+    try:
+        servicio = PythonService.mService
+        if servicio is not None:
+            servicio.stopSelf()
+    except Exception as e:
+        logger.error(f"No se pudo detener el servicio: {e}")
 
 
 def acquire_wakelock():
@@ -182,10 +213,11 @@ def show_foreground_notification():
         if ANDROID_API_LEVEL >= 34:
             try:
                 ServiceInfo = autoclass('android.content.pm.ServiceInfo')
-                foreground_types = (
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC | 
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                )
+                # Debe coincidir con el foregroundServiceType del manifest
+                # (p4a_hooks/manifest_hook.py) o startForeground lanza excepción.
+                # NO agregar DATA_SYNC: en API 35 tiene límite de 6h/día y este
+                # servicio es 24/7. Ver el comentario del hook.
+                foreground_types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 service.startForeground(1, notification, foreground_types)
             except:
                 service.startForeground(1, notification)
@@ -209,48 +241,95 @@ def run_service_logic():
     # Mostrar notificación
     show_foreground_notification()
     
-    # Adquirir locks
-    if acquire_wakelock():
-        logger.debug("WakeLock adquirido")
-    if acquire_wifi_lock():
-        logger.debug("WiFiLock adquirido")
-    
     try:
         configberry = Configberry()
-        
+
         # Esperar adopción si es necesario
         if not configberry.is_comercio_adoptado():
+            if _lo_inicio_el_sistema():
+                # Lo levantó el sistema (equipo recién prendido o app recién
+                # actualizada) en un equipo que nunca se vinculó: no hay nada
+                # que imprimir. Quedarse esperando sería una notificación fija
+                # y la CPU y el WiFi retenidos para siempre en el teléfono de
+                # alguien que instaló la app y no la usó. Cuando el equipo se
+                # vincule, la app inicia el servicio como siempre.
+                logger.info("Equipo sin vincular: el servicio no queda corriendo "
+                            "(se inicia al vincular el equipo desde la app).")
+                detener_servicio()
+                return
+
             logger.debug("Comercio no adoptado. Esperando adopción...")
             while True:
                 sleep(30)
                 if configberry.is_comercio_adoptado():
                     logger.info("Comercio adoptado exitosamente")
                     break
-        
-        # Iniciar servicios
+
+        # Adquirir locks. Recién acá: mientras se espera la vinculación no hay
+        # ninguna conexión que mantener viva, y retener la CPU y el WiFi sin
+        # motivo es batería que se va (y Google Play lo penaliza).
+        if acquire_wakelock():
+            logger.debug("WakeLock adquirido")
+        if acquire_wifi_lock():
+            logger.debug("WiFiLock adquirido")
+
+        # Loop de vida del servicio con retry + backoff. Antes, cualquier
+        # excepción (config a medias, red caída al arrancar, etc.) terminaba
+        # el proceso Python y dejaba la notificación "Fiscalberry Activo"
+        # zombie: ícono visible, cero MQTT/SocketIO detrás. El servicio NUNCA
+        # debe morir por un error transitorio: reintenta para siempre.
         logger.info("Comercio adoptado. Iniciando servicios...")
-        service_controller = ServiceController()
-        
-        logger.debug("Iniciando controlador de servicios...")
-        service_controller.start()
-        logger.debug("Controlador de servicios iniciado exitosamente")
-        
-        # Mantener servicio activo
+        backoff = 5
         while True:
-            sleep(60)
-            
+            started_at = monotonic()
+            try:
+                service_controller = ServiceController()
+
+                logger.debug("Iniciando controlador de servicios...")
+                # Bloqueante: solo retorna si su loop interno de reconexión corta.
+                service_controller.start()
+                logger.warning("ServiceController.start() retornó inesperadamente")
+            except Exception as e:
+                logger.error(f"Error en servicio: {e}", exc_info=True)
+            finally:
+                # SIEMPRE frenar y esperar a los hilos ANTES de reciclar, incluso
+                # si start() retornó sin excepción. El orden importa: los hilos
+                # viejos leen self._stop_event del singleton, así que si se
+                # resetea antes de que mueran pasan a mirar el evento nuevo (en
+                # limpio), nunca ven el stop y siguen vivos — dos consumers MQTT
+                # con el mismo client id peleándose contra el broker.
+                if service_controller:
+                    try:
+                        # NO usar stop(): en este proceso (sin Kivy) cae en
+                        # stop_for_cli(), que hace sys.exit(0) y mata el servicio.
+                        service_controller._stop_services_only()
+                    except Exception as stop_err:
+                        logger.error(f"Error al detener servicios: {stop_err}")
+
+            # Recién ahora que los hilos murieron, estado limpio para la próxima.
+            ServiceController.reset_singleton()
+            service_controller = None
+
+            if monotonic() - started_at > 600:
+                # Corrió estable un buen rato: el problema es nuevo, resetear backoff.
+                backoff = 5
+            logger.warning(f"Reiniciando servicios en {backoff}s...")
+            sleep(backoff)
+            backoff = min(backoff * 2, 300)
+
     except KeyboardInterrupt:
         logger.debug("Interrupción detectada")
     except Exception as e:
-        logger.error(f"Error en servicio: {e}", exc_info=True)
+        logger.error(f"Error fatal en servicio: {e}", exc_info=True)
     finally:
         if service_controller:
             try:
-                service_controller.stop()
+                # _stop_services_only y no stop(): ver comentario de arriba.
+                service_controller._stop_services_only()
                 logger.info("Servicios detenidos correctamente")
             except Exception as e:
                 logger.error(f"Error al detener: {e}")
-        
+
         release_hardware_locks()
         logger.info("=== Finalizando Fiscalberry Android Service ===")
 
