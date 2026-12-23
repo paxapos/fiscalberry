@@ -11,6 +11,8 @@ Fiscalberry para Android se compila de dos maneras desde el mismo código:
 | Formato              | APK                               | App Bundle (`.aab`) + APK de prueba      |
 | Arquitecturas        | las del spec de siempre           | arm64-v8a, armeabi-v7a, x86_64           |
 | Se actualiza         | a mano, instalando el APK nuevo   | la actualiza Google Play                 |
+| Al prender el equipo | no arranca: hay que abrir la app  | el servicio arranca solo                 |
+| Si Android cierra el servicio | puede no volver, sin aviso (ver abajo) | vuelve solo, o avisa con una notificación |
 | python-for-android   | v2024.01.21                       | v2026.05.09 (NDK r28c, páginas de 16 KB) |
 
 El paquete es el mismo (`com.paxapos.fiscalberry`) y la clave de firma también:
@@ -34,6 +36,30 @@ falta también su entrada en el manifest, una notificación para que el usuario
 abra la confirmación, y guardar en disco qué versión ya se le ofreció. Sin eso
 último el APK (~44 MB) se volvería a bajar en cada chequeo y tras cada
 reinicio del servicio, hasta que el usuario acepte.
+
+### Lo que el APK de GitHub Releases no hace
+
+Ese APK no trae el código Java de `android_src/` (`buildozer.ui.android.spec`
+no lo incluye): el servicio es el de python-for-android tal cual, sin receptor
+de arranque, sin vigía y sin avisos. En un equipo que lo tiene instalado:
+
+- **Después de reiniciar el equipo no imprime** hasta que alguien abre la app,
+  en cualquier versión de Android.
+- **En Android 12 o más nuevo, sin "sin restricciones de batería"**, si Android
+  cierra el servicio con la app cerrada o en segundo plano, no vuelve. Android
+  intenta reiniciarlo, pero no le deja pasar a primer plano desde el segundo
+  plano y el proceso se cae. No queda `arranque_rechazado.json` ni aparece la
+  notificación "Fiscalberry no está imprimiendo": lo único que queda es el
+  motivo de salida que el servicio copia al log la próxima vez que arranca
+  (Android 11+). El local deja de imprimir hasta que alguien abre la app.
+- Con la exención de batería dada (la pantalla la pide), o en Android 11 o
+  anterior, Android lo reinicia como a cualquier servicio "sticky": casi
+  siempre, pero sin nadie que lo levante o avise las veces que no lo hace.
+
+Las mejoras de conexión (Socket.IO, MQTT, reintentos, estado en pantalla) son
+Python compartido y sí le llegan. Las de ciclo de vida son todas del Java de la
+variante de Play; en los equipos que pueden usarla (Android 7.0 o más nuevo)
+es la que hay que instalar.
 
 ## Qué cambia en la variante de Play
 
