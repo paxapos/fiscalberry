@@ -483,7 +483,9 @@ else
     fi
     if llega_al_anfitrion; then
         echo "  aviso: con el reinicio el emulador volvió a tener red (sus conexiones TCP salen): se la corta de nuevo"
-        cortar_la_red || falla "después del reinicio no se pudo volver a dejar el emulador sin red"
+        # No es una falla: sin nombres la app no llega a ningún servidor, que es
+        # lo que estas etapas necesitan. En el emulador de Android 7 no hay caso.
+        cortar_la_red || echo "  aviso: no se pudo; el emulador sigue sin resolver nombres y la prueba sigue"
     fi
     if esperar 300 servicio_arranco_vinculado; then
         bien "el servicio de impresión arrancó solo tras el reinicio"

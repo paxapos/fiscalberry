@@ -332,8 +332,37 @@ jobs:
           sudo apt-get install -y --no-install-recommends mosquitto
           # El paquete deja un broker del sistema corriendo: no es el de la prueba.
           sudo systemctl disable --now mosquitto || true
+          # Ubuntu confina a mosquitto con AppArmor a sus carpetas del sistema.
+          # El de la prueba lee su configuración de la carpeta de resultados.
+          for perfil in /etc/apparmor.d/*mosquitto*; do
+            if [ -f "$perfil" ]; then sudo apparmor_parser -R "$perfil" || true; fi
+          done
           pip install -q -c build_tools/versiones_de_conexion.txt python-socketio aiohttp paho-mqtt
           /usr/sbin/mosquitto -h | head -n 1 || true
+
+      # Acá tarda segundos; si no levanta, la corrida del emulador se enteraría
+      # recién al final, veinte minutos después.
+      - name: El broker de prueba levanta en este runner
+        run: |
+          carpeta="$PWD/resultado-emulador/control-del-broker"
+          mkdir -p "$carpeta"
+          python build_tools/servidores_de_prueba/broker.py --puerto 18883 \
+            --carpeta "$carpeta" --eventos "$carpeta/eventos.jsonl" &
+          broker=$!
+          for intento in $(seq 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/18883) 2>/dev/null; then
+              kill "$broker"
+              echo "el broker de prueba levanta"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "::error::el broker de prueba (mosquitto) no levanta en este runner"
+          cat "$carpeta/eventos.jsonl" || true
+          ls -l /etc/apparmor.d | grep -i mosquitto || true
+          sudo aa-status 2>/dev/null | grep -i mosquitto || true
+          sudo dmesg 2>/dev/null | grep -i -E "apparmor.*denied" | tail -n 5 || true
+          exit 1
 
       - name: Habilitar KVM
         run: |
