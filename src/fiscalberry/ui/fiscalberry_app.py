@@ -495,11 +495,13 @@ class FiscalberryApp(App):
             vinculado = self._configberry.is_comercio_adoptado()
             recien_vinculado = vinculado and not self._estaba_vinculado
             self._estaba_vinculado = vinculado
-            if recien_vinculado and self._is_android:
-                # Sin esperar al hilo de la pantalla, que está detenido si la
-                # persona se fue al navegador a vincular: si Android deja
-                # iniciarlo desde ahí, las comandas salen aunque no vuelva a la
-                # app. Si no deja, se inicia cuando vuelve.
+            if recien_vinculado:
+                # Acá, sin importar qué pantalla esté al frente (puede ser el
+                # registro) y sin esperar al hilo de la pantalla, que en
+                # Android está detenido si la persona se fue al navegador a
+                # vincular: si el sistema deja iniciarlo desde ahí, las
+                # comandas salen aunque no vuelva a la app. Si no deja, se
+                # inicia cuando vuelve.
                 self._servicio.iniciar()
         except Exception as e:
             logger.error(f"Error atendiendo un cambio del config: {e}", exc_info=True)

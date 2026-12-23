@@ -619,6 +619,41 @@ def test_en_android_al_vincularse_con_la_app_tapada_se_pide_el_servicio_igual(ar
     assert app.root.current == "main"
 
 
+def test_si_lo_vinculan_mientras_se_mira_el_registro_el_servicio_arranca_igual(armar):
+    """Desde la pantalla de vinculación se entra al registro y la vinculación
+    se completa en el navegador. Antes el equipo quedaba vinculado y sin
+    imprimir hasta que alguien volvía atrás."""
+    app, servicio, config = armar(android=False, vinculado=False)
+    app.root.get_screen("logs").volver_a = "adopt"
+    app.root.current = "logs"
+
+    config.vinculado = True
+    config.listeners[0]({})
+    _pasar_el_tiempo()
+    app._sondear()
+
+    assert servicio.inicios == 1
+    assert app.root.current == "logs", "nadie lo saca de lo que está mirando"
+
+    app.root.get_screen("logs").volver()
+    app._sondear()
+
+    assert app.root.current == "main"
+
+
+def test_un_cambio_del_config_con_el_equipo_ya_vinculado_no_vuelve_a_iniciar_nada(armar):
+    """Guardar una impresora, o un cambio que manda el servidor: si alguien
+    detuvo el servicio desde la pantalla, sigue detenido."""
+    app, servicio, config = armar(android=False, vinculado=True)
+    antes = servicio.inicios
+
+    config.listeners[0]({})
+    config.listeners[0]({})
+    _pasar_el_tiempo()
+
+    assert servicio.inicios == antes
+
+
 def test_en_escritorio_al_desvincular_se_vuelve_a_vincular_y_se_detiene(armar):
     app, servicio, config = armar(android=False, vinculado=True)
     servicio.estado = _estado()
