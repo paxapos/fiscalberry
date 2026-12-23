@@ -1,5 +1,11 @@
 # Compilar APK
 
+`buildozer` lee siempre `buildozer.spec`: antes de compilar hay que copiarle
+encima el spec de la variante que se quiere (ver "Comandos de Build" en
+[FISCALBERRY_ANDROID_CONTEXT.md](FISCALBERRY_ANDROID_CONTEXT.md)).
+
+cp buildozer.play.android.spec buildozer.spec
+
 source venv.buildozer/bin/activate
 
 # Limpiar build anterior

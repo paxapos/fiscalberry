@@ -1,16 +1,12 @@
 # Fiscalberry Android - Contexto del Proyecto
 
-> **Fecha de generación**: 2025-12-15  
-> **Versión actual**: 2.0.1  
 > **Objetivo**: Documento de referencia para recuperar contexto del proyecto Fiscalberry Android.
+> La versión de la app está en [`src/fiscalberry/version.py`](../src/fiscalberry/version.py).
 
----
-
-## 📍 Ubicación del Proyecto
-
-```
-.
-```
+Por qué está armado así, los permisos y la versión mínima de Android:
+[android-arquitectura.md](android-arquitectura.md). La variante que se instala en
+los equipos con Android 7.0 o más nuevo, su build y su publicación:
+[android-google-play.md](android-google-play.md).
 
 ---
 
@@ -20,12 +16,18 @@ Fiscalberry es un **servidor de impresión fiscal** que funciona como intermedia
 
 ### Variantes de Build
 
-| Variante        | Spec File                    | Descripción             | Tamaño APK |
-| --------------- | ---------------------------- | ----------------------- | ---------- |
-| **Android UI**  | `buildozer.ui.android.spec`  | Con Kivy GUI completa   | ~49 MB     |
-| **Android CLI** | `buildozer.cli.android.spec` | Headless (sin UI)       | ~12-15 MB  |
-| **Desktop GUI** | `fiscalberry-gui.spec`       | Kivy para Windows/Linux | -          |
-| **Desktop CLI** | `fiscalberry-cli.spec`       | Terminal pura           | -          |
+| Variante | Spec | Descripción | Quién la compila |
+| -------- | ---- | ----------- | ---------------- |
+| **Android, Google Play (la principal)** | `buildozer.play.android.spec` | Kivy, Android 7.0+. Arranca sola al prender el equipo, tiene vigía y avisa si deja de imprimir | `android-play.yml` |
+| Android, APK de GitHub (variante vieja) | `buildozer.ui.android.spec` | Kivy, Android 5.1+. **Sin** receptor de arranque, vigía ni avisos: después de reiniciar el equipo no imprime hasta que alguien abre la app | `build-release.yml` |
+| Android, sin pantalla | `buildozer.cli.android.spec` | Headless (sin UI) | ningún workflow, a mano |
+| Escritorio con pantalla | `fiscalberry-gui.spec` | Kivy para Windows/Linux | `build-release.yml` |
+| Escritorio, consola | `fiscalberry-cli.spec` | Terminal pura | `build-release.yml` |
+
+Este documento describe la variante de Google Play. Donde algo no vale para el
+APK de GitHub, lo dice; la lista completa está en
+["Lo que el APK de GitHub Releases no hace"](android-google-play.md#lo-que-el-apk-de-github-releases-no-hace).
+Para esa variante lo recomendado es hacerle solo arreglos de seguridad.
 
 ---
 
@@ -33,9 +35,16 @@ Fiscalberry es un **servidor de impresión fiscal** que funciona como intermedia
 
 ```
 fiscalberry/
-├── buildozer.ui.android.spec      # Config Android UI (principal)
-├── buildozer.cli.android.spec     # Config Android CLI (headless)
-├── my_recipes/                    # Recipes customizados p4a
+├── buildozer.play.android.spec    # Android, Google Play (la principal)
+├── buildozer.ui.android.spec      # Android, APK de GitHub (variante vieja)
+├── buildozer.cli.android.spec     # Android sin pantalla (headless)
+├── buildozer.spec                 # Lo pisan los builds: no se edita
+├── android_src/                   # Java propio, solo de la variante de Play:
+│                                  #   arranque, servicio, vigía y avisos
+├── p4a_hooks/                     # Ajustan y controlan el manifest al compilar
+├── build_tools/                   # Control del APK, firma, pruebas en emulador,
+│                                  #   servidores de prueba y versiones fijadas
+├── my_recipes/                    # Recipes de p4a para la variante vieja
 │   ├── jpeg/                      # Fix para libjpeg
 │   ├── kivy/                      # Fix compilación Kivy
 │   └── pyjnius/                   # Fix pyjnius
@@ -43,7 +52,7 @@ fiscalberry/
 │   ├── main.py                    # Entry point Android UI
 │   ├── main_headless.py           # Entry point Android CLI
 │   └── fiscalberry/
-│       ├── version.py             # VERSION = "2.0.1"
+│       ├── version.py             # La versión, para todas las plataformas
 │       ├── android/               # ← CÓDIGO ESPECÍFICO ANDROID
 │       │   ├── permissions.py     # Permisos que se piden al usuario
 │       │   ├── salud.py           # Batería, segundo plano y notificaciones
@@ -55,7 +64,7 @@ fiscalberry/
 │       │       ├── service.py     # Foreground service CLI
 │       │       └── crash_reporter.py
 │       ├── ui/                    # UI Kivy (compartida Desktop/Android)
-│       │   ├── fiscalberry_app.py # FiscalberryApp (846 líneas)
+│       │   ├── fiscalberry_app.py # FiscalberryApp
 │       │   ├── adopt_screen.py
 │       │   ├── main_screen.py
 │       │   ├── log_screen.py
@@ -78,55 +87,32 @@ fiscalberry/
 
 ---
 
-## 🔧 Configuración de Buildozer (Android UI)
+## 🔧 Configuración de Buildozer
 
-### Archivo: [buildozer.ui.android.spec](buildozer.ui.android.spec)
+La fuente es cada spec: permisos, dependencias y niveles de API se leen ahí, no
+se copian acá.
 
-#### Identificadores
+| | [buildozer.play.android.spec](../buildozer.play.android.spec) | [buildozer.ui.android.spec](../buildozer.ui.android.spec) (vieja) |
+| --- | --- | --- |
+| Paquete | `com.paxapos.fiscalberry` | el mismo |
+| Target (`android.api`) | 36 (Android 16) | 35 (Android 15) |
+| Mínimo (`android.minapi`) | 24 (Android 7.0) | 22 (Android 5.1) |
+| Arquitecturas | arm64-v8a, armeabi-v7a, x86_64 | arm64-v8a, armeabi-v7a |
+| Código Java propio | `android_src/` | no lleva |
+| Hook | `p4a_hooks/play_manifest_hook.py` | `p4a_hooks/manifest_hook.py` |
+| Bootstrap | `sdl2` (lo necesita Kivy) | `sdl2` |
 
-- **Package**: `com.paxapos.fiscalberry`
-- **Title**: `Fiscalberry`
-
-#### Compatibilidad Android
-
-| Parámetro         | Valor                    | Descripción                          |
-| ----------------- | ------------------------ | ------------------------------------ |
-| `android.api`     | 35                       | Target API (Android 16)              |
-| `android.minapi`  | 22                       | Min API (Android 5.1.1 - POS Payway) |
-| `android.ndk_api` | 22                       | NDK API para compatibilidad          |
-| `android.archs`   | `arm64-v8a, armeabi-v7a` | Arquitecturas soportadas             |
-
-#### Permisos Declarados
-
-```
-INTERNET, FOREGROUND_SERVICE, ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE,
-WAKE_LOCK, READ_EXTERNAL_STORAGE, WRITE_EXTERNAL_STORAGE,
-BLUETOOTH, BLUETOOTH_ADMIN, BLUETOOTH_SCAN, BLUETOOTH_CONNECT,
-ACCESS_COARSE_LOCATION, ACCESS_FINE_LOCATION,
-REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
-```
-
-#### Dependencias Principales
-
-```python
-requirements = hostpython3,python3,kivy,python-escpos,python-barcode,
-               appdirs,argcomplete,importlib-resources,pyyaml,setuptools,
-               six,qrcode,pillow,pyserial,pyusb,python-socketio[client],
-               python-engineio,bidict,simple-websocket,wsproto,h11,
-               requests,urllib3,certifi,idna,chardet,platformdirs,
-               pyjnius,pika,filetype
-```
-
-#### Servicio Foreground
-
-```ini
-services = fiscalberryservice:fiscalberry/android/app/service.py:foreground:sticky
-```
-
-#### Bootstrap
-
-- **UI**: `sdl2` (requerido para Kivy)
-- **CLI**: `webview` (sin gráficos)
+- **Permisos**: qué pide la variante de Play y para qué está en
+  [android-arquitectura.md](android-arquitectura.md#permisos). La vieja declara
+  además ubicación, almacenamiento, alarmas exactas y
+  `REQUEST_INSTALL_PACKAGES`, que Google Play no acepta: no sirve de punto de
+  partida para un spec de la tienda.
+- **Dependencias** (`requirements`): dos que no pueden faltar son `paho-mqtt`
+  (sin ella no hay MQTT y no llega ningún ticket) y `websocket-client` (sin ella
+  Socket.IO queda siempre en *polling*).
+- **Servicio en primer plano**: el tipo (`connectedDevice`) y la clase Java
+  (`FiscalberryService`) los pone el spec de Play. La vieja usa el servicio de
+  python-for-android tal cual.
 
 ---
 
@@ -134,14 +120,14 @@ services = fiscalberryservice:fiscalberry/android/app/service.py:foreground:stic
 
 ### 1. Entry Points
 
-#### [src/main.py](src/main.py) - Android UI
+#### [src/main.py](../src/main.py) - Android UI
 
 ```python
 # Redirige a fiscalberry.android.app.main
 runpy.run_module('fiscalberry.android.app.main', run_name='__main__')
 ```
 
-#### [src/main_headless.py](src/main_headless.py) - Android CLI
+#### [src/main_headless.py](../src/main_headless.py) - Android CLI
 
 ```python
 # Redirige a fiscalberry.android.headless.main
@@ -150,7 +136,7 @@ runpy.run_module('fiscalberry.android.headless.main', run_name='__main__')
 
 ### 2. Permisos que se piden al usuario
 
-#### [permissions.py](src/fiscalberry/android/permissions.py)
+#### [permissions.py](../src/fiscalberry/android/permissions.py)
 
 Qué permisos hacen falta depende de la versión de Android, y solo se piden los
 que el APK instalado declara (la variante de Play no declara almacenamiento,
@@ -177,23 +163,25 @@ problema 3).
 
 ### 3. Servicio de impresión
 
-#### [android/app/service.py](src/fiscalberry/android/app/service.py)
+#### [android/app/service.py](../src/fiscalberry/android/app/service.py)
 
 Corre en otro proceso (`com.paxapos.fiscalberry:service_fiscalberryservice`),
 como servicio en primer plano, y es el dueño de Socket.IO y de MQTT. La
 pantalla no abre conexiones: lee el estado que el servicio publica en
 `service_status.json` (ver
-[conexion-y-estado-del-servicio.md](conexion-y-estado-del-servicio.md)).
+[conexion-y-estado-del-servicio.md](conexion-y-estado-del-servicio.md)). La
+excepción es la vinculación: con el equipo sin vincular y el servicio detenido,
+la pantalla abre un Socket.IO solo para recibirla.
 
 Cómo se mantiene vivo está en "El servicio en segundo plano", más abajo.
 
-#### [android/headless/service.py](src/fiscalberry/android/headless/service.py) - CLI
+#### [android/headless/service.py](../src/fiscalberry/android/headless/service.py) - CLI
 
 Similar pero más simple, delega a `headless/main.py`.
 
 ### 4. FiscalberryApp (UI Kivy)
 
-#### [fiscalberry_app.py](src/fiscalberry/ui/fiscalberry_app.py)
+#### [fiscalberry_app.py](../src/fiscalberry/ui/fiscalberry_app.py)
 
 En Android la pantalla solo muestra: no arma el servicio ni abre conexiones del
 camino de impresión, y no carga esas librerías. Qué muestra y cómo lo decide
@@ -325,18 +313,26 @@ BluetoothSocket = autoclass('android.bluetooth.BluetoothSocket')
 
 ## 🛠️ Comandos de Build
 
-### Build UI (con Kivy)
+Buildozer lee siempre `buildozer.spec`: no tiene una opción para elegir otro
+archivo. Como hacen los workflows, primero se copia encima el spec de la variante.
+`buildozer.spec` está versionado: esa copia no se commitea.
+
+### Variante de Google Play (la principal)
 
 ```bash
-cd .
-buildozer -v android debug -c buildozer.ui.android.spec
+cp buildozer.play.android.spec buildozer.spec
+export PIP_CONSTRAINT="$PWD/build_tools/p4a_pip_constraints.txt"
+buildozer -v android debug
 ```
 
-### Build CLI (headless)
+El App Bundle firmado para subir a Play sale del workflow: ver
+[android-google-play.md](android-google-play.md#cómo-sacar-el-app-bundle-para-subir-a-play).
+
+### Variante vieja (APK de GitHub) y sin pantalla
 
 ```bash
-cd .
-buildozer -v android debug -c buildozer.cli.android.spec
+cp buildozer.ui.android.spec buildozer.spec    # o buildozer.cli.android.spec
+buildozer -v android debug
 ```
 
 ### Limpiar cache
@@ -368,8 +364,11 @@ Los logs de la app están en su carpeta privada
 
 ### 2. El servicio deja de imprimir con la pantalla apagada
 
-- **Causa**: casi nunca es el reposo de Android (Doze): un servicio en primer
-  plano conserva la red. Lo que pasa es que el proceso muere (falta de
+- **Causa**: casi nunca es el reposo (Doze). En Android sin modificar, un
+  servicio en primer plano conserva la red y la CPU que tenga retenida durante
+  el reposo, aunque la app no tenga la exención de batería. La documentación
+  oficial de Android solo lo garantiza con la exención, y algunos fabricantes
+  son más estrictos. Lo que suele pasar es que el proceso muere (falta de
   memoria, un limpiador del fabricante, un error) y Android no lo deja volver
   a primer plano sin "sin restricciones de batería"; o que la CPU o el WiFi se
   duermen y las conexiones se caen
@@ -400,7 +399,7 @@ Los logs de la app están en su carpeta privada
 
 ### 4. Kivy crash con Python 3.12
 
-- **Documentado en**: [PROBLEMA_KIVY_PYTHON312_ANDROID.md](docs/PROBLEMA_KIVY_PYTHON312_ANDROID.md)
+- **Dónde**: solo en la variante vieja (python-for-android v2024.01.21)
 - **Solución**: Recipes customizados en `my_recipes/`
 
 ---
@@ -529,7 +528,7 @@ con el servicio.
 
 ### Salud: lo que le deja a Android cortar el servicio
 
-[salud.py](src/fiscalberry/android/salud.py) lee del sistema:
+[salud.py](../src/fiscalberry/android/salud.py) lee del sistema:
 
 | Clave                        | Qué es                                              | Android |
 | ---------------------------- | --------------------------------------------------- | ------- |
@@ -630,12 +629,13 @@ instalar.
 
 ## 📚 Documentación Adicional
 
-| Documento                                                                                                           | Descripción          |
-| ------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| [GUIA_COMPLETA_COMPILACION_ANDROID.md](docs/GUIA_COMPLETA_COMPILACION_ANDROID.md) | 60KB guía exhaustiva |
-| [ANDROID_BACKGROUND_EXECUTION.md](docs/ANDROID_BACKGROUND_EXECUTION.md)           | Servicios background |
-| [KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)                                       | Base de conocimiento |
-| [Comandos_Basicos.md](docs/Comandos_Basicos.md)                                   | Comandos rápidos     |
+| Documento | Descripción |
+| --------- | ----------- |
+| [android-arquitectura.md](android-arquitectura.md) | Por qué está armado así, permisos y versión mínima |
+| [android-google-play.md](android-google-play.md) | La variante de Google Play: vigía, build, pruebas y publicación |
+| [conexion-y-estado-del-servicio.md](conexion-y-estado-del-servicio.md) | Socket.IO, el archivo de estado y qué muestra la pantalla |
+| [rabbitmq_error_handling.md](rabbitmq_error_handling.md) | MQTT y el spooler |
+| [Comandos_Basicos.md](Comandos_Basicos.md) | Comandos rápidos |
 
 ---
 
@@ -645,28 +645,31 @@ Al trabajar en Fiscalberry Android, estos son los archivos más importantes:
 
 ### Entry Points
 
-- [src/main.py](src/main.py)
-- [src/main_headless.py](src/main_headless.py)
+- [src/main.py](../src/main.py)
+- [src/main_headless.py](../src/main_headless.py)
 
 ### Android Específico
 
-- [android/app/service.py](src/fiscalberry/android/app/service.py)
-- [android/headless/service.py](src/fiscalberry/android/headless/service.py)
-- [android/permissions.py](src/fiscalberry/android/permissions.py)
-- [android/salud.py](src/fiscalberry/android/salud.py)
+- [android/app/service.py](../src/fiscalberry/android/app/service.py)
+- [android/headless/service.py](../src/fiscalberry/android/headless/service.py)
+- [android/permissions.py](../src/fiscalberry/android/permissions.py)
+- [android/salud.py](../src/fiscalberry/android/salud.py)
 
 ### UI (Kivy)
 
-- [ui/fiscalberry_app.py](src/fiscalberry/ui/fiscalberry_app.py)
-- [ui/kv/](src/fiscalberry/ui/kv)
+- [ui/fiscalberry_app.py](../src/fiscalberry/ui/fiscalberry_app.py)
+- [ui/kv/](../src/fiscalberry/ui/kv)
 
 ### Core (compartido)
 
-- [common/service_controller.py](src/fiscalberry/common/service_controller.py)
-- [common/Configberry.py](src/fiscalberry/common/Configberry.py)
-- [common/bluetooth_printer.py](src/fiscalberry/common/bluetooth_printer.py)
+- [common/service_controller.py](../src/fiscalberry/common/service_controller.py)
+- [common/Configberry.py](../src/fiscalberry/common/Configberry.py)
+- [common/bluetooth_printer.py](../src/fiscalberry/common/bluetooth_printer.py)
 
 ### Configuración Build
 
-- [buildozer.ui.android.spec](buildozer.ui.android.spec)
-- [buildozer.cli.android.spec](buildozer.cli.android.spec)
+- [buildozer.play.android.spec](../buildozer.play.android.spec)
+- [p4a_hooks/play_manifest_hook.py](../p4a_hooks/play_manifest_hook.py)
+- [android_src/](../android_src)
+- [buildozer.ui.android.spec](../buildozer.ui.android.spec) (variante vieja)
+- [buildozer.cli.android.spec](../buildozer.cli.android.spec)
