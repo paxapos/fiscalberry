@@ -57,6 +57,18 @@ class Android:
         _esperar_los_pedidos()
         return resultado
 
+    def abrir_la_app(self):
+        """Con el equipo vinculado, la app pide el servicio al abrirse."""
+        self.servicio.iniciar()
+        _esperar_los_pedidos()
+
+    def publica_durante(self, segundos):
+        """El servicio publica, y la pantalla lo sondea cada 2 s."""
+        self.estado = dict(ESTADO)
+        for _ in range(0, segundos, 2):
+            assert self.revisar() is None
+            self.reloj.pasan(2)
+
 
 def _esperar_los_pedidos():
     """El pedido a Android corre en su propio hilo: se espera a que termine."""
@@ -75,30 +87,86 @@ def test_con_estado_fresco_no_hay_nada_que_hacer(android):
 
     assert android.revisar() is None
     assert android.inicios == 0
+    assert android.servicio.corriendo() is True
 
 
-def test_recien_abierta_la_app_le_da_tiempo_al_servicio_para_arrancar(android):
+def test_recien_pedido_se_le_da_tiempo_para_arrancar(android):
+    """Al abrir la app el servicio tarda unos segundos en publicar."""
+    android.abrir_la_app()
+
     for _ in range(14):
         assert android.revisar() == (pantalla.INICIANDO, None)
         android.reloj.pasan(2)
 
-    assert android.inicios == 0
+    assert android.inicios == 1
+    assert android.servicio.corriendo() is False
 
 
-def test_pasado_el_plazo_lo_da_por_caido_y_lo_vuelve_a_iniciar(android):
-    android.revisar()
+def test_pasado_el_plazo_lo_da_por_caido_y_lo_vuelve_a_pedir(android):
+    android.abrir_la_app()
     android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
 
-    motivo, reinicio_en = android.revisar()
+    assert android.revisar() == (pantalla.CAIDO, None), "se está volviendo a iniciar"
+    assert android.inicios == 2
 
-    assert motivo == pantalla.CAIDO
-    assert android.inicios == 1
-    assert reinicio_en == pytest.approx(ServicioAndroid.ESPERA_MINIMA_SECONDS)
+
+def test_si_el_servicio_deja_de_publicar_se_lo_pide_enseguida_y_figura_caido(android):
+    """Android lo cerró con la app a la vista. Antes la pantalla decía
+    "Iniciando…" medio minuto sin haber pedido nada, y recién después lo
+    volvía a iniciar."""
+    android.abrir_la_app()
+    android.publica_durante(600)
+
+    android.estado = None
+
+    assert android.revisar() == (pantalla.CAIDO, None)
+    assert android.inicios == 2
+    assert android.servicio.corriendo() is False
+
+
+def test_un_servicio_que_arranca_y_se_cae_enseguida_no_queda_en_iniciando(android):
+    """Arranca, publica unos segundos y se vuelve a caer, una y otra vez: la
+    pantalla lo muestra caído y los pedidos se siguen espaciando."""
+    android.abrir_la_app()
+    momentos = []
+
+    for _ in range(200):
+        android.publica_durante(4)
+        android.estado = None
+        for _ in range(10):
+            antes = android.inicios
+            motivo, _ = android.revisar()
+            assert motivo == pantalla.CAIDO
+            if android.inicios != antes:
+                momentos.append(android.reloj.ahora)
+            android.reloj.pasan(2)
+
+    esperas = [b - a for a, b in zip(momentos, momentos[1:])]
+    assert esperas[0] >= ServicioAndroid.ESPERA_MINIMA_SECONDS
+    assert max(esperas) > ServicioAndroid.ESPERA_MAXIMA_SECONDS / 2, "no vuelve al mínimo"
+
+
+def test_despues_de_un_rato_publicando_la_proxima_caida_empieza_de_cero(android):
+    android.abrir_la_app()
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+    for _ in range(4):
+        android.revisar()
+        android.reloj.pasan(ServicioAndroid.ESPERA_MAXIMA_SECONDS)
+    pedidos = android.inicios
+
+    android.publica_durante(ServicioAndroid.ESTABLE_SECONDS + 10)
+    android.estado = None
+
+    android.revisar()
+    assert android.inicios == pedidos + 1
+    android.reloj.pasan(ServicioAndroid.ESPERA_MINIMA_SECONDS)
+    android.revisar()
+    assert android.inicios == pedidos + 2
 
 
 def test_no_insiste_en_cada_sondeo_y_espacia_cada_vez_mas(android):
     """Si Android no lo deja arrancar, pedirlo cada 2 s no ayuda a nadie."""
-    android.revisar()
+    android.abrir_la_app()
     android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
 
     momentos = []
@@ -115,51 +183,37 @@ def test_no_insiste_en_cada_sondeo_y_espacia_cada_vez_mas(android):
     assert esperas[-1] >= ServicioAndroid.ESPERA_MAXIMA_SECONDS
 
 
-def test_la_cuenta_regresiva_baja_entre_un_inicio_y_el_siguiente(android):
-    android.revisar()
+def test_tras_un_pedido_dice_que_esta_iniciando_y_despues_cuanto_falta(android):
+    """Mientras el pedido puede estar andando no hay cuenta regresiva; pasado
+    ese plazo, los segundos hasta el próximo."""
+    android.abrir_la_app()
     android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
-    android.revisar()
-    android.reloj.pasan(10)
+    android.revisar()                                       # pide; el próximo, en 30 s
+    android.reloj.pasan(ServicioAndroid.ESPERA_MINIMA_SECONDS)
+    assert android.revisar() == (pantalla.CAIDO, None)      # pide; el próximo, en 60 s
+    assert android.inicios == 3
 
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS - 1)
+    assert android.revisar() == (pantalla.CAIDO, None)
+
+    android.reloj.pasan(11)
     motivo, reinicio_en = android.revisar()
-
     assert motivo == pantalla.CAIDO
-    assert reinicio_en == pytest.approx(ServicioAndroid.ESPERA_MINIMA_SECONDS - 10)
-    assert android.inicios == 1
+    assert reinicio_en == pytest.approx(20)
+    assert android.inicios == 3
 
 
 def test_en_un_equipo_sin_vincular_no_inicia_nada(android):
-    android.revisar(vinculado=False)
+    assert android.revisar(vinculado=False) == (pantalla.CAIDO, None)
     android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS + 500)
 
     assert android.revisar(vinculado=False) == (pantalla.CAIDO, None)
     assert android.inicios == 0
 
 
-def test_cuando_el_servicio_vuelve_la_proxima_caida_empieza_de_cero(android):
-    android.revisar()
-    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
-    android.revisar()
-    android.reloj.pasan(40)
-    android.revisar()
-    assert android.inicios == 2
-
-    android.estado = dict(ESTADO)
-    assert android.revisar() is None
-    android.estado = None
-
-    assert android.revisar() == (pantalla.INICIANDO, None)
-    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
-    _, reinicio_en = android.revisar()
-    assert android.inicios == 3
-    assert reinicio_en == pytest.approx(ServicioAndroid.ESPERA_MINIMA_SECONDS)
-
-
-def test_cuando_la_pantalla_pide_el_servicio_el_plazo_empieza_de_nuevo(android):
+def test_cuando_la_pantalla_pide_el_servicio_hay_un_plazo_nuevo(android):
     """Recién vinculado, o al volver al frente: hay un pedido recién hecho y
     todavía no es un servicio caído."""
-    android.revisar(vinculado=False)
-    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS * 10)
     assert android.revisar(vinculado=False) == (pantalla.CAIDO, None)
 
     android.servicio.iniciar()
@@ -170,6 +224,25 @@ def test_cuando_la_pantalla_pide_el_servicio_el_plazo_empieza_de_nuevo(android):
     android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS - 1)
     assert android.revisar() == (pantalla.INICIANDO, None)
     assert android.inicios == 1
+
+
+def test_al_volver_al_frente_los_pedidos_arrancan_de_nuevo_seguidos(android):
+    """Es cuando Android deja iniciarlo: no se espera lo que faltaba."""
+    android.abrir_la_app()
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+    for _ in range(5):
+        android.revisar()
+        android.reloj.pasan(ServicioAndroid.ESPERA_MAXIMA_SECONDS)
+    pedidos = android.inicios
+
+    android.servicio.iniciar()
+    _esperar_los_pedidos()
+    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
+    android.revisar()
+    android.reloj.pasan(ServicioAndroid.ESPERA_MINIMA_SECONDS)
+    android.revisar()
+
+    assert android.inicios == pedidos + 3
 
 
 def test_el_pedido_a_android_no_corre_en_el_hilo_que_lo_hace():
@@ -193,17 +266,17 @@ def test_el_pedido_a_android_no_corre_en_el_hilo_que_lo_hace():
 
 def test_si_android_no_deja_iniciarlo_queda_en_el_log_y_se_sigue(android, caplog):
     android.falla = RuntimeError("ForegroundServiceStartNotAllowedException")
-    android.revisar()
-    android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
 
     with caplog.at_level("WARNING"):
+        android.abrir_la_app()
+        android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
         motivo, _ = android.revisar()
 
     assert motivo == pantalla.CAIDO
     assert "ForegroundServiceStartNotAllowedException" in caplog.text
     android.reloj.pasan(ServicioAndroid.ESPERA_MINIMA_SECONDS)
     android.revisar()
-    assert android.inicios == 2
+    assert android.inicios == 3
 
 
 def test_en_android_el_estado_sale_del_archivo_que_publica_el_servicio(monkeypatch):

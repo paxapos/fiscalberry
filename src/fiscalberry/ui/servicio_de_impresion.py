@@ -182,14 +182,17 @@ class ServicioAndroid:
 
     se_detiene_desde_la_pantalla = False
 
-    # Cuánto se espera el primer estado antes de dar al servicio por caído.
-    # Arrancar el proceso (desempaquetar, importar) lleva varios segundos en
-    # un equipo lento, y recién ahí publica.
+    # Cuánto se le da a un pedido de inicio para que el servicio publique su
+    # primer estado. Arrancar el proceso (desempaquetar, importar) lleva
+    # varios segundos en un equipo lento.
     GRACIA_SECONDS = 30
     # Entre un pedido de inicio y el siguiente, mientras siga sin publicar.
     # Si Android no lo deja arrancar, insistir seguido no cambia nada.
     ESPERA_MINIMA_SECONDS = 30
     ESPERA_MAXIMA_SECONDS = 300
+    # Cuánto tiene que publicar sin cortes para que la próxima caída vuelva a
+    # la espera mínima. Uno que arranca y se cae enseguida no la reinicia.
+    ESTABLE_SECONDS = 60
 
     def __init__(self, reloj=time.monotonic, lanzar=None, leer=None, jitter=0.2):
         self._reloj = reloj
@@ -198,13 +201,19 @@ class ServicioAndroid:
         self._leer = leer or _leer_estado_publicado
         self._esperas = Reintentos(minimo=self.ESPERA_MINIMA_SECONDS,
                                    maximo=self.ESPERA_MAXIMA_SECONDS, jitter=jitter)
-        self._sin_estado_desde = None
+        # Desde cuándo publica sin cortes; None si no está publicando.
+        self._publica_desde = None
+        # El último pedido de inicio que sigue sin respuesta, y si lo hizo la
+        # pantalla (al abrir, al vincular, al volver al frente) o el sondeo.
+        self._pedido_en = None
+        self._pedido_por_la_pantalla = False
         self._proximo_inicio = None
-        self._lock = threading.Lock()
+        # Reentrante: `revisar` e `iniciar` terminan en `preparar`.
+        self._lock = threading.RLock()
         self._hilo = None
 
     def corriendo(self):
-        return self._sin_estado_desde is None
+        return self._publica_desde is not None
 
     def preparar(self):
         """
@@ -236,56 +245,68 @@ class ServicioAndroid:
         Lo llama el sondeo de la pantalla con el estado recién leído. Devuelve
         None si el servicio está publicando; si no, `(motivo, reinicio_en)`.
 
-        Un servicio que no publica se da por caído pasado el plazo de gracia.
-        En un equipo vinculado se le pide a Android que lo inicie, cada vez más
-        espaciado. Solo se inicia, nunca se lo detiene: si el proceso sigue
+        Un servicio que no publica está caído, salvo que la pantalla lo acabe
+        de pedir: ahí se le da el plazo de gracia. En un equipo vinculado se
+        le pide a Android que lo inicie, enseguida la primera vez y después
+        cada vez más espaciado; `reinicio_en` son los segundos hasta el
+        próximo pedido, o None mientras el último todavía puede estar
+        arrancando. Solo se inicia, nunca se lo detiene: si el proceso sigue
         vivo, el pedido no hace nada.
         """
-        ahora = self._reloj()
-        if estado is not None:
-            self._sin_estado_desde = None
-            self._proximo_inicio = None
-            self._esperas.reiniciar()
-            return None
+        with self._lock:
+            ahora = self._reloj()
+            if estado is not None:
+                if self._publica_desde is None:
+                    self._publica_desde = ahora
+                elif ahora - self._publica_desde >= self.ESTABLE_SECONDS:
+                    self._esperas.reiniciar()
+                self._pedido_en = None
+                return None
 
-        if self._sin_estado_desde is None:
-            self._sin_estado_desde = ahora
-        if ahora - self._sin_estado_desde < self.GRACIA_SECONDS:
-            return INICIANDO, None
-        if not vinculado:
-            return CAIDO, None
+            self._publica_desde = None
+            arrancando = (self._pedido_en is not None
+                          and ahora - self._pedido_en < self.GRACIA_SECONDS)
+            if arrancando and self._pedido_por_la_pantalla:
+                return INICIANDO, None
+            if not vinculado:
+                return CAIDO, None
 
-        if self._proximo_inicio is None or ahora >= self._proximo_inicio:
-            logger.warning("El servicio de impresión no publica su estado: "
-                           "se le pide a Android que lo inicie.")
-            self._pedir()
-            self._proximo_inicio = ahora + self._esperas.proxima_espera()
-        return CAIDO, self._proximo_inicio - ahora
+            if self._proximo_inicio is None or ahora >= self._proximo_inicio:
+                logger.warning("El servicio de impresión no publica su estado: "
+                               "se le pide a Android que lo inicie.")
+                arrancando = self._pedir(ahora, por_la_pantalla=False)
+                self._proximo_inicio = ahora + self._esperas.proxima_espera()
+            return CAIDO, (None if arrancando else self._proximo_inicio - ahora)
 
     def iniciar(self):
         """
         La pantalla pide el servicio: al abrir, al vincular el equipo y cada
-        vez que vuelve al frente. El plazo de gracia empieza de nuevo, porque
-        hay un pedido recién hecho.
+        vez que vuelve al frente, que es cuando Android deja iniciarlo. Si no
+        publica dentro del plazo de gracia, los pedidos del sondeo arrancan
+        de nuevo desde la espera mínima.
         """
-        self._sin_estado_desde = None
-        self._proximo_inicio = None
-        self._esperas.reiniciar()
-        self._pedir()
+        with self._lock:
+            self._proximo_inicio = None
+            self._esperas.reiniciar()
+            self._pedir(self._reloj(), por_la_pantalla=True)
 
-    def _pedir(self):
-        """Pide el inicio en otro hilo. Con un pedido en curso, no hace otro."""
+    def _pedir(self, ahora, por_la_pantalla):
+        """
+        Pide el inicio en otro hilo y devuelve True si el pedido salió (o ya
+        había uno en curso).
+        """
         if not self.preparar():
             logger.warning("El inicio del servicio de impresión no está preparado: "
                            "se vuelve a pedir desde el hilo de la pantalla.")
-            return
-        with self._lock:
-            if self._hilo is not None and self._hilo.is_alive():
-                return
+            return False
+        self._pedido_en = ahora
+        self._pedido_por_la_pantalla = por_la_pantalla
+        if self._hilo is None or not self._hilo.is_alive():
             # Con target: ver segundo_plano.en_segundo_plano.
             self._hilo = threading.Thread(target=self._pedir_inicio, daemon=True,
                                           name=HILO_DEL_PEDIDO)
             self._hilo.start()
+        return True
 
     def _pedir_inicio(self):
         try:

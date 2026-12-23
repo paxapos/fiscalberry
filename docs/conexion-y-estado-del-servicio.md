@@ -279,15 +279,23 @@ A `proximo_intento_en` se le resta lo que pasó desde el `ts` del estado.
 
 Estado ausente o viejo quiere decir que el servicio no está corriendo.
 
-- **Android**: durante los primeros 30 s desde el último pedido de inicio
-  (`ServicioAndroid.GRACIA_SECONDS`) se muestra "Iniciando el servicio de
-  impresión…": arrancar el proceso lleva varios segundos. Pasado ese plazo
-  dice "El servicio de impresión no está corriendo" y, si el equipo está
-  vinculado, vuelve a pedírselo a Android cada vez más espaciado (30 s, 60 s,
-  120 s… hasta 5 min), mostrando cuánto falta. Solo inicia, nunca detiene: si
-  el proceso sigue vivo, el pedido no hace nada. Cada vez que la pantalla pide
-  el servicio (al abrir, al vincular, al volver al frente) el plazo empieza de
-  nuevo.
+- **Android**: un servicio que publicaba y deja de hacerlo se muestra enseguida
+  como "El servicio de impresión no está corriendo" y, si el equipo está
+  vinculado, en ese mismo sondeo se le pide a Android que lo inicie. Mientras
+  siga sin publicar se lo vuelve a pedir cada vez más espaciado (30 s, 60 s,
+  120 s… hasta 5 min): los primeros 30 s después de cada pedido dice "Se está
+  volviendo a iniciar…" y después cuánto falta para el próximo. Solo inicia,
+  nunca detiene: si el proceso sigue vivo, el pedido no hace nada.
+  - El espaciado vuelve al mínimo recién cuando el servicio publicó 60 s
+    seguidos (`ServicioAndroid.ESTABLE_SECONDS`): uno que arranca y se cae
+    enseguida se ve caído y recibe pedidos cada vez más espaciados.
+  - "Iniciando el servicio de impresión…" (ámbar) solo se muestra cuando lo
+    pidió la pantalla (al abrir, al vincular, al volver al frente), durante
+    los 30 s siguientes (`GRACIA_SECONDS`): arrancar el proceso lleva varios
+    segundos. Si no publica en ese plazo pasa a caído y los pedidos empiezan
+    de nuevo desde el espaciado mínimo: volver al frente es el momento en que
+    Android deja iniciarlo.
+  - En un equipo sin vincular no se pide nada.
 - **Escritorio**: "Servicio detenido", con el botón "Iniciar servicio". No se
   inicia solo: lo detuvo quien está frente a la pantalla.
 
