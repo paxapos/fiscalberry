@@ -13,7 +13,7 @@ source.main_py = main_headless.py
 
 # Extensions (sin .kv - no hay UI)
 source.include_exts = py,json,pem,crt,ico
-source.include_patterns = assets/*, capabilities.json
+source.include_patterns = assets/*
 
 # Version
 version.regex = VERSION = ['"](.*)['"]

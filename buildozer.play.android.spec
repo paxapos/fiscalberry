@@ -29,7 +29,7 @@ package.domain = com.paxapos
 source.dir = src
 source.main_py = main.py
 source.include_exts = py,png,jpg,kv,atlas,json,svg,pem,crt,ico
-source.include_patterns = assets/*, capabilities.json
+source.include_patterns = assets/*
 
 version.regex = VERSION = ['"](.*)['"]
 version.filename = %(source.dir)s/fiscalberry/version.py
