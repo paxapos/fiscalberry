@@ -620,12 +620,12 @@ for muerte in 1 2 3; do
     sleep 10
 done
 echo "  CPU después: $(durmio)"
-if ! LIMITE_ADB=30 adb shell true >/dev/null 2>&1; then
+if ! responde; then
     # Desde afuera, como quien toca el botón de encendido: distingue un equipo
     # dormido (vuelve) de un emulador colgado (no vuelve).
     timeout 20 "$ADB" emu event send EV_KEY:KEY_POWER:1 EV_KEY:KEY_POWER:0 >/dev/null 2>&1 || true
     sleep 5
-    if LIMITE_ADB=60 adb shell true >/dev/null 2>&1; then
+    if responde; then
         echo "  aviso: el equipo estaba dormido, no colgado: volvió con el botón de encendido"
     else
         echo "  aviso: ni con el botón de encendido volvió: el emulador está colgado"
