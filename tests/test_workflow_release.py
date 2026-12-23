@@ -145,3 +145,68 @@ def test_completar_desde_otra_rama_corta_antes_de_compilar(workflow, tmp_path, r
     resultado = _correr(paso["run"], tmp_path, GITHUB_REF=rama, COMPLETAR_TAG=tag)
 
     assert (resultado.returncode == 0) is sigue, resultado.stdout
+
+
+def test_solo_los_jobs_que_publican_pueden_escribir_en_el_repositorio(workflow):
+    assert workflow["permissions"] == {"contents": "read"}
+    escriben = {nombre for nombre, job in workflow["jobs"].items()
+                if (job.get("permissions") or {}).get("contents") == "write"}
+    assert escriben == {"create-release", "completar-release"}
+
+
+def test_las_acciones_de_terceros_van_fijas_a_un_commit(workflow):
+    """Una etiqueta o una rama las puede mover su dueño, y estas reciben las
+    credenciales de firma o el permiso para publicar."""
+    usadas = [paso["uses"] for job in workflow["jobs"].values()
+              for paso in job.get("steps", []) if "uses" in paso]
+    de_terceros = [accion for accion in usadas if not accion.startswith("actions/")]
+    assert de_terceros
+    for accion in de_terceros:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", accion), accion
+
+
+# ---------------------------------------------------------------------------
+# La firma del APK
+# ---------------------------------------------------------------------------
+
+def test_la_clave_de_android_solo_la_ve_el_paso_que_firma(android):
+    """El build instala y corre paquetes de internet: compila sin firmar."""
+    con_secretos = [paso.get("name") for paso in android["steps"]
+                    if re.search(r"\$\{\{ *secrets\.", yaml.safe_dump(paso, width=10000))]
+    assert con_secretos == ["Firmar el APK"]
+    assert "P4A_RELEASE" not in yaml.safe_dump(android)
+    orden = _orden(android)
+    assert (orden.index("Build Android APK") < orden.index("Firmar el APK")
+            < orden.index("Verificar firma del APK") < orden.index("Upload Android Artifact"))
+
+
+@pytest.fixture
+def sdk(tmp_path):
+    """zipalign y apksigner de mentira: copian el APK y anotan cómo los llaman."""
+    carpeta = tmp_path / "sdk" / "build-tools" / "35.0.0"
+    carpeta.mkdir(parents=True)
+    (carpeta / "zipalign").write_text('#!/bin/bash\ncp "${@: -2:1}" "${@: -1}"\n')
+    (carpeta / "apksigner").write_text(
+        '#!/bin/bash\n'
+        '[ "$CLAVE_DEL_KEYSTORE" = buena ] || { echo "keystore password was incorrect" >&2; exit 2; }\n'
+        'while [ $# -gt 1 ]; do\n'
+        '  case "$1" in --ks) test -s "$2" ;; --out) SALIDA="$2" ;; esac; shift\n'
+        'done\n'
+        '{ cat "$1"; echo firmado; } > "$SALIDA"\n')
+    for herramienta in carpeta.iterdir():
+        herramienta.chmod(0o755)
+    (tmp_path / "temp").mkdir()
+    (tmp_path / "fiscalberry-android-gui.apk").write_text("apk\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("clave, firma", [("buena", True), ("mala", False), ("", False)])
+def test_el_keystore_no_queda_en_disco(android, sdk, clave, firma):
+    resultado = _correr(_paso(android, "Firmar el APK")["run"], sdk, ANDROID_HOME=str(sdk / "sdk"),
+                        KEYSTORE_BASE64="a2V5c3RvcmU=", CLAVE_DEL_KEYSTORE=clave)
+
+    assert (resultado.returncode == 0) is firma, resultado.stdout + resultado.stderr
+    assert ("firmado" in (sdk / "fiscalberry-android-gui.apk").read_text()) is firma
+    assert not list((sdk / "temp").glob("*.keystore"))
+    if not firma:
+        assert resultado.stdout + resultado.stderr, "tiene que decir por qué no firmó"
