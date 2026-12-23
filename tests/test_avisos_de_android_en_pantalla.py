@@ -73,6 +73,39 @@ def test_los_textos_son_para_la_caja_no_para_un_programador():
         assert not [p for p in jerga if p in texto], texto
 
 
+def test_una_impresora_bluetooth_sin_permiso_tiene_su_aviso_con_el_nombre():
+    """Si dijeron que no al permiso, la impresora no imprime y nada en la
+    pantalla decía por qué ni dónde arreglarlo."""
+    aviso = salud_en_pantalla.aviso_para(SANO, impresora_sin_bluetooth="Cocina")
+
+    assert aviso.problema == salud_en_pantalla.BLUETOOTH
+    assert "Bluetooth" in aviso.mensaje and "«Cocina»" in aviso.mensaje
+    assert "Dispositivos cercanos" in aviso.mensaje
+    assert 0 < len(aviso.boton) <= 22
+
+
+def test_el_aviso_de_bluetooth_va_despues_de_la_bateria_restringida_y_antes_del_resto():
+    """Con la batería restringida no imprime ninguna; sin el permiso, esa sí
+    o sí no imprime; lo demás es lo que puede pasar con la app cerrada."""
+    todo_mal = {"sin_restriccion_de_bateria": False, "segundo_plano_restringido": True,
+                "notificaciones": False, "arranque_rechazado": {"ts": 1.0}}
+
+    assert salud_en_pantalla.aviso_para(
+        todo_mal, impresora_sin_bluetooth="Cocina").problema == salud.SEGUNDO_PLANO
+    sin_el_peor = {**todo_mal, "segundo_plano_restringido": False}
+    assert salud_en_pantalla.aviso_para(
+        sin_el_peor, impresora_sin_bluetooth="Cocina").problema == salud_en_pantalla.BLUETOOTH
+
+
+def test_cada_aviso_sabe_que_pantalla_de_android_lo_arregla():
+    """El permiso de Bluetooth se da en los datos de la app, la misma pantalla
+    que arregla la batería restringida."""
+    assert salud_en_pantalla.ajuste_de(salud_en_pantalla.BLUETOOTH) == salud.SEGUNDO_PLANO
+    for problema in (salud.SEGUNDO_PLANO, salud.BATERIA, salud.ARRANQUE_RECHAZADO,
+                     salud.NOTIFICACIONES):
+        assert salud_en_pantalla.ajuste_de(problema) == problema
+
+
 def test_un_problema_que_la_pantalla_no_conoce_no_rompe():
 
     assert salud_en_pantalla.aviso_de(["algo_nuevo"]) == salud_en_pantalla.SIN_AVISO
@@ -216,3 +249,38 @@ def test_una_marca_ilegible_no_impide_pedir(arranques):
     arranques.android.contestar()
     with open(arranques.ruta) as marca:
         assert json.load(marca) == [BLUETOOTH]
+
+
+# ---------------------------------------------------------------------------
+# Una impresora Bluetooth sin el permiso para conectarse
+# ---------------------------------------------------------------------------
+
+IMPRESORAS = {
+    "SERVIDOR": {"uuid": "x"},
+    "Paxaprinter": {"tenant": "pizzeria"},
+    "Barra": {"driver": "Network", "host": "10.0.0.5"},
+    "Cocina": {"driver": "bluetooth", "mac_address": "00:11:22:AA:BB:CC"},
+}
+
+
+def _bluetooth_sin_permiso(faltan, secciones=IMPRESORAS):
+    return permisos_android.impresora_bluetooth_sin_permiso(
+        Android(faltan).verificar, lambda: secciones)
+
+
+def test_con_una_impresora_bluetooth_y_sin_el_permiso_dice_cual():
+    assert _bluetooth_sin_permiso([BLUETOOTH, AVISOS]) == "Cocina"
+
+
+def test_con_el_permiso_dado_no_hay_nada_que_avisar():
+    assert _bluetooth_sin_permiso([AVISOS]) == ""
+
+
+def test_sin_impresoras_bluetooth_el_permiso_no_importa_y_ni_se_consulta():
+    sin_bluetooth = {k: v for k, v in IMPRESORAS.items() if k != "Cocina"}
+
+    def verificar():
+        raise AssertionError("no hace falta preguntarle a Android")
+
+    assert permisos_android.impresora_bluetooth_sin_permiso(
+        verificar, lambda: sin_bluetooth) == ""

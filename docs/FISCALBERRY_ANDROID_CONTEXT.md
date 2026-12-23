@@ -259,9 +259,11 @@ cualquier hilo, y una clase ya encontrada queda recordada para todos. Por eso:
    explicación.
 3. El aviso sale de `salud.leer_salud()`, que se lee al abrir y en cada vuelta
    al frente, y de la salud que publica el servicio en su estado. Muestra un
-   problema por vez, el más grave: batería "Restringido", falta el permiso de
+   problema por vez, el más grave: batería "Restringido", una impresora
+   Bluetooth sin permiso (este lo agrega la pantalla), falta el permiso de
    batería, Android rechazó un arranque, notificaciones apagadas. El botón
-   llama a `salud.abrir_ajuste(problema)`.
+   llama a `salud.abrir_ajuste(problema)`; mientras ese pedido está en curso,
+   otro toque no hace nada.
 
 **`on_resume()` y OpenGL**: Android destruye el contexto gráfico cuando la app
 pasa a segundo plano; al volver se vacían las cachés de texturas de Kivy y se
@@ -381,6 +383,12 @@ Los logs de la app están en su carpeta privada
   Bluetooth está apagado, `bluetooth_printer.py` lo informa como problema de
   esa impresora con su propio mensaje en pantalla
   (`printer_health.SIN_PERMISO_BLUETOOTH`, `BLUETOOTH_APAGADO`).
+- **Si dijeron que no al permiso**: el diálogo no vuelve a aparecer solo. Con
+  una impresora Bluetooth configurada y el permiso sin dar, la pantalla
+  principal muestra un aviso con el nombre de la impresora y un botón que abre
+  los datos de la app, donde se permite "Dispositivos cercanos"
+  (`permisos_android.impresora_bluetooth_sin_permiso`). Se revisa al abrir la
+  app y en cada vuelta al frente.
 
 ### 3b. Impresora Bluetooth que deja de recibir
 

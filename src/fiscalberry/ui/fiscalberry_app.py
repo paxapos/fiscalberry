@@ -131,6 +131,9 @@ class FiscalberryApp(App):
         # De cuándo es la lectura de salud que se muestra (epoch).
         self._salud_al = 0.0
         self._abriendo_ajuste = False
+        # Impresora Bluetooth configurada a la que no se puede imprimir porque
+        # falta el permiso ("" si no hay): tiene su propio aviso.
+        self._impresora_sin_bluetooth = ""
         self._hilo_de_android = None
 
         self.updatePropertiesWithConfig()
@@ -519,21 +522,21 @@ class FiscalberryApp(App):
 
     def _revisar_android(self, pedir_permisos=False):
         """
-        Lee cómo está el equipo para que el servicio siga vivo y, al arrancar,
-        qué permisos falta pedir. Le habla a Android: corre en otro hilo.
+        Lee cómo está el equipo para que el servicio siga vivo y si hay una
+        impresora Bluetooth sin permiso; al arrancar, además, qué permisos
+        falta pedir. Le habla a Android: corre en otro hilo.
         """
         def revisar():
             from fiscalberry.android import salud
+            from fiscalberry.ui import permisos_android
 
-            faltan = []
-            if pedir_permisos:
-                from fiscalberry.ui import permisos_android
-
-                faltan = permisos_android.sin_pedir()
-            return salud.leer_salud(), time.time(), faltan
+            faltan = permisos_android.sin_pedir() if pedir_permisos else []
+            # Con el diálogo por abrirse todavía nadie dijo que no.
+            sin_bluetooth = "" if faltan else permisos_android.impresora_bluetooth_sin_permiso()
+            return salud.leer_salud(), time.time(), sin_bluetooth, faltan
 
         def revisado(leido):
-            lectura, cuando, faltan = leido
+            lectura, cuando, self._impresora_sin_bluetooth, faltan = leido
             self._mostrar_salud(lectura, cuando)
             if faltan:
                 self._pedir_permisos(faltan)
@@ -560,7 +563,7 @@ class FiscalberryApp(App):
     def _mostrar_salud(self, lectura, cuando):
         from fiscalberry.ui import salud_en_pantalla
 
-        aviso = salud_en_pantalla.aviso_para(lectura)
+        aviso = salud_en_pantalla.aviso_para(lectura, self._impresora_sin_bluetooth)
         if aviso.problema != self._salud_problema:
             if aviso.problema:
                 logger.warning(f"Aviso en pantalla: {aviso.mensaje}")
@@ -594,9 +597,10 @@ class FiscalberryApp(App):
 
         def abrir():
             from fiscalberry.android import salud
+            from fiscalberry.ui import salud_en_pantalla
 
             try:
-                return salud.abrir_ajuste(problema)
+                return salud.abrir_ajuste(salud_en_pantalla.ajuste_de(problema))
             except Exception as e:
                 logger.warning(f"No se pudo abrir el ajuste para '{problema}': {e}")
                 return False

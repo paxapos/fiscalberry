@@ -195,6 +195,7 @@ def salud_de_android(monkeypatch):
         lecturas_en = []
         permisos_sin_pedir = []
         consultas_de_permisos_en = []
+        impresora_sin_bluetooth = ""
         dialogos_de_permisos = []
         ajustes = []
         se_abre = True
@@ -231,6 +232,8 @@ def android(salud_de_android, monkeypatch):
         Android.dialogos_de_permisos.append((al_contestar, threading.current_thread()))
 
     monkeypatch.setattr(permisos_android, "sin_pedir", sin_pedir)
+    monkeypatch.setattr(permisos_android, "impresora_bluetooth_sin_permiso",
+                        lambda: Android.impresora_sin_bluetooth)
     monkeypatch.setattr(permisos_android, "pedir", pedir)
     monkeypatch.setattr(permisos_android, "anotar",
                         lambda permisos: Android.permisos_sin_pedir.clear())
@@ -825,6 +828,52 @@ def test_cuando_contestan_el_dialogo_queda_anotado_y_se_relee_la_salud(armar, an
 
     assert android.permisos_sin_pedir == []
     assert app.salud_mensaje == ""
+
+
+def test_una_impresora_bluetooth_sin_permiso_se_avisa_y_el_boton_lleva_a_los_ajustes(
+        armar, android):
+    android.impresora_sin_bluetooth = "Cocina"
+    app, servicio, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+
+    assert "Bluetooth" in app.salud_mensaje and "«Cocina»" in app.salud_mensaje
+    assert app.salud_boton == "Abrir ajustes"
+
+    # La salud que publica el servicio no sabe de permisos: no saca el aviso.
+    servicio.estado = _estado(salud=dict(SANO), ts=time.time() + 1)
+    app._sondear()
+    assert "Bluetooth" in app.salud_mensaje
+
+    app.resolver_problema_de_salud()
+    _esperar_el_hilo("salud-ajuste")
+    assert [problema for problema, _ in android.ajustes] == ["segundo_plano"], \
+        "los datos de la app, donde están sus permisos"
+
+    android.impresora_sin_bluetooth = ""
+    app.on_resume()
+    _pasar_el_tiempo(1)
+    _esperar_a_android(app)
+    assert app.salud_mensaje == ""
+
+
+def test_mientras_el_dialogo_de_permisos_esta_por_abrirse_no_se_avisa_del_bluetooth(
+        armar, android):
+    """Todavía no dijeron que no: el aviso aparece si lo rechazan."""
+    android.impresora_sin_bluetooth = "Cocina"
+    android.permisos_sin_pedir = ["android.permission.BLUETOOTH_CONNECT"]
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+    assert app.salud_mensaje == ""
+
+    al_contestar, _ = android.dialogos_de_permisos[0]
+    al_contestar()
+    _esperar_el_hilo("permisos-anotados")
+    _esperar_a_android(app)
+    assert "Bluetooth" in app.salud_mensaje
 
 
 def test_en_un_equipo_real_el_dialogo_de_permisos_se_abre(

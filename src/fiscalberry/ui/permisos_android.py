@@ -22,6 +22,10 @@ Son tres pasos, porque no todos pueden correr en el mismo hilo:
 
 El permiso de batería no pasa por acá: se pide desde el aviso de la pantalla
 principal, cuando la persona toca el botón (ver salud_en_pantalla).
+
+Como el diálogo no vuelve, un permiso rechazado tiene que verse de otra forma:
+`impresora_bluetooth_sin_permiso()` le dice a la pantalla cuándo avisar que
+una impresora Bluetooth no va a imprimir por eso.
 """
 
 import json
@@ -32,6 +36,10 @@ from fiscalberry.common.fiscalberry_logger import getLogger
 logger = getLogger("GUI.Permisos")
 
 ARCHIVO = "permisos_pedidos.json"
+
+# Sin este permiso, desde Android 12 no se puede conectar con una impresora
+# Bluetooth. En versiones anteriores no existe y nunca figura como faltante.
+CONECTAR_POR_BLUETOOTH = "android.permission.BLUETOOTH_CONNECT"
 
 
 def _ruta_de_la_marca():
@@ -98,3 +106,28 @@ def anotar(permisos, ruta=None):
         os.replace(tmp, ruta)
     except Exception as e:
         logger.warning(f"No se pudo anotar qué permisos ya se pidieron: {e}")
+
+
+def _secciones_del_config():
+    from fiscalberry.common.Configberry import Configberry
+
+    return Configberry().get_actual_config()
+
+
+def impresora_bluetooth_sin_permiso(verificar=None, secciones=_secciones_del_config):
+    """
+    El nombre de una impresora Bluetooth configurada a la que no se puede
+    imprimir porque falta el permiso; "" si no hay ninguna. Le pregunta a
+    Android: no llamar desde el hilo de la pantalla.
+    """
+    bluetooth = [nombre for nombre, valores in secciones().items()
+                 if str(valores.get("driver", "")).strip().lower() == "bluetooth"]
+    if not bluetooth:
+        return ""
+    if verificar is None:
+        from fiscalberry.android import permissions
+
+        verificar = permissions.check_all_permissions
+    if CONECTAR_POR_BLUETOOTH not in (verificar().get("missing") or []):
+        return ""
+    return bluetooth[0]
