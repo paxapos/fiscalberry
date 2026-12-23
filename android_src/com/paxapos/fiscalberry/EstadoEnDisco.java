@@ -133,8 +133,10 @@ final class EstadoEnDisco {
      *  - motivo: el error que devolvió Android o, si no devolvió ninguno, que
      *    descartó el pedido.
      *
-     * Cada rechazo pisa al anterior. El Java nunca lo borra: lo borra quien lo
-     * muestra.
+     * Cada rechazo pisa al anterior. El Java nunca lo borra. Lo muestra la
+     * pantalla y lo borra el servicio de Python cuando ya está corriendo en
+     * primer plano (SaludDelServicio, en android/app/service.py); si arrancó
+     * sin primer plano lo deja, para que la pantalla lo siga mostrando.
      */
     static void anotarRechazo(File carpeta, String origen, Throwable error) {
         String motivo = error.getClass().getSimpleName()

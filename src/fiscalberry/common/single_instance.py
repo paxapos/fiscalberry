@@ -16,7 +16,10 @@ segundo proceso completo.
 
 Cómo se implementa el candado en cada plataforma:
 
-- Linux: un lockfile con flock() en el mismo directorio del config.ini.
+- Linux y Android: un lockfile con flock() en el mismo directorio del
+  config.ini. En Android Fiscalberry son dos procesos, la pantalla y el
+  servicio de impresión: el candado lo toma el servicio (en
+  ServiceController.start) y la pantalla no lo pide (ver desktop/main.py).
 - Windows: un mutex con nombre (`Local\\FiscalberrySingleInstance`). El
   instalador de Inno Setup mira ese mismo nombre para esperar a que la app se
   cierre antes de reemplazar archivos (ver installer/fiscalberry.iss).
@@ -30,8 +33,8 @@ arranca otra: le pide a la existente que muestre su ventana y termina. En
 Windows el pedido es un evento con nombre (`Local\\FiscalberryShowWindow`); en
 Linux, un socket Unix al lado del lockfile.
 
-Donde no hay forma de tomar el candado (Android, o si el sistema lo niega) se
-desactiva en silencio: es mejor arrancar sin protección que no arrancar.
+Donde no hay forma de tomar el candado (el sistema lo niega) se desactiva en
+silencio: es mejor arrancar sin protección que no arrancar.
 """
 
 import os
@@ -45,7 +48,7 @@ logger = getLogger()
 
 try:
     import fcntl
-except ImportError:  # Windows / Android: sin flock
+except ImportError:  # Windows: sin flock
     fcntl = None
 
 LOCK_FILE_NAME = "fiscalberry.lock"

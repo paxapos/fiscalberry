@@ -179,8 +179,8 @@ def describir_rechazo(rechazo):
 def borrar_arranque_rechazado():
     """
     El Java anota el rechazo y nunca lo borra. Lo borra el servicio cuando
-    logra arrancar: de ahí en más ya no es un problema, es historia (y queda
-    en el log).
+    logra arrancar en primer plano: de ahí en más ya no es un problema, es
+    historia (y queda en el log).
     """
     try:
         os.unlink(os.path.join(_carpeta_de_config(), ARCHIVO_DE_RECHAZO))

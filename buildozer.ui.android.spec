@@ -22,8 +22,7 @@ source.main_py = main.py
 source.include_exts = py,png,jpg,kv,atlas,json,svg,pem,crt,ico # Add other extensions if needed (e.g., fonts, sounds)
 
 # (list) List of inclusions using pattern matching (relative to source.dir)
-# Include assets and the capabilities.json at the root of src
-source.include_patterns = assets/*, capabilities.json
+source.include_patterns = assets/*
 
 # (list) Source files to exclude (let empty to not exclude anything)
 # source.exclude_exts = spec
