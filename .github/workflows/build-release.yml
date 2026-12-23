@@ -513,6 +513,14 @@ jobs:
             MODO=debug
           fi
 
+          # Las versiones de Socket.IO, MQTT y AMQP que probaron los tests. Los
+          # tags hasta v3.7.0 no traen el archivo: completar_tag los compila sin
+          # fijar nada, como salieron.
+          VERSIONES="$GITHUB_WORKSPACE/build_tools/versiones_de_conexion.txt"
+          if [ -f "$VERSIONES" ]; then
+            export PIP_CONSTRAINT="$VERSIONES"
+          fi
+
           # Cada build baja de internet el SDK, el NDK y el fuente de cada
           # receta (freetype de savannah.gnu.org, SDL2, openssl, Python...)
           # cuando no hay caché, y GitHub lo desaloja a los 7 días sin uso: el
@@ -550,6 +558,26 @@ jobs:
           fi
           echo "APK found: $APK_PATH"
           cp "$APK_PATH" ./fiscalberry-android-gui.apk
+
+      # Que compile no quiere decir que arranque: v3.6.8, v3.6.9 y v3.7.0
+      # salieron sin una biblioteca que Socket.IO necesita y el servicio se cae
+      # al importarla. Las de conexión son Python puro: se importan acá, con la
+      # misma versión de Python, desde el paquete que quedó adentro del APK.
+      - name: Controlar que el APK pueda importar las conexiones
+        run: |
+          CARPETA="$(mktemp -d -p "$RUNNER_TEMP")"
+          unzip -q fiscalberry-android-gui.apk 'lib/*/libpybundle.so' -d "$CARPETA"
+          for PAQUETE in "$CARPETA"/lib/*/libpybundle.so; do
+            ABI="$(dirname "$PAQUETE")"
+            tar -xzf "$PAQUETE" -C "$ABI"
+            BIBLIOTECAS="$ABI/_python_bundle/site-packages"
+            echo "== $(basename "$ABI")"
+            find "$BIBLIOTECAS" -maxdepth 1 -name '*.dist-info' -printf '%f\n' | sort
+            if ! python -I -S -c 'import sys; sys.path.insert(0, sys.argv[1]); import socketio, engineio, websocket, paho.mqtt.client, pika, requests, certifi' "$BIBLIOTECAS"; then
+              echo "::error::El APK no puede importar las bibliotecas de conexión: el servicio se caería al arrancar. Lo más probable es que falte una en \`requirements\` de buildozer.ui.android.spec."
+              exit 1
+            fi
+          done
 
       - name: Verificar firma del APK
         run: |

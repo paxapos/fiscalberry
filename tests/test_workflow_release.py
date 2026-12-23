@@ -1,0 +1,119 @@
+# coding=utf-8
+"""
+El workflow que publica los releases (.github/workflows/build-release.yml): qué
+APK sale, quién puede publicar y quién ve la clave de firma.
+
+La firma de Windows está en test_firma_windows.py y el instalador en
+test_windows_installer.py.
+"""
+
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+
+import pytest
+import yaml
+
+RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RAMA = "github.ref == 'refs/heads/v3.0.x'"
+
+
+@pytest.fixture(scope="module")
+def workflow():
+    with open(os.path.join(RAIZ, ".github", "workflows", "build-release.yml"),
+              encoding="utf-8") as archivo:
+        return yaml.safe_load(archivo)
+
+
+@pytest.fixture(scope="module")
+def android(workflow):
+    return workflow["jobs"]["build-android"]
+
+
+def _paso(job, nombre):
+    return next(paso for paso in job["steps"] if paso.get("name") == nombre)
+
+
+def _orden(job):
+    return [paso.get("name") for paso in job["steps"]]
+
+
+def _correr(comandos, carpeta, **entorno):
+    """El paso tal cual está en el workflow, como lo corre GitHub (bash -e)."""
+    path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", comandos], cwd=str(carpeta),
+        env=dict(os.environ, PATH=path, RUNNER_TEMP=str(carpeta / "temp"), **entorno),
+        capture_output=True, text=True)
+
+
+# ---------------------------------------------------------------------------
+# Qué APK sale
+# ---------------------------------------------------------------------------
+
+BIBLIOTECAS = ("socketio", "engineio", "websocket", "paho/mqtt/client", "pika", "requests", "certifi")
+
+
+def _apk(ruta, extra):
+    """Un APK con el paquete de Python donde lo deja python-for-android."""
+    archivos = {b + ".py": "" for b in BIBLIOTECAS}
+    archivos.update(extra)
+    paquete = io.BytesIO()
+    with tarfile.open(fileobj=paquete, mode="w:gz") as tar:
+        for nombre, contenido in archivos.items():
+            miembro = tarfile.TarInfo("_python_bundle/site-packages/" + nombre)
+            miembro.size = len(contenido)
+            tar.addfile(miembro, io.BytesIO(contenido.encode()))
+    with zipfile.ZipFile(ruta, "w") as z:
+        z.writestr("AndroidManifest.xml", "")
+        for abi in ("arm64-v8a", "armeabi-v7a"):
+            z.writestr("lib/%s/libpybundle.so" % abi, paquete.getvalue())
+
+
+@pytest.mark.skipif(not shutil.which("unzip"), reason="hace falta unzip")
+@pytest.mark.parametrize("extra, sirve", [
+    ({}, True),
+    ({"socketio.py": "import bidict", "bidict.py": "import typing_extensions"}, False),
+])
+def test_un_apk_que_no_puede_importar_las_conexiones_no_se_publica(android, tmp_path, extra, sirve):
+    """v3.6.8, v3.6.9 y v3.7.0 compilaron bien y no podían importar socketio:
+    faltaba una biblioteca y nada miraba el APK terminado."""
+    (tmp_path / "temp").mkdir()
+    _apk(str(tmp_path / "fiscalberry-android-gui.apk"), extra)
+    paso = _paso(android, "Controlar que el APK pueda importar las conexiones")
+
+    resultado = _correr(paso["run"], tmp_path)
+
+    assert (resultado.returncode == 0) is sirve, resultado.stdout + resultado.stderr
+    if not sirve:
+        assert "typing_extensions" in resultado.stderr
+
+
+def test_el_apk_se_controla_antes_de_dejarlo_para_publicar(android):
+    orden = _orden(android)
+    assert (orden.index("Find and rename APK")
+            < orden.index("Controlar que el APK pueda importar las conexiones")
+            < orden.index("Upload Android Artifact"))
+
+
+def test_el_apk_lleva_las_versiones_de_conexion_fijadas(android, tmp_path):
+    """Ruta absoluta, porque p4a corre pip desde su carpeta de build; y solo si
+    el archivo está, porque completar_tag compila tags que no lo traen."""
+    comandos = _paso(android, "Build Android APK")["run"]
+    lineas = [linea for linea in comandos.splitlines() if "PIP_CONSTRAINT" in linea]
+    assert len(lineas) == 1 and comandos.index("PIP_CONSTRAINT") < comandos.index("buildozer -v android")
+    bloque = re.search(r"^( *)VERSIONES=.*?^\1fi$", comandos, re.S | re.M).group(0)
+    mostrar = bloque + '\necho "PIP_CONSTRAINT=${PIP_CONSTRAINT:-}"'
+
+    sin_archivo = _correr(mostrar, tmp_path, GITHUB_WORKSPACE=str(tmp_path))
+    con_archivo = _correr(mostrar, tmp_path, GITHUB_WORKSPACE=RAIZ)
+
+    assert sin_archivo.stdout.strip().splitlines()[-1] == "PIP_CONSTRAINT="
+    fijadas = con_archivo.stdout.strip().splitlines()[-1].partition("=")[2]
+    assert os.path.isabs(fijadas) and os.path.samefile(
+        fijadas, os.path.join(RAIZ, "build_tools", "versiones_de_conexion.txt"))
