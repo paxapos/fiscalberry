@@ -474,3 +474,28 @@ def test_conectar_con_plazo_vuelve_cuando_abrio():
     mqtt_compat.conectar_con_plazo(cliente, "broker", 1883, 60, plazo=2)
 
     assert cliente.connects == [("broker", 1883, 60)]
+
+
+# ---------------------------------------------------------------------------
+# TLS para lo que no es paho (el binding AMQP): mismas garantías que MQTT
+# ---------------------------------------------------------------------------
+
+def test_contexto_tls_inseguro_sigue_verificando_el_certificado():
+    # tls_insecure en paho apaga solo el control del nombre del host. Si acá
+    # apagara toda la verificación, la contraseña del broker iría por AMQPS a
+    # cualquier servidor que atienda el puerto.
+    import ssl
+    contexto = mqtt_compat.contexto_tls({"use_tls": True, "tls_insecure": True})
+    assert contexto.check_hostname is False
+    assert contexto.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_contexto_tls_normal_verifica_certificado_y_nombre():
+    import ssl
+    contexto = mqtt_compat.contexto_tls({"use_tls": True, "tls_insecure": False})
+    assert contexto.check_hostname is True
+    assert contexto.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_contexto_tls_sin_tls_no_arma_nada():
+    assert mqtt_compat.contexto_tls({"use_tls": False}) is None

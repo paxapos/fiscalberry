@@ -45,8 +45,8 @@ def has_v2():
 
 
 # Último cliente creado por client id en este proceso. Dos clientes vivos con el
-# mismo id se patean mutuamente en el broker para siempre ("duplicate id"): cada
-# uno tiene su loop de red y paho lo reconecta solo (core#473).
+# mismo id se patean mutuamente en el broker ("duplicate id"): el que entra
+# desconecta al otro, y cada uno vuelve a entrar en su próximo intento (core#473).
 _clientes_por_id = weakref.WeakValueDictionary()
 _clientes_lock = threading.Lock()
 
@@ -450,6 +450,7 @@ def contexto_tls(tls_cfg):
     contexto = ssl.create_default_context(
         cafile=tls_cfg.get("ca_cert") or None, cadata=tls_cfg.get("ca_data") or None)
     if tls_cfg.get("tls_insecure"):
+        # Como en paho: se deja de controlar el nombre del host, no la cadena
+        # del certificado. Por acá también viaja la contraseña del broker.
         contexto.check_hostname = False
-        contexto.verify_mode = ssl.CERT_NONE
     return contexto
