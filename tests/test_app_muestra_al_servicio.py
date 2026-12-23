@@ -175,6 +175,9 @@ def armar(monkeypatch):
     finally:
         for app in apps:
             app.on_stop()
+            # Si el test terminó en los logs, o saliendo de ellos, la pantalla
+            # seguiría escuchando el teclado de la ventana en los tests que siguen.
+            app.root.get_screen("logs").on_leave()
             Window.unbind(on_request_close=app._on_window_close,
                           on_resize=app.refresh_system_insets)
             Clock.unschedule(app._sondear)
