@@ -264,15 +264,20 @@ sistema_estable() {
 
 arranque_completo() { [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; }
 
-# reinstalar: instala el APK encima del que está, que para Android es una
-# actualización (mata la app y avisa MY_PACKAGE_REPLACED). Recién reiniciado, el
+# instalar: instala el APK, también encima del que está, que para Android es una
+# actualización (mata la app y avisa MY_PACKAGE_REPLACED). Recién arrancado, el
 # emulador de Android 7 puede tardar minutos en atender una instalación, o no
-# atenderla nunca: más margen que a los demás comandos, y un segundo intento.
-reinstalar() {
-    local intento
+# atenderla nunca: más margen que a los demás comandos, y un segundo intento. Si
+# Android rechaza el APK no se insiste: se muestra el motivo.
+# -g: concede los permisos que piden diálogo, para que ninguno tape la pantalla.
+instalar() {
+    local intento respuesta="$SALIDA/instalacion.txt"
     for intento in 1 2; do
-        LIMITE_ADB=240 adb install -r -g "$APK" >/dev/null 2>&1 && return 0
-        echo "  aviso: la reinstalación no terminó (intento $intento de 2)"
+        LIMITE_ADB=240 adb install -r -g "$APK" > "$respuesta" 2>&1
+        con "^Success" "$respuesta" && return 0
+        sed 's/^/    /' "$respuesta"
+        con "Failure" "$respuesta" && return 1
+        echo "  aviso: la instalación no terminó (intento $intento de 2)"
         responde || return 1
         sleep 10
     done
@@ -407,11 +412,9 @@ fi
 
 # ---------------------------------------------------------------------------
 etapa "Instalación"
-# -g: concede los permisos que piden diálogo, para que ninguno tape la pantalla.
-if adb install -g "$APK" 2>&1 | tee "$SALIDA/instalacion.txt" | con "^Success"; then
+if instalar; then
     bien "el APK instala en Android API $API"
 else
-    cat "$SALIDA/instalacion.txt"
     falla "el APK no instala en Android API $API"
     exit 1
 fi
@@ -461,7 +464,7 @@ adb logcat -c || true
 antes="$(veces "Equipo sin vincular")"
 # Reinstalar encima es, para Android, una actualización: mata la app y avisa
 # MY_PACKAGE_REPLACED. No se vuelve a abrir la pantalla.
-reinstalar || falla "no se pudo reinstalar el APK"
+instalar || falla "no se pudo reinstalar el APK"
 if esperar 300 aparece "Equipo sin vincular" "$antes"; then
     bien "el sistema inició el servicio y el servicio vio que el equipo no está vinculado"
 else
@@ -559,7 +562,7 @@ sistema_estable reinicio
 etapa "Vinculado: después de una actualización el servicio vuelve solo"
 adb logcat -c || true
 antes="$(veces "$ARRANQUE")"
-reinstalar || falla "no se pudo reinstalar el APK"
+instalar || falla "no se pudo reinstalar el APK"
 if esperar 300 servicio_arranco_vinculado; then
     bien "el servicio de impresión volvió solo tras la actualización"
 else
@@ -622,7 +625,7 @@ if adb shell "[ -f '$MARCA' ] && rm -f '$MARCA' && echo borrada" 2>/dev/null | c
     "$ADB" logcat -s pythonutil:V FiscalberryUnpack:V > "$SALIDA/desempaquetado.txt" 2>/dev/null &
     SEGUIDOR=$!
     antes="$(veces "$ARRANQUE")"
-    reinstalar || falla "no se pudo reinstalar el APK"
+    instalar || falla "no se pudo reinstalar el APK"
     adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
 
     if esperar 400 servicio_arranco_vinculado; then
