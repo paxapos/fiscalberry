@@ -61,15 +61,21 @@ def clases():
     return salida
 
 
-def correr(prueba, *argumentos):
-    """Corre com.paxapos.fiscalberry.<prueba> y devuelve las líneas que imprimió.
+def correr_con_registro(prueba, *argumentos):
+    """Corre com.paxapos.fiscalberry.<prueba> y devuelve las líneas que imprimió
+    (el diario) y lo que la app escribió en el registro de Android (logcat).
     El proceso tiene que terminar bien: una excepción que se escapa es, en el
     equipo, la app cerrándose con error."""
     resultado = subprocess.run(
         ["java", "-cp", clases(), PAQUETE + "." + prueba] + [str(a) for a in argumentos],
         capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     assert resultado.returncode == 0, resultado.stderr
-    return resultado.stdout.splitlines()
+    return resultado.stdout.splitlines(), resultado.stderr.splitlines()
+
+
+def correr(prueba, *argumentos):
+    """Como correr_con_registro(), solo el diario."""
+    return correr_con_registro(prueba, *argumentos)[0]
 
 
 class Equipo:

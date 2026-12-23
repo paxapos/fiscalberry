@@ -97,6 +97,14 @@ de Android. No usa alarmas exactas ni ninguna biblioteca.
     no escribe su estado) no lo toca: conserva el permiso para estar en primer
     plano, y matarlo sin "sin restricciones de batería" lo dejaría detenido.
   - Insistir: un intento por pasada.
+  - Avisar antes de tiempo al prender el equipo. Su trabajo quedó vencido
+    mientras el equipo estaba apagado, así que Android lo corre apenas prende, a
+    veces antes de avisarle a la app que el equipo arrancó. Si en ese arranque
+    todavía no pasó el receptor ni se inició el servicio, el primer "no" de
+    Android no se avisa: lo inicia el receptor, al que Android sí deja. Si el
+    receptor no llega (hay equipos que no entregan ese aviso), avisa la pasada
+    siguiente. Los arranques se distinguen por la cuenta que lleva Android
+    (`Settings.Global.BOOT_COUNT`), no por la hora.
 
 ### Cuando Android no deja iniciar el servicio
 
@@ -104,7 +112,9 @@ Desde Android 12 una app en segundo plano solo puede iniciar un servicio en
 primer plano si el usuario le dio **"sin restricciones de batería"** (o si está
 arrancando el equipo o se acaba de actualizar la app). Sin ese permiso el vigía
 no puede levantar el servicio. Lo mismo le pasa a Android cuando reinicia el
-servicio por su cuenta. En los dos casos:
+servicio por su cuenta. Y con la batería de la app en **"Restringida"** Android
+ni siquiera contesta que no: descarta el pedido sin dar un error. En todos esos
+casos:
 
 1. Aparece la notificación **"Fiscalberry no está imprimiendo. Tocá para
    abrir."** Con la app a la vista Android sí deja iniciar el servicio, y la
@@ -117,10 +127,11 @@ servicio por su cuenta. En los dos casos:
    ```
 
    - `ts`: cuándo fue, en segundos (como el `ts` de `service_status.json`).
-   - `origen`: quién intentó iniciar el servicio. `servicio` (Android lo
-     reinició y no lo dejó pasar a primer plano), `vigia` o `arranque` (al
-     prender el equipo o tras una actualización).
-   - `motivo`: el error que devolvió Android.
+   - `origen`: quién intentó iniciar el servicio. `servicio` (el servicio
+     arrancó y Android no lo dejó pasar a primer plano, o ignoró el pedido),
+     `vigia` o `arranque` (al prender el equipo o tras una actualización).
+   - `motivo`: el error que devolvió Android o, si no devolvió ninguno, que
+     descartó el pedido.
 
    Cada rechazo pisa al anterior. El Java no lo borra nunca: lo borra quien lo
    muestra. En un equipo sin vincular no se escribe ni se avisa nada.
@@ -128,6 +139,17 @@ servicio por su cuenta. En los dos casos:
 Por eso el permiso de batería es la pieza de la que depende todo lo demás: con
 él, el servicio vuelve solo en la próxima pasada del vigía; sin él, lo más que
 se puede hacer es avisar.
+
+Con la batería en "Restringida" pasa algo más cuando alguien abre la app: el
+servicio arranca, pero Android ignora su paso a primer plano, también sin dar
+un error. El servicio se entera preguntándole a Android si quedó en primer
+plano. No se detiene, porque mientras la app esté a la vista imprime, pero
+queda anotado (`origen: servicio`), no se quita el aviso si estaba, y la
+pantalla lo muestra como problema de salud. Android lo cierra cuando la app
+deja de verse.
+
+Python arranca recién cuando se sabe si Android dejó pasar el servicio a primer
+plano. Si dijo que no, no arranca.
 
 ### Lo que ningún código de la app resuelve
 
@@ -138,7 +160,11 @@ se puede hacer es avisar.
   automático y dejar la app sin restricciones en los ajustes de batería del
   fabricante.
 - **Batería "Restringida"** (ajustes de la app en Android): Android no corre
-  trabajos ni deja iniciar servicios en primer plano.
+  trabajos (tampoco el vigía) ni deja iniciar servicios en primer plano, y
+  desde Android 13 tampoco le avisa a la app que el equipo prendió. Cuando el
+  receptor llega a correr (al prender en Android 9 a 12, tras una
+  actualización en los más nuevos) queda el aviso y lo anotado, pero el
+  servicio solo corre con la app a la vista.
 - **Pantalla de bloqueo con PIN o patrón**: después de prender el equipo,
   Android recién avisa que arrancó cuando alguien lo desbloquea por primera
   vez. Una tablet dedicada a imprimir conviene que no tenga bloqueo seguro, o
@@ -188,7 +214,8 @@ también a mano desde la pestaña Actions.
    cambien el spec, los hooks ni `android_src/`.
 2. **Controla los archivos compilados** (`build_tools/verificar_android_play.py`):
    target y Android mínimo, versionCode, permisos, servicio, receptor de
-   arranque y vigía, que no se copien los datos a otro equipo, las tres
+   arranque y vigía (declarados, encendidos y sin nada más corriendo en el
+   proceso del servicio), que no se copien los datos a otro equipo, las tres
    arquitecturas, librerías alineadas a 16 KB (también los módulos que van
    dentro del paquete de Python) y las clases Java propias. El manifest se lee
    del APK de prueba y también del App Bundle, que es lo que se publica; en el

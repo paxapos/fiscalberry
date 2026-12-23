@@ -1,5 +1,6 @@
 package com.paxapos.fiscalberry;
 
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
@@ -41,21 +42,37 @@ final class Arranque {
      * el segundo pedido.
      */
     static void iniciarServicio(Context contexto, String origen, String quien) {
+        Throwable motivo = pedirInicio(contexto, quien);
+        if (motivo != null) {
+            rechazado(contexto, origen, motivo);
+        }
+    }
+
+    /**
+     * Le pide a Android que inicie el servicio. Devuelve null si Android
+     * aceptó el pedido y, si no, por qué no. Nunca lanza.
+     */
+    static Throwable pedirInicio(Context contexto, String quien) {
         try {
             // El mismo intent que arma ServiceFiscalberryservice.start(), que es
             // lo que usa la app al abrirse, más el aviso de quién lo inicia.
             Intent servicio = ServiceFiscalberryservice.getDefaultIntent(
                     contexto, "", "Fiscalberry", "Fiscalberryservice",
                     INICIADO_POR_EL_SISTEMA);
-            if (Build.VERSION.SDK_INT >= 26) {
-                contexto.startForegroundService(servicio);
-            } else {
-                contexto.startService(servicio);
+            ComponentName aceptado = Build.VERSION.SDK_INT >= 26
+                    ? contexto.startForegroundService(servicio)
+                    : contexto.startService(servicio);
+            if (aceptado == null) {
+                // Android no siempre contesta que no con un error: con la
+                // batería de la app en "Restringida" descarta el pedido y listo.
+                throw new IllegalStateException("Android descartó el pedido sin dar un "
+                        + "motivo (pasa con la batería de la app en \"Restringida\")");
             }
             Log.i(TAG, "Servicio de impresión iniciado por " + quien);
+            return null;
         } catch (Throwable e) {
             Log.e(TAG, "No se pudo iniciar el servicio de impresión (" + quien + ")", e);
-            rechazado(contexto, origen, e);
+            return e;
         }
     }
 
@@ -66,14 +83,30 @@ final class Arranque {
      */
     static void rechazado(Context contexto, String origen, Throwable error) {
         try {
-            File carpeta = EstadoEnDisco.carpeta(contexto);
-            if (!EstadoEnDisco.equipoVinculado(carpeta)) {
-                return;
+            if (anotarRechazo(contexto, origen, error)) {
+                Avisos.noEstaImprimiendo(contexto);
             }
-            EstadoEnDisco.anotarRechazo(carpeta, origen, error);
-            Avisos.noEstaImprimiendo(contexto);
         } catch (Throwable e) {
             Log.e(TAG, "No se pudo avisar que el servicio de impresión no arrancó", e);
+        }
+    }
+
+    /**
+     * Lo mismo sin la notificación, para cuando la app está a la vista y lo
+     * explica la pantalla. Devuelve si el equipo está vinculado, que es cuando
+     * queda anotado. Nunca lanza.
+     */
+    static boolean anotarRechazo(Context contexto, String origen, Throwable error) {
+        try {
+            File carpeta = EstadoEnDisco.carpeta(contexto);
+            if (!EstadoEnDisco.equipoVinculado(carpeta)) {
+                return false;
+            }
+            EstadoEnDisco.anotarRechazo(carpeta, origen, error);
+            return true;
+        } catch (Throwable e) {
+            Log.e(TAG, "No se pudo anotar que el servicio de impresión no arrancó", e);
+            return false;
         }
     }
 }

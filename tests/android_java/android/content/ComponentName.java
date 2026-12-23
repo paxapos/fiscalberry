@@ -9,6 +9,10 @@ public final class ComponentName {
         this.clase = clase.getName();
     }
 
+    public ComponentName(String paquete, String clase) {
+        this.clase = clase;
+    }
+
     public String getClassName() {
         return clase;
     }

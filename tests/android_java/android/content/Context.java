@@ -32,6 +32,21 @@ public class Context {
         return archivos;
     }
 
+    /** Como en Android: al lado de files, y la carpeta existe. */
+    public File getNoBackupFilesDir() {
+        String nombre = "no_backup";
+        if (Simulador.almacenamientoQuePierdeTodo > 0) {
+            nombre += "_" + Simulador.almacenamientoQuePierdeTodo++;
+        }
+        File sinCopia = new File(archivos.getAbsoluteFile().getParentFile(), nombre);
+        sinCopia.mkdirs();
+        return sinCopia;
+    }
+
+    public ContentResolver getContentResolver() {
+        return new ContentResolver();
+    }
+
     public Context getApplicationContext() {
         return this;
     }
@@ -76,9 +91,16 @@ public class Context {
         return iniciar("startForegroundService", pedido);
     }
 
+    /** Como Android: el servicio que quedó iniciándose, o null si descartó el pedido. */
     private ComponentName iniciar(String llamada, Intent pedido) {
+        if (Simulador.bateriaRestringida) {
+            // ActiveServices: "Silently dropping foreground service launch due to FAS".
+            Simulador.diario.add("Android descartó " + llamada);
+            return null;
+        }
         Simulador.diario.add(llamada + " argumento="
                 + pedido.getExtras().getString("pythonServiceArgument"));
-        return null;
+        return new ComponentName(getPackageName(),
+                "com.paxapos.fiscalberry.ServiceFiscalberryservice");
     }
 }

@@ -127,10 +127,11 @@ final class EstadoEnDisco {
      *   {"ts": 1766440000.123, "origen": "vigia", "motivo": "..."}
      *
      *  - ts: cuándo, en segundos (como el "ts" de service_status.json);
-     *  - origen: quién lo intentó. "servicio" (Android reinició el servicio y
-     *    no lo dejó pasar a primer plano), "vigia" (ver Vigia) o "arranque"
-     *    (al prender el equipo o tras una actualización);
-     *  - motivo: el error que devolvió Android.
+     *  - origen: quién lo intentó. "servicio" (el servicio arrancó y Android
+     *    no lo dejó pasar a primer plano, o ignoró el pedido), "vigia" (ver
+     *    Vigia) o "arranque" (al prender el equipo o tras una actualización);
+     *  - motivo: el error que devolvió Android o, si no devolvió ninguno, que
+     *    descartó el pedido.
      *
      * Cada rechazo pisa al anterior. El Java nunca lo borra: lo borra quien lo
      * muestra.

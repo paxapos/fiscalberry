@@ -38,6 +38,8 @@ import java.util.List;
  *    andar.
  *  - Insistir. Si Android no deja iniciarlo, avisa con una notificación (ver
  *    Arranque.rechazado) y espera a la próxima pasada.
+ *  - Avisar antes de tiempo al prender el equipo, cuando puede correr antes
+ *    que el receptor de arranque (ver ArranqueDelEquipo).
  */
 public class Vigia extends JobService {
 
@@ -121,7 +123,16 @@ public class Vigia extends JobService {
             return;
         }
         Log.i(TAG, "El servicio de impresión no da señales de vida: se lo inicia");
-        Arranque.iniciarServicio(contexto, "vigia", "el vigía");
+        Throwable motivo = Arranque.pedirInicio(contexto, "el vigía");
+        if (motivo == null) {
+            return;
+        }
+        if (ArranqueDelEquipo.cederleElTurnoAlReceptor(contexto)) {
+            Log.i(TAG, "El equipo recién prende: el servicio lo inicia el arranque del "
+                    + "sistema. Si no pasa, se avisa en la próxima pasada");
+            return;
+        }
+        Arranque.rechazado(contexto, "vigia", motivo);
     }
 
     /**

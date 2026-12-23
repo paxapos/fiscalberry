@@ -31,6 +31,7 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         Vigia.programarSiHaceFalta(context);
+        ArranqueDelEquipo.atendido(context);
         Arranque.iniciarServicio(context, "arranque", action);
     }
 }

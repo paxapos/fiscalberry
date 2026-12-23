@@ -41,6 +41,19 @@ public class PythonService extends Service implements Runnable {
         Simulador.diario.add("primer plano con la notificación de python-for-android");
     }
 
+    /**
+     * Solo del doble: le da al hilo de Python todo el tiempo que quiera, hasta
+     * que termine o se quede esperando a alguien.
+     */
+    public void dejarCorrerAPython() {
+        long tope = System.nanoTime() + 10000000000L;
+        while (pythonThread.getState() != Thread.State.TERMINATED
+                && pythonThread.getState() != Thread.State.WAITING
+                && System.nanoTime() < tope) {
+            Thread.yield();
+        }
+    }
+
     public void esperarAPython() throws InterruptedException {
         if (pythonThread != null) {
             pythonThread.join();

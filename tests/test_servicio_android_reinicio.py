@@ -131,6 +131,7 @@ def test_el_canal_del_servicio_es_silencioso(equipo):
     assert "canal fiscalberry_service importancia=2" in pasos
     assert pasos.index("canal fiscalberry_service importancia=2") < pasos.index(
         _primer_plano(pasos)[0])
+    assert "suena id=1" not in pasos
 
 
 def test_se_borra_el_canal_de_relleno_que_dejaban_las_versiones_anteriores(equipo):
@@ -148,6 +149,7 @@ def test_en_android_7_la_notificacion_no_usa_canales(equipo, api):
     notificacion, = _primer_plano(pasos)
     assert "id=1 canal=null prioridad=-1 " in notificacion
     assert not any(paso.startswith("canal") for paso in pasos)
+    assert "suena id=1" not in pasos
     assert "python" in pasos
 
 
@@ -162,6 +164,27 @@ def test_si_android_no_lo_deja_pasar_a_primer_plano_se_detiene_sin_error(equipo)
     assert "stopSelf" in pasos
     assert _primer_plano(pasos) == []
     assert "python" not in pasos
+
+
+def test_python_no_arranca_antes_de_saber_si_android_dejo(equipo):
+    """python-for-android lanza el hilo de Python y recién después pide el
+    primer plano. Si el hilo llegara antes que la respuesta, Python arrancaría
+    en un servicio que se está por detener: alcanza a borrar lo que quedó
+    anotado del rechazo, y muere a los pocos milisegundos."""
+    equipo.vincular()
+
+    pasos = _servicio(equipo, "reinicio-denegado-tarde")
+
+    assert "python" not in pasos
+    assert "stopSelf" in pasos
+    assert equipo.rechazo()["origen"] == "servicio"
+
+
+@pytest.mark.parametrize("caso", ["app", "reinicio"])
+def test_python_arranca_con_el_servicio_ya_en_primer_plano(equipo, caso):
+    pasos = _servicio(equipo, caso)
+
+    assert pasos.index(_primer_plano(pasos)[0]) < pasos.index("python")
 
 
 def test_si_android_no_lo_deja_avisa_que_no_esta_imprimiendo(equipo):
@@ -206,6 +229,8 @@ def test_en_android_7_el_aviso_tampoco_usa_canales(equipo, api):
     aviso, = _avisos(pasos)
     assert "id=2 canal=null prioridad=1 " in aviso
     assert not any(paso.startswith("canal") for paso in pasos)
+    # Sin canales, que suene lo pide la propia notificación.
+    assert "suena id=2" in pasos
 
 
 def test_cuando_arranca_bien_no_queda_un_rechazo_nuevo(equipo):
@@ -213,4 +238,56 @@ def test_cuando_arranca_bien_no_queda_un_rechazo_nuevo(equipo):
 
     _servicio(equipo, "reinicio")
 
+    assert equipo.rechazo() is None
+
+
+# ---------------------------------------------------------------------------
+# Android ignora el paso a primer plano sin decir nada
+# ---------------------------------------------------------------------------
+# Con la batería de la app en "Restringida" (Android 9+) startForeground() no
+# lanza ningún error: Android lo ignora y el servicio queda como uno común, que
+# cierra apenas la app deja de estar a la vista.
+
+@pytest.mark.parametrize("caso", ["app-restringida", "reinicio-restringido"])
+@pytest.mark.parametrize("api", [28, 36])
+def test_si_android_ignora_el_primer_plano_queda_anotado(equipo, caso, api):
+    equipo.vincular()
+
+    pasos = _servicio(equipo, caso, api=api)
+
+    assert "Android ignoró Service.startForeground()" in pasos
+    assert _primer_plano(pasos) == []
+    rechazo = equipo.rechazo()
+    assert rechazo["origen"] == "servicio"
+    assert "ignoró" in rechazo["motivo"] and "Restringida" in rechazo["motivo"]
+
+
+def test_si_android_ignora_el_primer_plano_el_servicio_sigue(equipo):
+    """Mientras la app esté a la vista, imprime: detenerlo sería pasar de
+    andar mal a no andar. Tampoco se muestra el aviso de que no se imprime,
+    que en ese momento sería mentira: lo explica la pantalla."""
+    equipo.vincular()
+
+    pasos = _servicio(equipo, "app-restringida")
+
+    assert "python" in pasos
+    assert "stopSelf" not in pasos
+    assert _avisos(pasos) == []
+
+
+def test_en_un_equipo_sin_vincular_el_primer_plano_ignorado_no_anota_nada(equipo):
+    pasos = _servicio(equipo, "app-restringida")
+
+    assert "python" in pasos
+    assert equipo.rechazo() is None
+
+
+def test_si_android_no_informa_sus_servicios_el_arranque_se_da_por_bueno(equipo):
+    """Solo se anota un rechazo cuando Android dice que el servicio no quedó
+    en primer plano; que no conteste no alcanza para alarmar a nadie."""
+    equipo.vincular()
+
+    pasos = _servicio(equipo, "app-sin-lista-de-servicios")
+
+    assert len(_primer_plano(pasos)) == 1 and "python" in pasos
     assert equipo.rechazo() is None

@@ -36,6 +36,40 @@ public final class Simulador {
      */
     public static boolean dejaPasarAPrimerPlano = true;
 
+    /**
+     * Android 9+: el usuario dejó la batería de la app en "Restringida". Acá
+     * Android no lanza nada: descarta el pedido de inicio (devuelve null) e
+     * ignora el paso a primer plano.
+     */
+    public static boolean bateriaRestringida = false;
+
+    /**
+     * Los servicios de la app que están corriendo (el nombre de la clase) y
+     * si están en primer plano: lo que informa ActivityManager.
+     */
+    public static final Map<String, Boolean> servicios = new TreeMap<String, Boolean>();
+
+    /** Si ActivityManager informa los servicios de la app (lo documentado) o una lista vacía. */
+    public static boolean informaLosServicios = true;
+
+    /**
+     * Lo que pasa en el equipo mientras Android todavía no contestó el pedido
+     * de pasar a primer plano (null: nada).
+     */
+    public static Runnable mientrasAndroidContesta = null;
+
+    /**
+     * Cuántas veces prendió el equipo, que es como Android distingue un
+     * arranque de otro (null: este Android no lo informa).
+     */
+    public static Integer vecesQuePrendio = 7;
+
+    /**
+     * Un almacenamiento que acepta lo que le escriben y después no lo
+     * devuelve (0: anda bien). Cuenta las veces que se lo pidió.
+     */
+    public static int almacenamientoQuePierdeTodo = 0;
+
     public static final Map<Integer, JobInfo> trabajos = new TreeMap<Integer, JobInfo>();
     public static final Map<Integer, Notification> notificaciones =
             new TreeMap<Integer, Notification>();
@@ -54,6 +88,21 @@ public final class Simulador {
         PrintStream salida = new PrintStream(new FileOutputStream(FileDescriptor.out), true, "UTF-8");
         for (String linea : diario) {
             salida.println(linea);
+        }
+    }
+
+    /**
+     * Android muestra una notificación. Anota también si suena, que es lo que
+     * nota quien está cerca: desde Android 8 lo decide la importancia del
+     * canal y antes los avisos por omisión de la propia notificación; y una
+     * que ya está a la vista no vuelve a sonar si pide avisar una sola vez.
+     */
+    public static void mostrar(String como, int id, Notification notificacion) {
+        boolean yaEstaba = notificaciones.containsKey(id);
+        notificaciones.put(id, notificacion);
+        diario.add(como + " " + notificacion.descripcion(id));
+        if (notificacion.suena() && !(yaEstaba && notificacion.soloAvisaUnaVez())) {
+            diario.add("suena id=" + id);
         }
     }
 

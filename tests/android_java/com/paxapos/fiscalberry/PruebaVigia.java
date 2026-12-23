@@ -18,7 +18,8 @@ import java.util.Collections;
  *   PruebaVigia <carpeta files> <API de Android> <permitido | denegado> <paso>...
  *
  * `denegado` es Android 12+ con la app en segundo plano y sin el permiso de
- * batería: no deja iniciar el servicio. Los pasos se dan en orden:
+ * batería: no deja iniciar el servicio. El equipo lleva rato prendido y el
+ * servicio de impresión ya corrió desde entonces. Los pasos se dan en orden:
  *
  *   vigia              Android corre el trabajo periódico
  *   boot               el equipo terminó de prender (BootReceiver)
@@ -30,6 +31,12 @@ import java.util.Collections;
  *   proceso-del-servicio   el proceso del servicio de impresión existe
  *   solo-la-pantalla       de la app solo existe el proceso de la pantalla
  *   sin-lista-de-procesos  Android no informa qué procesos hay
+ *   bateria-restringida    el usuario dejó la batería de la app en "Restringida"
+ *   android-no-deja        desde acá Android no deja iniciar el servicio
+ *   android-deja           desde acá Android sí deja
+ *   reinicio-del-equipo    el equipo se apaga y vuelve a prender
+ *   sin-numero-de-arranque este Android no informa cuántas veces prendió
+ *   almacenamiento-roto    lo que la app anota fuera de la copia de datos se pierde
  *
  * Imprime, de a una por línea, lo que la app le pidió a Android.
  */
@@ -39,6 +46,7 @@ public final class PruebaVigia {
         Simulador.archivos = new File(args[0]);
         Build.VERSION.SDK_INT = Integer.parseInt(args[1]);
         Simulador.dejaPasarAPrimerPlano = args[2].equals("permitido");
+        ArranqueDelEquipo.atendido(new Context());
 
         for (int i = 3; i < args.length; i++) {
             String paso = args[i];
@@ -70,6 +78,20 @@ public final class PruebaVigia {
                         Collections.singletonList("com.paxapos.fiscalberry"));
             } else if (paso.equals("sin-lista-de-procesos")) {
                 Simulador.procesos = null;
+            } else if (paso.equals("bateria-restringida")) {
+                Simulador.bateriaRestringida = true;
+            } else if (paso.equals("android-no-deja")) {
+                Simulador.dejaPasarAPrimerPlano = false;
+            } else if (paso.equals("android-deja")) {
+                Simulador.dejaPasarAPrimerPlano = true;
+            } else if (paso.equals("reinicio-del-equipo")) {
+                Simulador.vecesQuePrendio++;
+                Simulador.notificaciones.clear();
+                Simulador.servicios.clear();
+            } else if (paso.equals("sin-numero-de-arranque")) {
+                Simulador.vecesQuePrendio = null;
+            } else if (paso.equals("almacenamiento-roto")) {
+                Simulador.almacenamientoQuePierdeTodo = 1;
             } else if (paso.equals("ya-programado")) {
                 programado(15 * 60 * 1000L);
             } else if (paso.equals("programado-viejo")) {

@@ -7,6 +7,7 @@ import android.os.Build;
 public class NotificationManager {
 
     public static final int IMPORTANCE_LOW = 2;
+    public static final int IMPORTANCE_DEFAULT = 3;
     public static final int IMPORTANCE_HIGH = 4;
 
     public void createNotificationChannel(NotificationChannel canal) {
@@ -31,8 +32,7 @@ public class NotificationManager {
                     + notificacion.canal);
             return;
         }
-        Simulador.notificaciones.put(id, notificacion);
-        Simulador.diario.add("notificacion " + notificacion.descripcion(id));
+        Simulador.mostrar("notificacion", id, notificacion);
     }
 
     public void cancel(int id) {

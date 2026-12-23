@@ -53,6 +53,11 @@ def android(equipo, *pasos, api=36, deja_iniciar=True):
                        "permitido" if deja_iniciar else "denegado", *pasos)
 
 
+def android_con_registro(equipo, *pasos, api=36):
+    """Lo mismo, y además lo que la app dejó en el registro de Android."""
+    return soporte.correr_con_registro("PruebaVigia", equipo.archivos, api, "permitido", *pasos)
+
+
 def _avisos(diario):
     return [linea for linea in diario if linea.startswith("notificacion id=")]
 
@@ -68,10 +73,13 @@ def _arranques(diario):
 def test_si_el_servicio_no_esta_corriendo_el_vigia_lo_inicia(equipo):
     equipo.vincular()
 
-    diario = android(equipo, "vigia")
+    diario, registro = android_con_registro(equipo, "vigia")
 
     assert INICIA_EL_SERVICIO in diario
     assert _avisos(diario) == []
+    assert equipo.rechazo() is None
+    assert any("Servicio de impresión iniciado por el vigía" in linea for linea in registro)
+    assert not any("No se pudo" in linea for linea in registro)
 
 
 def test_un_estado_viejo_es_un_servicio_caido(equipo):
@@ -280,8 +288,10 @@ def test_si_android_no_deja_iniciarlo_avisa_con_una_notificacion(equipo):
     # Tocarla abre la app, y ahí Android sí deja iniciar el servicio.
     assert "abre=com.paxapos.fiscalberry" in avisos[0]
     assert "inmutable=true" in avisos[0], "Android 12+ exige declararlo"
-    # No es la notificación fija del servicio: se puede descartar.
+    # No es la notificación fija del servicio: se puede descartar, y se va
+    # sola al tocarla (abrir la app es justo lo que pide).
     assert "id=2 " in avisos[0] and "fija=false" in avisos[0]
+    assert "seVaAlTocarla=true" in avisos[0]
     assert "el trabajo terminó" in diario
 
 
@@ -294,6 +304,8 @@ def test_el_aviso_va_por_un_canal_que_se_hace_notar(equipo):
 
     assert "canal fiscalberry_avisos importancia=4" in diario
     assert "canal=fiscalberry_avisos" in _avisos(diario)[0]
+    assert "suena id=2" in diario
+
 
 
 def test_el_rechazo_queda_anotado_para_que_la_app_lo_pueda_explicar(equipo):
@@ -321,6 +333,21 @@ def test_si_android_sigue_sin_dejar_el_vigia_no_insiste_por_su_cuenta(equipo):
     assert diario.count("el trabajo terminó") == 3
     assert {linea.split(" ")[1] for linea in _avisos(diario)} == {"id=2"}
     assert not any(linea.startswith("trabajo programado") for linea in diario)
+
+
+def test_el_aviso_que_sigue_a_la_vista_no_vuelve_a_sonar_en_cada_pasada(equipo):
+    """El vigía lo publica de nuevo cada 15 minutos mientras Android no deje
+    iniciar el servicio. Si sonara y se asomara cada vez, lo primero que haría
+    quien lo escucha es silenciar las notificaciones de la app. Suena una vez;
+    si lo descartan sin abrir la app, la pasada siguiente lo vuelve a mostrar."""
+    equipo.vincular()
+
+    diario = android(equipo, "vigia", "vigia", "vigia", deja_iniciar=False)
+
+    avisos = _avisos(diario)
+    assert len(avisos) == 3
+    assert all("unaVez=true" in aviso for aviso in avisos)
+    assert diario.count("suena id=2") == 1
 
 
 def test_cuando_el_servicio_vuelve_a_arrancar_se_va_el_aviso(equipo):
@@ -420,6 +447,150 @@ def test_si_al_prender_android_no_deja_iniciarlo_tambien_se_avisa(equipo):
 
     assert len(_avisos(diario)) == 1
     assert equipo.rechazo()["origen"] == "arranque"
+
+
+# ---------------------------------------------------------------------------
+# Al prender el equipo corren los dos: el receptor y el vigía
+# ---------------------------------------------------------------------------
+# El trabajo del vigía quedó vencido mientras el equipo estaba apagado, así que
+# Android lo corre apenas prende, y no dice si antes o después de avisarle a la
+# app que el equipo arrancó. Al receptor Android le deja iniciar el servicio;
+# al vigía, sin el permiso de batería, no.
+
+def test_si_al_prender_el_vigia_llega_antes_que_el_receptor_no_da_una_falsa_alarma(equipo):
+    """Sonaba "Fiscalberry no está imprimiendo" en cada encendido, segundos
+    antes de que el servicio arrancara sin problemas."""
+    equipo.vincular()
+
+    diario = android(equipo, "reinicio-del-equipo", "android-no-deja", "vigia",
+                     "android-deja", "boot")
+
+    assert _avisos(diario) == []
+    assert "suena id=2" not in diario
+    assert equipo.rechazo() is None
+    assert INICIA_EL_SERVICIO in diario[diario.index("-- boot"):]
+
+
+def test_si_el_receptor_no_llega_el_vigia_avisa_en_la_pasada_siguiente(equipo):
+    """Hay equipos que no le entregan a la app el aviso de arranque. Callar
+    una vez no puede volverse callar siempre."""
+    equipo.vincular()
+
+    diario = android(equipo, "reinicio-del-equipo", "android-no-deja", "vigia", "vigia")
+
+    segunda_pasada = len(diario) - 1 - diario[::-1].index("-- vigia")
+    assert _avisos(diario[:segunda_pasada]) == []
+    assert len(_avisos(diario[segunda_pasada:])) == 1
+    assert equipo.rechazo()["origen"] == "vigia"
+
+
+def test_al_prender_el_vigia_no_espera_al_receptor_para_intentarlo(equipo):
+    """Con el permiso de batería Android lo deja: cuanto antes, mejor."""
+    equipo.vincular()
+
+    assert INICIA_EL_SERVICIO in android(equipo, "reinicio-del-equipo", "vigia")
+
+
+@pytest.mark.parametrize("antes", ["boot", "actualizacion", "servicio"])
+def test_si_desde_que_prendio_ya_le_toco_a_otro_el_vigia_avisa_enseguida(equipo, antes):
+    """El receptor ya pasó, o el servicio ya corrió porque alguien abrió la
+    app: que Android le diga que no al vigía es una falla de verdad."""
+    equipo.vincular()
+
+    diario = android(equipo, "reinicio-del-equipo", antes, "android-no-deja", "vigia")
+
+    assert len(_avisos(diario)) == 1
+    assert equipo.rechazo()["origen"] == "vigia"
+
+
+def test_si_android_no_dice_que_arranque_es_el_vigia_avisa_como_siempre(equipo):
+    equipo.vincular()
+
+    diario = android(equipo, "reinicio-del-equipo", "sin-numero-de-arranque",
+                     "android-no-deja", "vigia")
+
+    assert len(_avisos(diario)) == 1
+
+
+def test_si_no_puede_recordar_que_ya_callo_el_vigia_no_calla(equipo):
+    """Callar depende de dejar anotado que ya se calló. Si lo anotado no se
+    puede volver a leer, callaría en todas las pasadas: mejor una falsa alarma
+    al prender que un equipo que no imprime y nunca avisa."""
+    equipo.vincular()
+
+    diario = android(equipo, "reinicio-del-equipo", "almacenamiento-roto",
+                     "android-no-deja", "vigia")
+
+    assert len(_avisos(diario)) == 1
+
+
+def test_el_vigia_calla_una_sola_vez_por_arranque_del_equipo(equipo):
+    equipo.vincular()
+
+    diario = android(equipo, "android-no-deja",
+                     "reinicio-del-equipo", "vigia", "vigia",
+                     "reinicio-del-equipo", "vigia", "vigia")
+
+    # Las notificaciones no sobreviven a un reinicio: cada una vuelve a sonar.
+    assert len(_avisos(diario)) == 2
+    assert diario.count("suena id=2") == 2
+
+
+# ---------------------------------------------------------------------------
+# La batería de la app en "Restringida" (Android 9+)
+# ---------------------------------------------------------------------------
+# Ahí Android no lanza ningún error: descarta el pedido de inicio y devuelve
+# null. El arranque quedaba dado por bueno ("Servicio de impresión iniciado"),
+# sin aviso ni nada anotado, y nadie imprimía.
+
+@pytest.mark.parametrize("paso", ["boot", "actualizacion"])
+def test_si_android_descarta_el_pedido_sin_decir_nada_tambien_se_avisa(equipo, paso):
+    equipo.vincular()
+
+    diario, registro = android_con_registro(equipo, "bateria-restringida", paso)
+
+    assert "Android descartó startForegroundService" in diario
+    assert len(_avisos(diario)) == 1
+    rechazo = equipo.rechazo()
+    assert rechazo["origen"] == "arranque"
+    assert "descartó" in rechazo["motivo"] and "Restringida" in rechazo["motivo"]
+    assert not any("iniciado por" in linea for linea in registro)
+    assert any("FiscalberryBoot: No se pudo iniciar" in linea for linea in registro)
+
+
+def test_un_pedido_que_android_acepta_queda_en_el_registro(equipo):
+    """Es la línea que busca build_tools/probar_en_emulador.sh."""
+    equipo.vincular()
+
+    diario, registro = android_con_registro(equipo, "boot")
+
+    assert INICIA_EL_SERVICIO in diario
+    assert any("FiscalberryBoot: Servicio de impresión iniciado por "
+               "android.intent.action.BOOT_COMPLETED" in linea for linea in registro)
+    assert equipo.rechazo() is None
+
+
+def test_un_pedido_descartado_en_un_equipo_sin_vincular_no_avisa_nada(equipo):
+    equipo.escribir_config(SERVIDOR)
+
+    diario = android(equipo, "bateria-restringida", "boot")
+
+    assert _avisos(diario) == []
+    assert equipo.rechazo() is None
+
+
+def test_con_la_bateria_restringida_abrir_la_app_no_quita_el_aviso(equipo):
+    """Con la app a la vista el servicio arranca, pero Android ignora su paso a
+    primer plano: va a cerrarlo apenas la app deje de verse. El aviso de que no
+    se está imprimiendo no se puede dar por resuelto."""
+    equipo.vincular()
+
+    diario = android(equipo, "bateria-restringida", "boot", "servicio")
+
+    assert len(_avisos(diario)) == 1
+    del_servicio = diario[diario.index("-- servicio"):]
+    assert "Android ignoró Service.startForeground()" in del_servicio
+    assert "notificacion quitada id=2" not in del_servicio
 
 
 def test_al_prender_un_equipo_sin_vincular_no_se_avisa_nada(equipo):
