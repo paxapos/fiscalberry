@@ -444,7 +444,7 @@
                 font_size: '13sp'
                 color: 0.4, 0.4, 0.45, 1
                 size_hint_y: None
-                height: dp(24)
+                height: max(dp(24), self.texture_size[1])
                 halign: 'center'
                 valign: 'middle'
                 text_size: self.width, None
@@ -463,7 +463,7 @@
                 # corre en el servicio en primer plano (otro proceso) y este botón
                 # no lo detiene.
                 Button:
-                    text: "Deteniendo el servicio…" if app.deteniendo_servicio else ("Detener servicio" if app.serviceRunning else "Iniciar servicio")
+                    text: "Deteniendo…" if app.deteniendo_servicio else ("Detener servicio" if app.serviceRunning else "Iniciar servicio")
                     font_size: '15sp'
                     bold: True
                     background_normal: ''

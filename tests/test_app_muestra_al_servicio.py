@@ -546,19 +546,17 @@ def test_el_boton_no_se_puede_tocar_mientras_se_detiene(armar):
     servicio.detener_espera_a = threading.Event()
     principal = app.root.get_screen("main")
 
-    def boton():
-        return next(w for w in principal.walk() if isinstance(w, Button)
-                    and "servicio" in w.text.lower())
-
-    assert (boton().text, boton().disabled) == ("Detener servicio", False)
+    boton = next(w for w in principal.walk() if isinstance(w, Button)
+                 and w.text == "Detener servicio")
+    assert boton.disabled is False
 
     app.on_stop_service()
-    assert (boton().text, boton().disabled) == ("Deteniendo el servicio…", True)
+    assert (boton.text, boton.disabled) == ("Deteniendo…", True)
 
     servicio.detener_espera_a.set()
     _esperar_el_hilo("servicio-detener")
     _pasar_el_tiempo()
-    assert boton().disabled is False
+    assert boton.disabled is False
 
 
 def test_en_escritorio_el_boton_inicia_y_detiene(armar):

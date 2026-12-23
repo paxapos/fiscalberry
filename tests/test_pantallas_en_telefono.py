@@ -322,6 +322,57 @@ def test_el_aviso_de_android_se_ve_arriba_sin_deslizar(pantalla_principal,  # no
     _revisar(pantalla)
 
 
+def _avisos_de_android():
+    from fiscalberry.ui import salud_en_pantalla
+
+    return [(mensaje.format(impresora="Impresora de la cocina del fondo"), boton)
+            for mensaje, boton in salud_en_pantalla.TEXTOS.values()]
+
+
+@pytest.mark.parametrize("ancho, alto", TELEFONOS + TABLETS)
+@pytest.mark.parametrize("mensaje, boton", _avisos_de_android())
+def test_cada_aviso_de_android_entra_entero(pantalla_principal,  # noqa: F811
+                                            ancho, alto, mensaje, boton):
+    app, pantalla = pantalla_principal
+    app.salud_mensaje, app.salud_boton = mensaje, boton
+    app.service_toggle_available = False
+    _acomodar(pantalla, ancho, alto)
+
+    _revisar(pantalla)
+
+
+LOCAL_LARGO = "Parrilla y Restaurante Don Julio del Centro - Sucursal Avenida del Libertador"
+ALIAS_LARGO = "caja principal de la planta baja"
+
+
+@pytest.mark.parametrize("ancho, alto", TELEFONOS + TABLETS)
+def test_un_local_de_nombre_largo_no_se_encima_con_lo_de_arriba_ni_con_los_botones(
+        pantalla_principal, ancho, alto):  # noqa: F811
+    """El renglón del local tenía un alto fijo de un renglón: con un nombre
+    largo ocupaba dos o tres y pisaba las conexiones y la botonera."""
+    app, pantalla = pantalla_principal
+    app.siteName, app.siteAlias = LOCAL_LARGO, ALIAS_LARGO
+    app.service_toggle_available = False
+    _acomodar(pantalla, ancho, alto)
+
+    _revisar(pantalla)
+
+
+@pytest.mark.parametrize("ancho, alto", [(360, 640)] + TABLETS)
+def test_el_boton_que_dice_que_se_esta_deteniendo_entra_en_su_lugar(
+        pantalla_principal, ancho, alto):  # noqa: F811
+    """En escritorio, con los tres botones a la vista."""
+    app, pantalla = pantalla_principal
+    app.service_toggle_available = True
+    app.printer_wizard_available = True
+    app.deteniendo_servicio = True
+    app.status_level, app.status_message = "warn", "Deteniendo el servicio…"
+    app.status_detail = "Si se está imprimiendo un ticket, espera a que termine."
+    _acomodar(pantalla, ancho, alto)
+
+    _revisar(pantalla)
+
+
 def test_con_aviso_y_problema_de_impresora_en_un_telefono_chico_se_llega_a_los_botones(
         pantalla_principal):  # noqa: F811
     """Todo junto no entra en 320x480: se desliza, nada queda encimado."""
