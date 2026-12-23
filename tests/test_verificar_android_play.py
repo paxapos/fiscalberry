@@ -730,6 +730,16 @@ def test_el_informe_dice_las_versiones_de_conexion_que_van_en_el_paquete(verific
         assert "%s %s" % (nombre, fijadas[nombre]) in linea
 
 
+def test_el_informe_dice_que_certificados_raiz_van_en_el_paquete(verificador, tmp_path):
+    """certifi no se fija: lo único que queda para saber si está al día es verlo."""
+    libs = libs_de_una_app(versiones=dict(versiones_fijadas(), certifi="2026.11.20"))
+    ruta = armar_paquete(tmp_path / "app.aab", libs, prefijo="base/lib")
+    problemas, informe = verificador.verificar(
+        ruta, arquitecturas=("arm64-v8a", "armeabi-v7a", "x86_64"))
+    assert problemas == []
+    assert any("certifi 2026.11.20" in linea for linea in informe)
+
+
 def test_una_biblioteca_de_conexion_en_otra_version_no_pasa(verificador, tmp_path):
     """El caché del build puede traer un paquete de Python armado antes de
     cambiar la versión fijada: lo que vale es lo que quedó adentro del APK."""

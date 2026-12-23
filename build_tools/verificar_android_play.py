@@ -479,7 +479,8 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
                 instaladas = versiones_del_paquete_python(z.read(nombre))
                 if instaladas is not None:
                     problemas += problemas_de_versiones(instaladas, fijadas, abi)
-                    de_conexion[abi] = {b: instaladas[b] for b in fijadas if b in instaladas}
+                    de_conexion[abi] = {b: instaladas[b] for b in (*fijadas, "certifi")
+                                        if b in instaladas}
 
         xml = None
         if es_bundle:
