@@ -250,7 +250,13 @@ def android(monkeypatch):
     monkeypatch.setattr(service, "autoclass", lambda nombre: clases[nombre])
     equipo = type("Equipo", (), {})()
     equipo.primer_plano = True
-    monkeypatch.setattr(service, "en_primer_plano", lambda: equipo.primer_plano)
+    equipo.consultados = []
+
+    def en_primer_plano(servicio=None):
+        equipo.consultados.append(servicio)
+        return equipo.primer_plano
+
+    monkeypatch.setattr(service, "en_primer_plano", en_primer_plano)
     return equipo
 
 
@@ -410,6 +416,16 @@ def test_sin_primer_plano_no_publica_nada(android, caplog):
     assert len([r for r in caplog.records if "primer plano" in r.getMessage()]) == 1
 
 
+def test_pregunta_por_su_servicio_sin_volver_a_buscarlo(android):
+    """La publica el hilo de seguimiento, que no es un hilo de Java: desde ahí
+    pyjnius no siempre encuentra las clases de la app, y PythonService lo es."""
+    servicio = _con_canal()
+
+    service.Notificacion(servicio, api=36).mostrar("Listo para imprimir", "")
+
+    assert android.consultados == [servicio, servicio]
+
+
 def test_si_android_no_contesta_se_publica_igual(android):
     """Lo normal es que esté en primer plano: sin respuesta no se da por perdido."""
     android.primer_plano = None
@@ -486,7 +502,10 @@ class _ListaDeJava:
 
 
 def _android_con_servicios(monkeypatch, servicios):
-    pedidos = []
+    class Pedidos(list):
+        pass
+
+    pedidos = Pedidos()
 
     class Actividad:
         def getRunningServices(self, cuantos):
@@ -501,6 +520,7 @@ def _android_con_servicios(monkeypatch, servicios):
             return Actividad()
 
     monkeypatch.setattr(service, "_servicio", lambda: Servicio())
+    pedidos.servicio = Servicio()
     return pedidos
 
 
@@ -510,6 +530,13 @@ def test_en_primer_plano_es_lo_que_dice_android_de_este_proceso(monkeypatch):
 
     assert service.en_primer_plano() is True
     assert pedidos == [2147483647], "todos los servicios (Integer.MAX_VALUE)"
+
+
+def test_se_puede_preguntar_por_un_servicio_que_ya_se_tiene(monkeypatch):
+    pedidos = _android_con_servicios(monkeypatch, [_ServicioCorriendo(os.getpid(), True)])
+    monkeypatch.setattr(service, "_servicio", lambda: 1 / 0)
+
+    assert service.en_primer_plano(pedidos.servicio) is True
 
 
 def test_sin_primer_plano_segun_android(monkeypatch):

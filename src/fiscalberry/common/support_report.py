@@ -30,7 +30,6 @@ import os
 import platform as _platform
 import re
 import sys
-import time
 from datetime import datetime
 
 from fiscalberry.common.fiscalberry_logger import getLogger

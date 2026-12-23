@@ -297,10 +297,10 @@ def _nivel_de_api():
         return 0
 
 
-def en_primer_plano():
+def en_primer_plano(servicio=None):
     """
     Si Android tiene a este servicio en primer plano: True, False, o None si no
-    lo informa.
+    lo informa. `servicio`: el Service de este proceso, para quien ya lo tiene.
 
     Que el Java lo haya pedido no alcanza: con la batería de la app en
     "Restringido" Android ignora el pedido sin dar error, y si el usuario la
@@ -309,7 +309,7 @@ def en_primer_plano():
     (FiscalberryService.androidIgnoroElPrimerPlano).
     """
     try:
-        servicio = _servicio()
+        servicio = servicio or _servicio()
         if servicio is None:
             return None
         # Desde Android 8 solo trae los servicios de la propia app. El de
@@ -671,12 +671,12 @@ class Notificacion:
                 logger.warning(f"No se pudo quitar la notificación del servicio: {e}")
 
     def _publicar(self, titulo, texto):
-        if en_primer_plano() is False:
+        if en_primer_plano(self._servicio) is False:
             self._quedo_sin_primer_plano(recien_publicada=False)
             return
         notificacion = self._armar(titulo, texto)
         self._gestor.notify(ID_DEL_SERVICIO, notificacion)
-        if en_primer_plano() is False:
+        if en_primer_plano(self._servicio) is False:
             # Lo perdió entre la consulta y la publicación.
             self._quedo_sin_primer_plano(recien_publicada=True)
             return

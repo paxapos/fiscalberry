@@ -319,7 +319,7 @@ def getLogFilePath():
         latest_log = max(log_files, key=os.path.getmtime)
         return latest_log
         
-    except Exception as e:
+    except Exception:
         # Si falla (ej: no instalado kivy), retornamos None
         # El caller (GUI) debe manejar el None
         return None
