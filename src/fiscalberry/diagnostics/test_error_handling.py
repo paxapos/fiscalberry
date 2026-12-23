@@ -11,7 +11,6 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
 from fiscalberry.common.rabbitmq.process_handler import RabbitMQProcessHandler
-import queue
 
 def test_error_handling():
     """Prueba el manejo de errores contra un broker cuyo nombre no resuelve."""
@@ -29,7 +28,7 @@ def test_error_handling():
 
     try:
         print("Conectando a un broker inexistente; mirar los reintentos en el log...\n")
-        handler.configurar(del_servidor, queue.Queue())
+        handler.configurar(del_servidor)
 
         for _ in range(6):
             time.sleep(5)

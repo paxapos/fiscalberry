@@ -97,21 +97,21 @@ def _del_servidor(**extra):
 
 def test_el_host_lo_manda_el_servidor(handler):
     """El host del archivo ya no gana: manda la nube."""
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     assert handler.get_active_rabbitmq_credentials()["host"] == "broker.ejemplo.com"
 
 
 def test_el_puerto_sale_de_mqtt_port_y_no_del_config(handler):
     """Un puerto viejo en config.ini no puede secuestrar la conexión."""
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     assert handler.get_active_rabbitmq_credentials()["port"] == "1883"
 
 
 def test_nunca_se_usa_el_puerto_amqp_que_manda_el_servidor(handler):
     """`port` es el puerto AMQP; usarlo da bad_header contra el broker."""
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     assert handler.get_active_rabbitmq_credentials()["port"] != "5672"
 
@@ -121,7 +121,7 @@ def test_servidor_viejo_sin_mqtt_port_cae_al_default_local(handler):
     cfg = _del_servidor()
     del cfg["RabbitMq"]["mqtt_port"]
 
-    handler.configurar(cfg, None)
+    handler.configurar(cfg)
 
     assert handler.get_active_rabbitmq_credentials()["port"] == "1883"
 
@@ -131,7 +131,7 @@ def test_servidor_viejo_con_tls_cae_a_8883(handler):
     cfg = _del_servidor()
     del cfg["RabbitMq"]["mqtt_port"]
 
-    handler.configurar(cfg, None)
+    handler.configurar(cfg)
 
     assert handler.get_active_rabbitmq_credentials()["port"] == "8883"
 
@@ -145,7 +145,7 @@ def test_host_y_puerto_no_se_persisten(handler):
     """
     handler.config.datos["RabbitMq"] = {"queue": "cola-vieja"}
 
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     escrito = {}
     for seccion, valores in handler.config.escrituras:
@@ -158,7 +158,7 @@ def test_host_y_puerto_no_se_persisten(handler):
 
 
 def test_la_password_nunca_toca_el_disco(handler):
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     for _seccion, valores in handler.config.escrituras:
         assert "password" not in valores
@@ -170,7 +170,7 @@ def test_la_env_var_pisa_al_servidor(handler, monkeypatch):
     monkeypatch.setenv("FISCALBERRY_MQTT_PORT", "8883")
     monkeypatch.setenv("FISCALBERRY_MQTT_HOST", "broker.dev.local")
 
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     assert handler.get_active_rabbitmq_credentials()["port"] == "8883"
     assert handler.get_active_rabbitmq_credentials()["host"] == "broker.dev.local"
@@ -181,7 +181,7 @@ def test_el_override_por_env_grita_en_el_log(handler, monkeypatch, caplog):
     monkeypatch.setenv("FISCALBERRY_MQTT_PORT", "9999")
 
     with caplog.at_level(logging.WARNING):
-        handler.configurar(_del_servidor(), None)
+        handler.configurar(_del_servidor())
 
     avisos = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any("FISCALBERRY_MQTT_PORT" in m for m in avisos), avisos
@@ -192,7 +192,7 @@ def test_si_el_servidor_no_manda_host_se_usa_el_del_config(handler, caplog):
     cfg = _del_servidor(host="")
 
     with caplog.at_level(logging.WARNING):
-        handler.configurar(cfg, None)
+        handler.configurar(cfg)
 
     assert handler.get_active_rabbitmq_credentials()["host"] == "broker.viejo"
     assert any(r.levelno >= logging.WARNING for r in caplog.records)
@@ -203,7 +203,7 @@ def test_el_consumer_conecta_con_host_y_puerto_de_memoria(handler):
     Host y puerto ya no se persisten: si el consumer los leyera de config.ini
     arrancaría contra el broker viejo del archivo y no conectaría nunca.
     """
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     creado = ConsumerQueNoConecta.creados[-1].opciones if _hay_consumer() else None
     assert creado is not None, "el handler no llegó a crear el consumer"

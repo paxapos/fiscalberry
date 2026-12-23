@@ -130,7 +130,7 @@ class RabbitMQProcessHandler:
         self._initialized = True
 
     # -- API pública ---------------------------------------------------------
-    def configurar(self, data: dict, message_queue=None) -> None:
+    def configurar(self, data: dict) -> None:
         """Aplica lo que mandó el servidor en `start_rabbit`.
 
         Guarda en config.ini lo que corresponde (nunca credenciales) y deja la
@@ -140,7 +140,6 @@ class RabbitMQProcessHandler:
         reintento que estuviera esperando. Si cambió, la conexión se reemplaza.
 
         No bloquea: la conexión vieja se cierra y la nueva se abre en su hilo.
-        `message_queue` no se usa; está por compatibilidad con quien llama.
         """
         config_del_servidor.persistir(data, self.config)
         nueva = config_del_servidor.broker_efectivo(data, self.config)

@@ -89,16 +89,17 @@ salvo que falte el binding AMQP (ver más abajo).
 ### Reintentos
 
 - Espera entre intentos: de 1 a 30 segundos, creciendo de a doble y con jitter
-  (`common/reintentos.py`, la misma regla que Socket.IO). La escala vuelve a 1 s
-  solo después de una conexión que duró al menos 60 s.
-- `adelantar_reintento(motivo)`: corta la espera en curso. Lo llama el servicio
+  (`common/reintentos.py`, la misma regla que Socket.IO). Una conexión que se
+  corta no baja la escala salvo que haya durado al menos 60 s.
+- `adelantar_reintento(motivo)`: corta la espera en curso y vuelve la escala a
+  1 s (hay un motivo para pensar que ahora sí conecta). Lo llama el servicio
   cuando vuelve la red, y `configurar()` cuando el servidor repite la misma
-  configuración.
+  configuración. `reconectar()` también la vuelve a 1 s.
 - `reconectar(motivo)`: tira el socket y conecta ya. Lo llama el servicio cuando
   el equipo cambió de red. Un intento que todavía estaba resolviendo el nombre o
   abriendo el socket también se abandona (salió por la red anterior) y se abre
   otro en el momento.
-- `configurar(data, cola)` (evento `start_rabbit`) es idempotente: con la misma
+- `configurar(data)` (evento `start_rabbit`) es idempotente: con la misma
   configuración del broker no toca una conexión que anda. Solo la reemplaza si
   cambió host, puerto, usuario, contraseña, TLS, CA, vhost o cola.
 - Credenciales rechazadas (CONNACK 4 o 5): `necesita_credenciales()` pasa a

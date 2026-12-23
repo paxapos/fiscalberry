@@ -133,7 +133,7 @@ def handler(monkeypatch):
 def _conectado(handler, datos=None):
     """Deja el handler conectado y devuelve la conexión en uso."""
     antes = len(ConsumerFalso.creados)
-    handler.configurar(datos or _del_servidor(), None)
+    handler.configurar(datos or _del_servidor())
     assert _esperar(lambda: len(ConsumerFalso.creados) > antes
                     and ConsumerFalso.creados[-1].atendiendo.is_set())
     consumer = ConsumerFalso.creados[-1]
@@ -160,7 +160,7 @@ def test_sin_configurar_esta_detenido(handler):
 
 
 def test_conectado_es_solo_con_la_suscripcion_confirmada(handler):
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
     assert _esperar(lambda: ConsumerFalso.creados and ConsumerFalso.creados[0].atendiendo.is_set())
 
     assert handler.estado()["estado"] == "conectando"
@@ -182,7 +182,7 @@ def test_un_broker_inalcanzable_nunca_se_informa_como_conectado(handler, monkeyp
     monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 5)
     ConsumerFalso.al_atender = lambda c: "ConnectionRefusedError: [Errno 111] Connection refused"
 
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     assert _esperar(lambda: handler.estado()["estado"] == "esperando")
     estado = handler.estado()
@@ -253,7 +253,7 @@ def test_configurar_con_la_misma_config_no_reinicia_una_conexion_sana(handler):
     consumer = _conectado(handler)
 
     for _ in range(3):
-        handler.configurar(_del_servidor(), None)
+        handler.configurar(_del_servidor())
     time.sleep(0.2)
 
     assert ConsumerFalso.creados == [consumer]
@@ -266,11 +266,11 @@ def test_configurar_con_la_misma_config_adelanta_el_reintento(handler, monkeypat
     monkeypatch.setattr(ph, "MINIMO_ENTRE_INTENTOS", 30)
     monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", 30)
     ConsumerFalso.al_atender = lambda c: "TimeoutError: timed out"
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
     assert _esperar(lambda: handler.estado()["estado"] == "esperando")
     assert len(ConsumerFalso.creados) == 1
 
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     assert _esperar(lambda: len(ConsumerFalso.creados) == 2, plazo=2)
 
@@ -278,7 +278,7 @@ def test_configurar_con_la_misma_config_adelanta_el_reintento(handler, monkeypat
 def test_configurar_con_otra_config_reemplaza_la_conexion(handler):
     viejo = _conectado(handler)
 
-    handler.configurar(_del_servidor(password="otra"), None)
+    handler.configurar(_del_servidor(password="otra"))
 
     assert _esperar(lambda: len(ConsumerFalso.creados) == 2
                     and ConsumerFalso.creados[1].atendiendo.is_set())
@@ -297,7 +297,7 @@ def test_configurar_con_otra_config_reemplaza_la_conexion(handler):
 def test_cualquier_cambio_de_la_config_del_broker_reemplaza_la_conexion(handler, cambio):
     _conectado(handler)
 
-    handler.configurar(_del_servidor(**cambio), None)
+    handler.configurar(_del_servidor(**cambio))
 
     assert _esperar(lambda: len(ConsumerFalso.creados) == 2)
 
@@ -306,7 +306,7 @@ def test_configurar_despues_de_stop_vuelve_a_conectar(handler):
     _conectado(handler)
     handler.stop(timeout=2)
 
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
 
     assert _esperar(lambda: len(ConsumerFalso.creados) == 2
                     and ConsumerFalso.creados[1].atendiendo.is_set())
@@ -361,7 +361,7 @@ def _colgar_atender(monkeypatch):
 def test_stop_vuelve_a_tiempo_aunque_el_hilo_este_trabado(handler, monkeypatch):
     soltar = _colgar_atender(monkeypatch)
     try:
-        handler.configurar(_del_servidor(), None)
+        handler.configurar(_del_servidor())
         assert _esperar(lambda: ConsumerFalso.creados and ConsumerFalso.creados[0].atendiendo.is_set())
 
         t0 = time.monotonic()
@@ -387,12 +387,12 @@ def test_un_hilo_viejo_trabado_no_pelea_con_el_que_lo_reemplaza(handler, monkeyp
     monkeypatch.setattr(ph, "ESPERA_DEL_HILO_ANTERIOR", 0.2)
     soltar = _colgar_atender(monkeypatch)
     try:
-        handler.configurar(_del_servidor(), None)
+        handler.configurar(_del_servidor())
         assert _esperar(lambda: ConsumerFalso.creados and ConsumerFalso.creados[0].atendiendo.is_set())
 
         ConsumerFalso.al_atender = None
         t0 = time.monotonic()
-        handler.configurar(_del_servidor(password="otra"), None)
+        handler.configurar(_del_servidor(password="otra"))
         assert time.monotonic() - t0 < 1.0, "configurar no espera al hilo trabado"
 
         assert _esperar(lambda: len(ConsumerFalso.creados) == 2
@@ -411,7 +411,7 @@ def test_un_hilo_viejo_trabado_no_pelea_con_el_que_lo_reemplaza(handler, monkeyp
 
 def test_un_stop_inmediato_no_deja_ninguna_conexion_atendiendo(handler):
     for _ in range(20):
-        handler.configurar(_del_servidor(), None)
+        handler.configurar(_del_servidor())
         handler.stop(timeout=2)
 
     assert _hilos_del_consumer() == []
@@ -421,7 +421,7 @@ def test_un_stop_inmediato_no_deja_ninguna_conexion_atendiendo(handler):
 
 def test_avisos_de_una_conexion_vieja_no_pisan_el_estado(handler):
     viejo = _conectado(handler)
-    handler.configurar(_del_servidor(password="otra"), None)
+    handler.configurar(_del_servidor(password="otra"))
     assert _esperar(lambda: len(ConsumerFalso.creados) == 2)
 
     viejo.al_suscribirse()
@@ -431,7 +431,7 @@ def test_avisos_de_una_conexion_vieja_no_pisan_el_estado(handler):
 
 def test_muchos_configurar_seguidos_dejan_un_solo_hilo(handler):
     for n in range(15):
-        handler.configurar(_del_servidor(password=f"clave-{n}"), None)
+        handler.configurar(_del_servidor(password=f"clave-{n}"))
 
     assert _esperar(lambda: len(_hilos_del_consumer()) == 1
                     and ConsumerFalso.creados[-1].atendiendo.is_set(), plazo=5)
@@ -511,7 +511,7 @@ def test_la_escala_de_espera_no_se_reinicia_con_una_conexion_que_duro_poco(handl
 
 def _rechazar(handler, monkeypatch, maximo=30):
     monkeypatch.setattr(ph, "MAXIMO_ENTRE_INTENTOS", maximo)
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
     assert _esperar(lambda: ConsumerFalso.creados and ConsumerFalso.creados[0].atendiendo.is_set())
     ConsumerFalso.creados[0].caer(
         "el broker rechazó la conexión: usuario o contraseña incorrectos", rechazo=True)
@@ -530,7 +530,7 @@ def test_credenciales_rechazadas_se_avisan_y_el_reintento_es_lento(handler, monk
 def test_el_mismo_start_rabbit_no_adelanta_un_reintento_con_credenciales_rechazadas(handler, monkeypatch):
     _rechazar(handler, monkeypatch)
 
-    handler.configurar(_del_servidor(), None)
+    handler.configurar(_del_servidor())
     handler.adelantar_reintento("volvió la red")
     time.sleep(0.3)
 
@@ -541,7 +541,7 @@ def test_el_mismo_start_rabbit_no_adelanta_un_reintento_con_credenciales_rechaza
 def test_credenciales_nuevas_reconectan_enseguida(handler, monkeypatch):
     _rechazar(handler, monkeypatch)
 
-    handler.configurar(_del_servidor(password="nueva"), None)
+    handler.configurar(_del_servidor(password="nueva"))
 
     assert _esperar(lambda: len(ConsumerFalso.creados) == 2, plazo=2)
     assert ConsumerFalso.creados[1].password == "nueva"
@@ -592,9 +592,17 @@ def test_un_broker_caido_por_horas_no_llena_el_log(handler, caplog):
     ConsumerFalso.al_atender = lambda c: "ConnectionRefusedError: [Errno 111] Connection refused"
 
     with caplog.at_level(logging.INFO):
-        handler.configurar(_del_servidor(), None)
+        handler.configurar(_del_servidor())
         assert _esperar(lambda: len(ConsumerFalso.creados) >= 12, plazo=8)
 
     avisos = [r for r in caplog.records
               if r.levelno >= logging.WARNING and "no conecta" in r.getMessage()]
     assert 1 <= len(avisos) <= 5
+
+
+def test_configurar_recibe_solo_lo_que_mando_el_servidor():
+    # Lo único que decide la conexión es el mensaje `start_rabbit`: un segundo
+    # argumento que nadie lee invita a pensar que hay una cola en el medio.
+    import inspect
+    parametros = list(inspect.signature(RabbitMQProcessHandler.configurar).parameters)
+    assert parametros == ["self", "data"]

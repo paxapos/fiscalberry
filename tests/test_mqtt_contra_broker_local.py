@@ -261,7 +261,7 @@ def _start_rabbit(handler, broker, **extra):
     datos = {"host": "127.0.0.1", "mqtt_port": str(broker.port),
              "user": "fiscalberry", "password": "secreto"}
     datos.update(extra)
-    handler.configurar({"RabbitMq": datos}, None)
+    handler.configurar({"RabbitMq": datos})
 
 
 def test_conecta_con_sesion_persistente_y_se_suscribe_al_topic_del_equipo(handler, broker):
@@ -430,7 +430,7 @@ def test_con_el_broker_caido_no_figura_conectado_y_vuelve_cuando_levanta(handler
     reservado.close()
 
     handler.configurar({"RabbitMq": {
-        "host": "127.0.0.1", "mqtt_port": str(puerto), "user": "u", "password": "p"}}, None)
+        "host": "127.0.0.1", "mqtt_port": str(puerto), "user": "u", "password": "p"}})
 
     assert _esperar(lambda: handler.estado()["estado"] == "esperando")
     assert handler.esta_conectado() is False

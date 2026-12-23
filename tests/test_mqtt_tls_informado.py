@@ -128,7 +128,7 @@ def _start_rabbit(handler, clientes, **rabbit):
         "password": "secreto",
         "queue": "cola",
     }, **rabbit)}
-    handler.configurar(cfg, None)
+    handler.configurar(cfg)
     vence = time.monotonic() + 5
     while time.monotonic() < vence:
         if (clientes and clientes[-1].conexiones) or handler.estado()["estado"] == "esperando":
