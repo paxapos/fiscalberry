@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       firmar:
-        description: "Firmar el App Bundle con la clave de release (para subirlo a Play Console)"
+        description: "Firmar el App Bundle con la clave de release (para subirlo a Play Console). Solo sobre v3.0.x"
         type: boolean
         default: false
   pull_request:
@@ -74,17 +74,60 @@ on:
       - ".github/workflows/android-play.yml"
 
 # Una corrida por rama: el push a una rama con un PR abierto dispara dos (la
-# del push y la del PR) y con una alcanza.
+# del push y la del PR) y con una alcanza. El grupo lleva el repositorio de
+# origen, para que la rama de un fork no se confunda con la de acá, y una corrida
+# pedida a mano tiene el suyo: un push no corta una firma a la mitad.
 concurrency:
-  group: android-play-${{ github.event.pull_request.head.ref || github.ref_name }}
+  group: android-play-${{ github.event_name == 'workflow_dispatch' && github.run_id || format('{0}-{1}', github.event.pull_request.head.repo.full_name || github.repository, github.event.pull_request.head.ref || github.ref_name) }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  # Solo cuando se pide firmar: si la rama no es la de release o la clave no
+  # sirve, se sabe en un minuto y no después de compilar y de los emuladores.
+  comprobar-firma:
+    name: Comprobar que se puede firmar
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.firmar }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Controlar la rama
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/v3.0.x" ]; then
+            echo "::error::Solo se firma lo que está en v3.0.x, y esta corrida es de $GITHUB_REF. En Run workflow, elegir la rama v3.0.x."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Probar la clave de release
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CLAVE_DEL_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$CLAVE_DEL_KEYSTORE" ]; then
+            echo "::error::Se pidió firmar pero faltan los secrets ANDROID_KEYSTORE_BASE64 o ANDROID_KEYSTORE_PASSWORD"
+            exit 1
+          fi
+          trap 'rm -f "$RUNNER_TEMP/fiscalberry.keystore"' EXIT
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/fiscalberry.keystore"
+          jar cf "$RUNNER_TEMP/prueba.aab" build_tools/firmar_app_bundle.sh
+          bash build_tools/firmar_app_bundle.sh "$RUNNER_TEMP/prueba.aab" \
+            "$RUNNER_TEMP/prueba-firmada.aab" "$RUNNER_TEMP/fiscalberry.keystore" fiscalberry
+
   build:
     name: Compilar y controlar
+    needs: comprobar-firma
+    # comprobar-firma se saltea cuando no se pidió firmar, y eso no frena nada.
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-22.04
     timeout-minutes: 150
     env:
@@ -125,9 +168,12 @@ jobs:
       # bibliotecas de Python ya instaladas: por eso la clave incluye las
       # versiones fijadas. Una sola entrada por versión del spec: el caché del
       # repositorio (10 GB) se comparte con build-release.yml y no hay que
-      # desalojarle el suyo.
+      # desalojarle el suyo. Lo que se va a firmar no lo usa: con el caché, las
+      # bibliotecas que no están fijadas (certifi, los certificados raíz, entre
+      # ellas) quedan en la versión del día en que se guardó.
       - name: Cache Buildozer project directory
         id: cache-proyecto
+        if: ${{ !inputs.firmar }}
         uses: actions/cache/restore@v4
         with:
           path: .buildozer
@@ -225,7 +271,7 @@ jobs:
           key: ${{ steps.cache-global.outputs.cache-primary-key }}
 
       - name: Guardar caché del proyecto
-        if: steps.cache-proyecto.outputs.cache-hit != 'true'
+        if: steps.cache-proyecto.outcome == 'success' && steps.cache-proyecto.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .buildozer
@@ -404,7 +450,7 @@ jobs:
   firmar:
     name: Firmar el App Bundle
     needs: [build, emulador]
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.firmar && needs.build.result == 'success' && needs.emulador.result == 'success' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.firmar && github.ref == 'refs/heads/v3.0.x' && needs.build.result == 'success' && needs.emulador.result == 'success' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -438,13 +484,13 @@ jobs:
             echo "::error::Se pidió firmar pero faltan los secrets ANDROID_KEYSTORE_BASE64 o ANDROID_KEYSTORE_PASSWORD"
             exit 1
           fi
+          trap 'rm -f "$RUNNER_TEMP/fiscalberry.keystore"' EXIT
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/fiscalberry.keystore"
           mkdir -p firmado
           for aab in sin-firmar/*.aab; do
             bash build_tools/firmar_app_bundle.sh "$aab" "firmado/$(basename "$aab")" \
               "$RUNNER_TEMP/fiscalberry.keystore" fiscalberry
           done
-          rm -f "$RUNNER_TEMP/fiscalberry.keystore"
 
       - name: Controlar el App Bundle firmado
         run: |

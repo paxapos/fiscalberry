@@ -8,9 +8,13 @@ Son reglas que nadie ve romperse: un workflow que deja de dispararse no falla,
 simplemente no corre.
 """
 
+import base64
 import fnmatch
 import os
 import re
+import shutil
+import subprocess
+import zipfile
 
 import pytest
 import yaml
@@ -78,6 +82,14 @@ def test_el_push_y_el_pull_request_de_una_rama_no_corren_los_dos_enteros(workflo
     assert workflow["concurrency"]["cancel-in-progress"] is True
 
 
+def test_nada_cancela_una_corrida_pedida_a_mano_ni_un_fork_las_del_repositorio(workflow):
+    """La firma tarda más de una hora: un merge a la rama, o un PR desde un fork
+    con una rama del mismo nombre, caían en el mismo grupo y la cancelaban."""
+    grupo = workflow["concurrency"]["group"]
+    assert "github.event_name == 'workflow_dispatch' && github.run_id" in grupo
+    assert "github.event.pull_request.head.repo.full_name || github.repository" in grupo
+
+
 def test_lo_que_el_workflow_usa_tambien_lo_dispara(workflow, disparadores):
     """Los guiones y los tests que corre: si cambian, hay que volver a correrlo."""
     comandos = "\n".join(_comandos(job) for job in workflow["jobs"].values())
@@ -131,10 +143,80 @@ def test_cada_emulador_levanta_los_servidores_de_prueba_con_las_versiones_del_ap
     assert "-dns-server 192.0.2.1" in opciones[0]
 
 
-def test_la_clave_de_release_solo_la_ve_el_job_que_firma(workflow):
-    for nombre, job in workflow["jobs"].items():
-        usa_secretos = "secrets." in yaml.safe_dump(job)
-        assert usa_secretos == (nombre == "firmar"), nombre
+def test_la_clave_de_release_solo_la_ven_los_jobs_que_firman(workflow):
+    """Ninguno de los dos instala nada de internet ni corre en un push o un PR."""
+    con_secretos = {nombre for nombre, job in workflow["jobs"].items()
+                    if "secrets." in yaml.safe_dump(job)}
+    assert con_secretos == {"comprobar-firma", "firmar"}
+    for nombre in con_secretos:
+        job = workflow["jobs"][nombre]
+        assert "github.event_name == 'workflow_dispatch' && inputs.firmar" in job["if"]
+        assert "pip install" not in _comandos(job)
+        for paso in job["steps"]:
+            assert str(paso.get("uses", "actions/")).startswith("actions/")
+
+
+def _paso(job, nombre):
+    return next(paso for paso in job["steps"] if paso.get("name") == nombre)
+
+
+def _correr(comandos, carpeta, **entorno):
+    (carpeta / "temp").mkdir(exist_ok=True)
+    if not (carpeta / "build_tools").exists():
+        (carpeta / "build_tools").symlink_to(os.path.join(RAIZ, "build_tools"))
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-c", comandos], cwd=str(carpeta),
+        env=dict(os.environ, RUNNER_TEMP=str(carpeta / "temp"), **entorno),
+        capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("rama, sigue", [("refs/heads/v3.0.x", True), ("refs/heads/main", False)])
+def test_solo_se_firma_lo_que_esta_en_la_rama_de_release(workflow, tmp_path, rama, sigue):
+    comprobar = workflow["jobs"]["comprobar-firma"]
+    resultado = _correr(_paso(comprobar, "Controlar la rama")["run"], tmp_path, GITHUB_REF=rama)
+
+    assert (resultado.returncode == 0) is sigue
+    assert sigue or "v3.0.x" in resultado.stdout
+    assert "github.ref == 'refs/heads/v3.0.x'" in workflow["jobs"]["firmar"]["if"]
+    # Si algo de esto está mal, no se compila; si no se pidió firmar, no estorba.
+    assert workflow["jobs"]["build"]["needs"] == "comprobar-firma"
+    assert "!failure()" in workflow["jobs"]["build"]["if"]
+
+
+@pytest.mark.skipif(not (shutil.which("jarsigner") and shutil.which("keytool")),
+                    reason="hace falta un JDK (jarsigner y keytool)")
+@pytest.mark.parametrize("job, paso", [
+    ("comprobar-firma", "Probar la clave de release"),
+    ("firmar", "Firmar con la clave de release"),
+])
+def test_el_keystore_no_queda_en_disco_y_una_clave_mala_se_explica(workflow, tmp_path, job, paso):
+    comandos = _paso(workflow["jobs"][job], paso)["run"]
+    keystore = tmp_path / "ensayo.keystore"
+    subprocess.run(["keytool", "-genkeypair", "-keystore", str(keystore), "-storepass", "buena1",
+                    "-keypass", "buena1", "-alias", "fiscalberry", "-keyalg", "RSA", "-keysize", "2048",
+                    "-validity", "2", "-dname", "CN=Ensayo"], check=True, capture_output=True)
+    (tmp_path / "sin-firmar").mkdir()
+    with zipfile.ZipFile(str(tmp_path / "sin-firmar" / "app.aab"), "w") as z:
+        z.writestr("base/dex/classes.dex", b"dex")
+    entorno = {"KEYSTORE_BASE64": base64.encodebytes(keystore.read_bytes()).decode()}
+
+    mala = _correr(comandos, tmp_path, CLAVE_DEL_KEYSTORE="mala11", **entorno)
+    assert mala.returncode != 0 and "password was incorrect" in mala.stderr
+    assert not list((tmp_path / "temp").glob("*.keystore"))
+
+    buena = _correr(comandos, tmp_path, CLAVE_DEL_KEYSTORE="buena1", **entorno)
+    assert buena.returncode == 0, buena.stdout + buena.stderr
+    assert not list((tmp_path / "temp").glob("*.keystore"))
+
+
+def test_lo_que_se_firma_no_sale_del_cache_del_proyecto(workflow):
+    """El caché trae las bibliotecas ya instaladas: certifi (los certificados
+    raíz) quedaba en la versión del día en que se guardó."""
+    build = workflow["jobs"]["build"]
+    restaurar = _paso(build, "Cache Buildozer project directory")
+    assert restaurar["if"] == "${{ !inputs.firmar }}"
+    # Sin restaurar no hay clave con la que guardar.
+    assert "steps.cache-proyecto.outcome == 'success'" in _paso(build, "Guardar caché del proyecto")["if"]
 
 
 def test_el_app_bundle_firmado_no_sale_si_un_emulador_fallo(workflow):
