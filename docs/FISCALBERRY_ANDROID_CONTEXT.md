@@ -421,6 +421,13 @@ Todo lo que sigue es de `android/app/service.py`, salvo donde dice otra cosa.
   - si terminó por un error, después de la espera de `Reintentos` (de 1 a
     30 s, la misma regla que usan las conexiones). La espera vuelve a empezar
     de abajo cuando los servicios anduvieron más de un minuto.
+
+  Entre una corrida y la siguiente `service_status.json` no se borra, y
+  durante la espera lo escribe el propio bucle (`_esperar_publicando`, cada
+  5 s): la pantalla ve "Sin conexión con el servidor / Nuevo intento en N s."
+  y no un servicio caído. Pasa también cuando el controlador no se llega a
+  armar (falta la dirección del servidor). El archivo se borra recién cuando
+  el servicio termina.
 - **Si lo desvinculan**, lo nota en alrededor de medio minuto, corta las
   conexiones, suelta la CPU y el WiFi, saca su notificación y se detiene.
 - **Si el config.ini no se puede abrir o leer** no se sabe si el equipo sigue
@@ -486,7 +493,7 @@ publica otra notificación con el mismo número.
 | ----------------------------- | -------------------------------------------------------- |
 | Listo para imprimir           | MQTT conectado y sin que le falte nada para recibir (por ahí llegan los tickets) |
 | Conectando…                   | todavía no falló nada, y hace menos de un minuto que el equipo no está recibiendo |
-| Sin conexión, reintentando…   | todo lo demás: hubo un error de conexión, no hay red, se está esperando el próximo intento, MQTT está suscripto pero le falta el binding de la cola, pasó el minuto de "Conectando…", o los servicios están entre un intento y el siguiente |
+| Sin conexión, reintentando…   | todo lo demás: hubo un error de conexión, no hay red, se está esperando el próximo intento, MQTT está suscripto pero le falta el binding de la cola, pasó el minuto de "Conectando…", o los servicios están esperando para volver a arrancar |
 | No está imprimiendo           | una impresora con problemas; abajo va cuál (lo mismo que la pantalla principal) |
 
 El minuto de "Conectando…" (`PLAZO_PARA_CONECTAR_SEGUNDOS`) se cuenta desde que
@@ -497,7 +504,8 @@ y cada reconexión limpia el error anterior.
 
 El "Iniciando…" del Java queda hasta que los servicios publican su primer
 estado o terminan sin haberlo publicado (falta la dirección del servidor, hay
-otro Fiscalberry corriendo): ahí pasa a "Sin conexión, reintentando…".
+otro Fiscalberry corriendo): ahí pasa a "Sin conexión, reintentando…", que es
+lo que dice el estado que se publica durante la espera.
 
 Si hay un problema de salud (ver abajo), el segundo renglón dice "Falta un
 permiso: tocá para abrir". Tocarla abre la app como lo hace su ícono.

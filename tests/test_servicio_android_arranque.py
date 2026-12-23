@@ -68,14 +68,15 @@ def servicio(monkeypatch):
         def __init__(self):
             pasos.append("controlador")
 
-        def agregar_al_estado(self, clave, proveedor):
+        @staticmethod
+        def agregar_al_estado(clave, proveedor):
             pasos.append("estado:" + clave)
 
         def start(self):
             pasos.append("servicios")
             raise KeyboardInterrupt()   # corta el "para siempre" del servicio
 
-        def _stop_services_only(self):
+        def detener_para_reiniciar(self):
             pasos.append("detener")
 
         def consumir_reinicio_solicitado(self):

@@ -175,6 +175,31 @@ Android) pregunta con `consumir_reinicio_solicitado()`: si devuelve verdadero,
 vuelve a arrancar enseguida, sin la espera que aplica cuando `start()` termina
 por un error. El pedido se consume una sola vez.
 
+Un reinicio pedido no borra el archivo de estado: el proceso sigue a cargo de
+imprimir y la corrida siguiente lo reescribe apenas empieza.
+
+### Entre una corrida y la siguiente
+
+Quien corre `start()` en un bucle detiene con `detener_para_reiniciar()`, que
+hace lo mismo que cualquier otra detención salvo borrar el archivo de estado.
+Si antes de volver a arrancar tiene que esperar (la corrida terminó por un
+error), publica él mismo con `ServiceController.publicar_espera(motivo,
+segundos, desde)`, al empezar la espera y cada 5 s: no hace falta un
+controlador armado, porque la corrida pudo terminar justamente por no poder
+armarlo. Lo que queda en el archivo tiene la forma de siempre:
+
+- `fase`: `reintentando`.
+- `sio`: sin conexión, con el motivo en `ultimo_error` y los segundos que
+  faltan en `proximo_intento_en`.
+- `mqtt`: `estado: detenido`.
+- `red`: `null` (sin controlador no hay monitor de red).
+- El estado de impresión y lo registrado con `agregar_al_estado`.
+
+Sin esto la pantalla de Android, que solo sabe del servicio por el archivo,
+mostraba "El servicio de impresión no está corriendo" durante la espera (hasta
+30 s, o para siempre si el arranque fallaba siempre) y le pedía a Android un
+servicio que seguía vivo.
+
 ## El archivo de estado
 
 `service_status.json`, en la carpeta del `config.ini`. Lo escribe el servicio y
@@ -185,7 +210,9 @@ del discover y las pausas entre reintentos: como mucho cada 5 s, y en la vuelta
 siguiente (1 s) cuando cambia la fase o el estado de alguna conexión. Lo
 escribe el mismo hilo que da las vueltas, así que un `ts` que deja de avanzar
 significa que el servicio está colgado o muerto. Al detener el servicio el
-archivo se borra.
+archivo se borra. En Android, donde `start()` corre en un bucle, se sigue
+escribiendo entre una corrida y la siguiente (ver "Entre una corrida y la
+siguiente") y se borra cuando termina el servicio.
 
 | Clave | Qué trae |
 | ----- | -------- |
@@ -208,7 +235,7 @@ archivo se borra.
 | `registrando` | Equipo sin vincular, esperando al discover. |
 | `conectando` | Hay un intento de Socket.IO en curso. |
 | `conectado` | Socket.IO conectado. |
-| `reintentando` | En la pausa entre dos intentos; `sio.proximo_intento_en` dice cuántos segundos faltan. |
+| `reintentando` | En la pausa entre dos intentos de conexión, o con los servicios detenidos esperando para volver a arrancar; `sio.proximo_intento_en` dice cuántos segundos faltan. |
 
 En `sio`:
 
@@ -219,9 +246,9 @@ En `sio`:
 - `ultimo_error`: por qué falló o se cayó la última vez; `null` una vez que
   vuelve a conectar.
 
-`agregar_al_estado(clave, proveedor)`: `proveedor()` se llama en cada
-escritura, desde el hilo de `start()`, y tiene que devolver algo que se pueda
-escribir como JSON. Si falla o devuelve otra cosa, ese dato no se publica (y
+`agregar_al_estado(clave, proveedor)` (de la clase: no hace falta un
+controlador armado): `proveedor()` se llama en cada escritura, desde el hilo
+de `start()`, y tiene que devolver algo que se pueda escribir como JSON. Si falla o devuelve otra cosa, ese dato no se publica (y
 queda una línea de depuración en el log); el resto sí. Un proveedor no puede
 pisar las claves de la tabla. El registro es del proceso: sigue valiendo
 cuando el servicio de Android rearma el controlador (lo hace en cada reinicio
@@ -381,13 +408,17 @@ Al arrancar el servicio deja en el log qué certificados usa:
 
 ## Detención
 
-Hay una sola rutina de detención, `_stop_services_only()`, y todas las formas
-de detener pasan por ella: `stop()`, `stop_for_gui()`, `solicitar_reinicio()`,
-el cierre por actualización o por `restart` remoto y las señales
-`SIGINT`/`SIGTERM`. El orden es: actualizador, heartbeat, spooler (espera al
-trabajo en vuelo), y recién después se corta el bucle, se cierran las
-conexiones y se borra el archivo de estado. Mientras el spooler espera, el
-bucle sigue publicando el estado. Cada paso tiene un tope de tiempo.
+Hay una sola rutina de detención, `detener_para_reiniciar()`, y todas las
+formas de detener pasan por ella. El orden es: actualizador, heartbeat, spooler
+(espera al trabajo en vuelo), y recién después se corta el bucle y se cierran
+las conexiones. Mientras el spooler espera, el bucle sigue publicando el
+estado. Cada paso tiene un tope de tiempo.
+
+Las que detienen sin que nada vuelva a arrancar los servicios en ese proceso
+pasan por `_stop_services_only()`, que además borra el archivo de estado:
+`stop()`, `stop_for_gui()`, el cierre por actualización o por `restart` remoto
+y las señales `SIGINT`/`SIGTERM`. `solicitar_reinicio()` y el bucle del
+servicio de Android no lo borran (ver "Entre una corrida y la siguiente").
 
 `stop()` además termina el proceso (`sys.exit(0)`) cuando no corre dentro de
 la GUI. Con una señal, la detención corre en un hilo aparte y el proceso

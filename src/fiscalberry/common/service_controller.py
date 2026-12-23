@@ -234,14 +234,16 @@ class ServiceController:
 
     # --- estado -----------------------------------------------------------------
 
-    def agregar_al_estado(self, clave, proveedor):
+    @classmethod
+    def agregar_al_estado(cls, clave, proveedor):
         """
         Suma un dato al estado que se publica para la pantalla. `proveedor()`
         se llama en cada publicación, desde el hilo de start(), y devuelve algo
         que se pueda escribir como JSON.
 
-        Queda registrado para todo el proceso: sigue valiendo después de
-        rearmar el controlador. Registrar de nuevo la misma clave la reemplaza.
+        Queda registrado para todo el proceso: no hace falta un controlador
+        armado y sigue valiendo después de rearmarlo. Registrar de nuevo la
+        misma clave la reemplaza.
         """
         ServiceController._proveedores_de_estado[clave] = proveedor
 
@@ -306,7 +308,46 @@ class ServiceController:
         self._ultima_publicacion = ahora
         self._ultimo_resumen = resumen
 
-    def _datos_agregados(self):
+    @classmethod
+    def publicar_espera(cls, motivo, segundos, desde):
+        """
+        Para quien corre `start()` en un bucle (el servicio de Android):
+        publica que los servicios están detenidos y vuelven a arrancar en
+        `segundos`. `motivo` dice por qué terminó la última corrida y `desde`
+        (epoch) cuándo.
+
+        Mientras no corre `start()` nadie más escribe el archivo, y la
+        pantalla, que está en otro proceso, da por muerto a un servicio que
+        deja de escribirlo. Va con la misma forma que `estado()`, como la
+        pausa entre dos intentos de conexión, que es lo que es para quien
+        mira la pantalla. No hace falta un controlador armado: la corrida
+        pudo terminar justamente porque no se lo pudo armar.
+        """
+        extra = cls._datos_agregados()
+        extra.update({
+            "fase": "reintentando",
+            "sio": {
+                "conectado": False,
+                "desde": desde,
+                "transporte": None,
+                "reconexiones": 0,
+                "ultimo_error": motivo,
+                "proximo_intento_en": round(segundos, 1),
+            },
+            "mqtt": {
+                "estado": "detenido",
+                "desde": desde,
+                "ultimo_error": None,
+                "proximo_intento_en": None,
+                "reconexiones": 0,
+                "ultimo_mensaje": None,
+            },
+            "red": None,
+        })
+        write_status(sio_connected=False, mqtt_connected=False, extra=extra)
+
+    @staticmethod
+    def _datos_agregados():
         datos = {}
         try:
             from fiscalberry.common.ComandosHandler import print_status_snapshot
@@ -336,7 +377,7 @@ class ServiceController:
         logger.warning(f"Reinicio de los servicios pedido: {motivo}")
         with ServiceController._reinicio_lock:
             ServiceController._reinicio_solicitado = True
-        self._stop_services_only()
+        self.detener_para_reiniciar()
 
     def consumir_reinicio_solicitado(self):
         """True (una sola vez) si hubo un `solicitar_reinicio` sin atender."""
@@ -743,8 +784,24 @@ class ServiceController:
 
     def _stop_services_only(self):
         """
-        La única rutina de detención; las demás formas de detener pasan por
+        Detiene los servicios y borra el archivo de estado: no van a volver a
+        arrancar sin que alguien lo pida. No termina el proceso.
+        """
+        self.detener_para_reiniciar()
+        # No dejar un estado que diga "conectado" con el servicio ya detenido.
+        with self._estado_lock:
+            clear_status()
+        return True
+
+    def detener_para_reiniciar(self):
+        """
+        La única rutina de detención; todas las formas de detener pasan por
         acá. No termina el proceso.
+
+        No borra el archivo de estado. Llamada directamente es para quien
+        corre `start()` en un bucle y va a arrancar los servicios de nuevo en
+        este mismo proceso: el proceso sigue a cargo de imprimir, y sin el
+        archivo la pantalla lo daría por caído. Ver `publicar_espera`.
         """
         logger.debug("Deteniendo los servicios...")
         self._stop_updater()
@@ -756,7 +813,6 @@ class ServiceController:
         self._stop_event.set()
         self._cerrar_conexiones()
         logger.info("Servicios detenidos.")
-        return True
 
     def _cerrar_conexiones(self):
         with self._conexion_lock:
@@ -773,7 +829,3 @@ class ServiceController:
             self.discover_thread.join(timeout=2)
             if self.discover_thread.is_alive():
                 logger.warning("Discover thread did not stop within the timeout period.")
-
-        # No dejar un estado que diga "conectado" con el servicio ya detenido.
-        with self._estado_lock:
-            clear_status()

@@ -198,7 +198,7 @@ from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.printer_health import resumen_para_pantalla
 from fiscalberry.common.reintentos import Reintentos
 from fiscalberry.common.service_controller import ServiceController
-from fiscalberry.common.service_status import read_status
+from fiscalberry.common.service_status import clear_status, read_status
 
 try:
     from jnius import autoclass
@@ -268,6 +268,10 @@ CORRIDA_ESTABLE_SEGUNDOS = 60
 
 # Cada cuánto se repite en el log la traza completa de un mismo error.
 TRAZA_CADA_SEGUNDOS = 3600
+
+# Tope del motivo que va al archivo de estado mientras se espera para volver a
+# arrancar: el archivo se reescribe y se lee cada pocos segundos.
+LARGO_DEL_MOTIVO = 300
 
 # Cómo empieza la línea del log de cada caída de los servicios. La cuenta
 # build_tools/probar_en_emulador.sh: tienen que coincidir.
@@ -570,7 +574,7 @@ def recibe_tickets(estado):
 def aviso_para(estado, problemas_de_salud, segundos_sin_recibir):
     """
     (título, texto) de la notificación para el estado que publicó el servicio
-    (None: los servicios están detenidos, entre un intento y el siguiente).
+    (None: no hay ninguno reciente de este proceso).
     `segundos_sin_recibir`: hace cuánto que el equipo no está en condiciones
     de recibir tickets.
     """
@@ -799,7 +803,7 @@ class Seguimiento:
     def los_servicios_terminaron(self):
         """
         Lo avisa el bucle del servicio cada vez que los servicios terminan. Si
-        fallan antes de publicar su primer estado, sin esto la notificación
+        el archivo de estado no se puede escribir, sin esto la notificación
         seguiría diciendo "Iniciando…" mientras el bucle reintenta para siempre.
         """
         self._arrancando = False
@@ -832,9 +836,10 @@ def _detener_servicios():
     pedido = False
     if controlador is not None:
         try:
-            # NO usar stop(): fuera de la GUI termina el proceso, y con él el
-            # servicio.
-            controlador._stop_services_only()
+            # No stop(): fuera de la GUI termina el proceso, y con él el
+            # servicio. Y sin borrar el estado: este proceso sigue a cargo de
+            # imprimir, y sin el archivo la pantalla lo da por caído.
+            controlador.detener_para_reiniciar()
         except Exception as e:
             logger.error(f"Error al detener los servicios: {e}")
         try:
@@ -860,8 +865,28 @@ def _en_palabras(segundos):
     return f"{minutos // 60} h {minutos % 60} min"
 
 
+def _esperar_publicando(segundos, motivo, reloj, dormir):
+    """
+    La espera antes de volver a arrancar los servicios. Mientras dura no hay
+    quien publique el estado, y la pantalla, que corre en otro proceso, da por
+    caído a un servicio que deja de publicarlo: se publica desde acá, apenas
+    empieza la espera y con la frecuencia de siempre.
+    """
+    desde = time.time()
+    vence = reloj() + segundos
+    while True:
+        falta = vence - reloj()
+        if falta <= 0:
+            return
+        try:
+            ServiceController.publicar_espera(motivo, falta, desde)
+        except Exception as e:
+            logger.debug(f"No se pudo publicar la espera para volver a arrancar: {e}")
+        dormir(min(falta, ServiceController.STATUS_WRITE_INTERVAL_SECONDS))
+
+
 def mantener_servicios(vinculacion, salud_del_servicio, al_terminar=lambda: None,
-                       reloj=time.monotonic):
+                       reloj=time.monotonic, dormir=time.sleep):
     """
     Corre los servicios mientras el equipo siga vinculado; vuelve recién
     cuando se desvinculó. No hay error que lo haga salir, tampoco el de no
@@ -872,22 +897,23 @@ def mantener_servicios(vinculacion, salud_del_servicio, al_terminar=lambda: None
     - Si los servicios terminan porque pidieron reiniciarlos, arrancan de
       nuevo enseguida.
     - Si terminan por un error, queda en el log y se espera lo que diga
-      `Reintentos` (la misma regla que usan las conexiones: de 1 a 30 segundos).
+      `Reintentos` (la misma regla que usan las conexiones: de 1 a 30
+      segundos), publicando el estado mientras tanto.
     """
     global service_controller
     reintentos = Reintentos()
-    # `Reintentos.esperar` necesita con qué cortar la espera; acá nadie la corta.
-    nunca = threading.Event()
     fallos = 0
     ultimo_error = None
     ultima_traza = None
+    # Antes de armar el primer controlador: si no se llega a armar, la espera
+    # para volver a intentarlo también la publica.
+    ServiceController.agregar_al_estado("salud", salud_del_servicio.leer)
 
     while vinculacion.consultar() is not False:
         inicio = reloj()
         error = None
         try:
             service_controller = ServiceController()
-            service_controller.agregar_al_estado("salud", salud_del_servicio.leer)
             # Bloqueante: vuelve cuando alguien detiene los servicios.
             service_controller.start()
         except Exception as e:
@@ -925,7 +951,9 @@ def mantener_servicios(vinculacion, salud_del_servicio, al_terminar=lambda: None
         elif fallos % 10 == 0:
             logger.error(f"Los servicios siguen sin quedar andando tras {fallos} intentos "
                          f"({descripcion}).")
-        reintentos.esperar(nunca)
+        _esperar_publicando(reintentos.proxima_espera(),
+                            f"los servicios se detuvieron: {descripcion}"[:LARGO_DEL_MOTIVO],
+                            reloj, dormir)
 
 
 def run_service_logic():
@@ -983,6 +1011,9 @@ def run_service_logic():
         if notificacion is not None:
             notificacion.quitar()
         _detener_servicios()
+        # Recién acá: mientras el bucle corre, el archivo de estado es lo que
+        # le dice a la pantalla que este proceso sigue a cargo de imprimir.
+        clear_status()
         soltar_cpu_y_wifi()
         logger.info("=== Finalizando Fiscalberry Android Service ===")
 

@@ -12,6 +12,11 @@ Tres formas de terminar, tres tratos distintos:
   conexiones (de 1 a 30 s). Antes la espera llegaba a 5 minutos.
 - El equipo se desvinculó: el servicio suelta la CPU y el WiFi y se detiene.
   Antes seguía para siempre, con la notificación fija, sin nada que imprimir.
+
+Mientras espera para volver a arrancarlos, el servicio sigue publicando su
+estado: la pantalla corre en otro proceso y a uno que no publica lo da por
+caído. Antes la espera (hasta 30 s, o para siempre si el arranque fallaba
+siempre) se veía como "El servicio de impresión no está corriendo".
 """
 
 import logging
@@ -55,8 +60,13 @@ def bucle(monkeypatch):
     equipo.error = RuntimeError("sio_host no configurado en config.ini")
     equipo.reloj = 1000.0
     equipo.duracion = 0          # lo que dura cada corrida de los servicios
+    equipo.espera = 12.0         # lo que manda esperar `Reintentos` cada vez
+    equipo.publicado = []        # (motivo, segundos que faltan) de cada publicación
+    equipo.siestas = []
 
     class Controlador:
+        STATUS_WRITE_INTERVAL_SECONDS = 5
+
         def __init__(self):
             if not equipo.libreto:
                 raise _Corte()
@@ -65,8 +75,13 @@ def bucle(monkeypatch):
             if self.final == "no arma":
                 raise equipo.error
 
-        def agregar_al_estado(self, clave, proveedor):
-            equipo.proveedores.append((clave, proveedor))
+        @staticmethod
+        def agregar_al_estado(clave, proveedor):
+            equipo.proveedores.append((clave, proveedor, len(equipo.pasos)))
+
+        @staticmethod
+        def publicar_espera(motivo, segundos, desde):
+            equipo.publicado.append((motivo, segundos))
 
         def start(self):
             equipo.pasos.append("servicios")
@@ -76,7 +91,7 @@ def bucle(monkeypatch):
             if self.final == "desvinculan":
                 equipo.config.vinculado = False
 
-        def _stop_services_only(self):
+        def detener_para_reiniciar(self):
             equipo.pasos.append("detener")
 
         def consumir_reinicio_solicitado(self):
@@ -90,10 +105,9 @@ def bucle(monkeypatch):
         def __init__(self):
             equipo.pasos.append("reintentos nuevos")
 
-        def esperar(self, parar):
-            assert not parar.is_set()
+        def proxima_espera(self):
             equipo.pasos.append("espera")
-            return False
+            return equipo.espera
 
         def reiniciar(self):
             equipo.pasos.append("espera desde abajo")
@@ -103,10 +117,16 @@ def bucle(monkeypatch):
     monkeypatch.setattr(service, "service_controller", None)
     equipo.salud = _Salud()
 
+    def dormir(segundos):
+        equipo.siestas.append(segundos)
+        equipo.reloj += segundos
+
+    equipo.tiempo = {"reloj": lambda: equipo.reloj, "dormir": dormir}
+
     def correr():
         try:
             service.mantener_servicios(service.Vinculacion(lambda: equipo.config), equipo.salud,
-                                       reloj=lambda: equipo.reloj)
+                                       **equipo.tiempo)
         except _Corte:
             return "seguía"
         return "terminó"
@@ -282,13 +302,120 @@ def test_sin_vincular_no_arma_nada(bucle):
     assert "armar" not in bucle.pasos
 
 
-def test_cada_controlador_nuevo_publica_la_salud(bucle):
-    """reset_singleton() deja al controlador sin sus datos agregados."""
+def test_la_salud_va_en_el_estado_aunque_el_controlador_no_se_llegue_a_armar(bucle):
+    """Se registra antes de armar el primero: la espera para volver a
+    intentarlo también la publica."""
+    bucle.libreto = ["no arma", "reinicio", "reinicio"]
+
+    bucle.correr()
+
+    assert bucle.proveedores == [("salud", bucle.salud.leer, bucle.pasos.index("armar"))]
+
+
+# ---------------------------------------------------------------------------
+# Lo que se publica mientras espera para volver a arrancar
+# ---------------------------------------------------------------------------
+
+def test_mientras_espera_para_volver_a_arrancar_publica_cuanto_falta(bucle):
+    bucle.libreto = ["error"]
+
+    bucle.correr()
+
+    assert [segundos for _, segundos in bucle.publicado] == [12.0, 7.0, 2.0], \
+        "enseguida, y después cada 5 s como el resto del estado"
+    assert bucle.siestas == [5, 5, 2.0]
+    assert all("sio_host no configurado" in motivo for motivo, _ in bucle.publicado)
+
+
+def test_una_espera_corta_tambien_se_publica(bucle):
+    bucle.espera = 1.0
+    bucle.libreto = ["solos"]
+
+    bucle.correr()
+
+    assert bucle.publicado == [("los servicios se detuvieron: terminaron sin que nadie "
+                                "lo pidiera", 1.0)]
+    assert bucle.siestas == [1.0]
+
+
+def test_si_el_controlador_no_se_puede_armar_la_espera_se_publica_igual(bucle):
+    """Con el arranque fallando siempre antes de publicar nada, la pantalla
+    quedaba para siempre en "no está corriendo"."""
+    bucle.libreto = ["no arma", "no arma"]
+
+    bucle.correr()
+
+    assert len(bucle.publicado) == 6
+
+
+def test_un_reinicio_pedido_no_publica_ninguna_espera(bucle):
+    """No espera: la corrida siguiente publica apenas empieza."""
     bucle.libreto = ["reinicio", "reinicio"]
 
     bucle.correr()
 
-    assert bucle.proveedores == [("salud", bucle.salud.leer)] * 2
+    assert bucle.publicado == [] and bucle.siestas == []
+
+
+def test_un_motivo_larguisimo_no_va_entero_al_estado(bucle):
+    """El archivo se reescribe cada 5 s y lo lee la pantalla cada 2."""
+    bucle.error = RuntimeError("x" * 5000)
+    bucle.libreto = ["error"]
+
+    bucle.correr()
+
+    assert len(bucle.publicado[0][0]) <= 300
+
+
+def test_si_no_se_puede_publicar_la_espera_el_bucle_no_sale(bucle, monkeypatch):
+    def explota(motivo, segundos, desde):
+        raise OSError("disco lleno")
+
+    monkeypatch.setattr(service.ServiceController, "publicar_espera", staticmethod(explota))
+    bucle.libreto = ["error", "error"]
+
+    assert bucle.correr() == "seguía"
+
+    assert bucle.pasos.count("servicios") == 2
+    assert bucle.siestas == [5, 5, 2.0] * 2, "y espera lo mismo"
+
+
+def test_la_pantalla_ve_que_el_servicio_vive_mientras_espera_para_volver_a_arrancar(
+        monkeypatch, tmp_path):
+    """Con el controlador y el archivo de estado de verdad, y la pantalla
+    leyéndolo como lo hace en Android."""
+    from fiscalberry.common import service_controller as sc
+    from fiscalberry.common import service_status
+    from fiscalberry.ui.servicio_de_impresion import ServicioAndroid
+
+    def no_arma(self):
+        raise RuntimeError("sio_host no configurado en config.ini")
+
+    monkeypatch.setattr(service_status, "_status_file_path",
+                        lambda: str(tmp_path / "service_status.json"))
+    monkeypatch.setattr(sc.ServiceController, "__init__", no_arma)
+    monkeypatch.setattr(sc.ServiceController, "_instance", None)
+    monkeypatch.setattr(sc.ServiceController, "_proveedores_de_estado", {})
+    monkeypatch.setattr(service, "service_controller", None)
+    pedidos = []
+    pantalla = ServicioAndroid(lanzar=lambda: pedidos.append(1))
+    visto = []
+
+    def dormir(segundos):
+        estado = pantalla.leer_estado()
+        visto.append((estado, pantalla.revisar(estado, vinculado=True)))
+        raise _Corte()
+
+    with pytest.raises(_Corte):
+        service.mantener_servicios(service.Vinculacion(lambda: _Config()), _Salud(),
+                                   dormir=dormir)
+
+    (estado, falta), = visto
+    assert falta is None, "no es un servicio caído"
+    assert pedidos == [], "ni hay que pedirle a Android que lo inicie"
+    assert estado["fase"] == "reintentando"
+    assert "sio_host no configurado" in estado["sio"]["ultimo_error"]
+    assert estado["salud"] == {}
 
 
 def test_avisa_cada_vez_que_los_servicios_terminan(bucle):
@@ -299,7 +426,8 @@ def test_avisa_cada_vez_que_los_servicios_terminan(bucle):
 
     try:
         service.mantener_servicios(service.Vinculacion(lambda: bucle.config), bucle.salud,
-                                   al_terminar=lambda: avisos.append(len(bucle.pasos)))
+                                   al_terminar=lambda: avisos.append(len(bucle.pasos)),
+                                   **bucle.tiempo)
     except _Corte:
         pass
 
@@ -442,7 +570,8 @@ def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(
         _cortar = threading.Event()
         _reinicio = False
 
-        def agregar_al_estado(self, clave, proveedor):
+        @staticmethod
+        def agregar_al_estado(clave, proveedor):
             pass
 
         def start(self):
@@ -455,7 +584,7 @@ def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(
             Controlador._reinicio = True
             self._cortar.set()
 
-        def _stop_services_only(self):
+        def detener_para_reiniciar(self):
             pasos.append("detener")
 
         def consumir_reinicio_solicitado(self):
@@ -476,10 +605,11 @@ def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(
     monkeypatch.setattr(service, "retener_wifi", lambda: pasos.append("wifi"))
     monkeypatch.setattr(service, "soltar_cpu_y_wifi", lambda: pasos.append("soltar"))
     monkeypatch.setattr(service, "detener_servicio", lambda: pasos.append("stopSelf"))
+    monkeypatch.setattr(service, "clear_status", lambda: pasos.append("borrar el estado"))
     monkeypatch.setattr(service, "service_controller", None)
 
     service.run_service_logic()
 
     assert pasos == ["cpu", "wifi", "servicios", "corte: el equipo se desvinculó",
-                     "detener", "soltar", "stopSelf"]
+                     "detener", "borrar el estado", "soltar", "stopSelf"]
     assert not [h for h in threading.enumerate() if h.name == "seguimiento-del-servicio"]

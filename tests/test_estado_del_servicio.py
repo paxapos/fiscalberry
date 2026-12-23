@@ -293,3 +293,112 @@ def test_al_detener_lo_ultimo_que_queda_es_el_archivo_borrado(servicio, monkeypa
     assert not servicio.ruta.exists()
     cuantos = len(servicio.publicados)
     assert not esperar_hasta(lambda: len(servicio.publicados) > cuantos, segundos=0.2)
+
+
+# --- entre una corrida de los servicios y la siguiente ---------------------------------
+#
+# El servicio de Android corre start() en un bucle. Cuando start() terminaba
+# (un error, un reinicio pedido) el archivo se borraba y nadie publicaba hasta
+# la corrida siguiente, que puede tardar 30 s o no llegar nunca: la pantalla
+# decía "El servicio de impresión no está corriendo" y le pedía a Android un
+# servicio que seguía vivo.
+
+
+def test_detener_para_reiniciar_deja_el_archivo_de_estado(servicio, monkeypatch):
+    monkeypatch.setattr(sc.ServiceController, "STATUS_WRITE_INTERVAL_SECONDS", 0)
+    hilo = servicio.arrancar()
+    assert esperar_hasta(lambda: len(servicio.publicados) > 2)
+
+    servicio.detener_para_reiniciar()
+    hilo.join(timeout=3)
+
+    assert not hilo.is_alive(), "start() retorna igual"
+    assert servicio.sio.stops == 1
+    assert servicio.leer() is not None, "la pantalla no tiene que ver un servicio caído"
+    cuantos = len(servicio.publicados)
+    assert not esperar_hasta(lambda: len(servicio.publicados) > cuantos, segundos=0.2), \
+        "la corrida que terminó no publica más"
+
+
+def test_un_reinicio_pedido_no_borra_el_archivo_de_estado(servicio):
+    hilo = servicio.arrancar()
+    assert esperar_hasta(lambda: servicio.publicados)
+
+    servicio.solicitar_reinicio("comando remoto restart")
+    hilo.join(timeout=3)
+
+    assert servicio.ruta.exists()
+    assert servicio.consumir_reinicio_solicitado() is True
+
+
+def test_la_espera_para_volver_a_arrancar_se_publica_como_un_reintento(servicio):
+    sc.ServiceController.publicar_espera(
+        "los servicios se detuvieron: RuntimeError('sio_host no configurado')", 17.26,
+        desde=1700000000.0)
+
+    estado = servicio.leer()
+    assert estado["fase"] == "reintentando"
+    assert estado["sio_connected"] is False and estado["mqtt_connected"] is False
+    assert estado["sio"] == {
+        "conectado": False,
+        "desde": 1700000000.0,
+        "transporte": None,
+        "reconexiones": 0,
+        "ultimo_error": "los servicios se detuvieron: RuntimeError('sio_host no configurado')",
+        "proximo_intento_en": 17.3,
+    }
+    assert estado["mqtt"] == {
+        "estado": "detenido",
+        "desde": 1700000000.0,
+        "ultimo_error": None,
+        "proximo_intento_en": None,
+        "reconexiones": 0,
+        "ultimo_mensaje": None,
+    }
+    assert estado["red"] is None
+    assert isinstance(estado["ts"], float) and isinstance(estado["pid"], int)
+    assert estado["printer_problems"] == [] and estado["pending_jobs"] == 0
+
+
+def test_la_espera_publicada_lleva_lo_que_se_agrego_al_estado(servicio):
+    servicio.agregar_al_estado("salud", lambda: {"notificaciones": False})
+
+    sc.ServiceController.publicar_espera("los servicios se detuvieron", 3, desde=1.0)
+
+    assert servicio.leer()["salud"] == {"notificaciones": False}
+
+
+def test_lo_que_se_agrega_al_estado_no_necesita_un_controlador_armado(servicio):
+    """Con el config.ini sin `sio_host` el controlador no se llega a armar, y
+    la espera para volver a intentarlo se publica igual."""
+    sc.ServiceController.agregar_al_estado("salud", lambda: {"notificaciones": True})
+
+    sc.ServiceController.publicar_espera("los servicios se detuvieron", 3, desde=1.0)
+
+    assert servicio.leer()["salud"] == {"notificaciones": True}
+
+
+def test_con_la_espera_publicada_la_pantalla_dice_que_reintenta_y_no_que_no_hay_servicio(
+        servicio):
+    from fiscalberry.ui import estado_en_pantalla
+    from fiscalberry.ui.servicio_de_impresion import ServicioAndroid
+
+    pedidos = []
+    pantalla = ServicioAndroid(lanzar=lambda: pedidos.append(1), leer=servicio.leer)
+
+    sc.ServiceController.publicar_espera("los servicios se detuvieron", 12, desde=1.0)
+    estado = pantalla.leer_estado()
+
+    assert pantalla.revisar(estado, vinculado=True) is None, "el proceso del servicio vive"
+    assert pedidos == [], "no hay nada que pedirle a Android"
+    resumen = estado_en_pantalla.resumir(estado, ahora=estado["ts"])
+    assert resumen.mensaje == "Sin conexión con el servidor"
+    assert resumen.detalle == "Nuevo intento en 12 s."
+
+
+def test_con_la_espera_publicada_la_notificacion_dice_lo_mismo_que_la_pantalla(servicio):
+    from fiscalberry.android.app import service
+
+    sc.ServiceController.publicar_espera("los servicios se detuvieron", 12, desde=1.0)
+
+    assert service.aviso_para(servicio.leer(), [], 0) == ("Sin conexión, reintentando…", "")
