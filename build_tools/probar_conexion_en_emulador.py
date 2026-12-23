@@ -522,6 +522,11 @@ _PS = "ps -A 2>/dev/null; ps 2>/dev/null"
 _MARCA = "=====fiscalberry====="
 
 
+ETIQUETA_DE_LA_PRUEBA = "FiscalberryPrueba"
+ETIQUETAS_DE_JAVA = ("FiscalberryVigia", "FiscalberryBoot", "FiscalberryAvisos",
+                     "FiscalberryEstado", "FiscalberryService")
+
+
 class EquipoAndroid:
     """La app instalada en el emulador, vista por adb (como root)."""
 
@@ -658,19 +663,28 @@ class EquipoAndroid:
     def log_de_la_app(self, lineas=60):
         return self.adb.shell(f"tail -n {lineas} '{self.carpeta}/logs/fiscalberry.log'")
 
-    def logcat(self, *etiquetas):
-        """Lo que dijeron esas etiquetas (o todo) desde la última limpieza."""
+    def marcar_logcat(self):
+        """Deja una línea propia en logcat y la devuelve, para después leer
+        solo lo que vino a continuación (sin borrar lo anterior)."""
+        marca = f"marca-{_uuid.uuid4().hex[:12]}"
+        self.adb.shell(f"log -t {ETIQUETA_DE_LA_PRUEBA} {marca}")
+        return marca
+
+    def logcat(self, *etiquetas, desde=None):
+        """Lo que dijeron esas etiquetas (o todas). Con `desde` (lo que
+        devolvió marcar_logcat), solo lo posterior a esa marca."""
+        if etiquetas:
+            etiquetas += (ETIQUETA_DE_LA_PRUEBA,)
         filtro = " ".join(f"{e}:V" for e in etiquetas)
-        return self.adb.shell(f"logcat -d {'-s ' + filtro if filtro else ''}", limite=90)
+        salida = self.adb.shell(f"logcat -d {'-s ' + filtro if filtro else ''}", limite=90)
+        if desde is not None and desde in salida:
+            salida = salida.split(desde, 1)[1].partition("\n")[2]
+        return salida
 
 
 # ---------------------------------------------------------------------------
 # Lo que solo existe en Android
 # ---------------------------------------------------------------------------
-
-ETIQUETAS_DE_JAVA = ("FiscalberryVigia", "FiscalberryBoot", "FiscalberryAvisos",
-                     "FiscalberryEstado", "FiscalberryService")
-
 
 class EtapaAndroid(Etapa):
 
@@ -712,7 +726,6 @@ class EtapaAndroid(Etapa):
                         "tiene salida a Internet y la app no se abre")
         informe.bien("el emulador llega a esta máquina y sigue sin resolver nombres de Internet")
 
-        self._adb.shell("logcat -c")
         self._adb.shell(f"dumpsys deviceidle whitelist +{PKG}")
         equipo.abrir_la_app()
         return time.monotonic()
@@ -860,7 +873,7 @@ class EtapaAndroid(Etapa):
                 raise Falla("el servicio detenido volvió a arrancar antes de correr el vigía")
             # El vigía da al servicio por vivo mientras su estado sea reciente.
             adb.shell(f"rm -f '{carpeta}/service_status.json'")
-            adb.shell("logcat -c")
+            marca = equipo.marcar_logcat()
 
             inicio = time.monotonic()
             respuesta = adb.shell(f"cmd jobscheduler run -f {PKG} {ID_DEL_VIGIA}").strip()
@@ -876,12 +889,12 @@ class EtapaAndroid(Etapa):
                          self.plazos.vigia)
             informe.medir("actúa el vigía", time.monotonic() - inicio)
             time.sleep(5)
-            de_java = equipo.logcat(*ETIQUETAS_DE_JAVA)
+            de_java = equipo.logcat(*ETIQUETAS_DE_JAVA, desde=marca)
             print("\n".join("    " + linea for linea in de_java.splitlines()[-25:]), flush=True)
             if "no da señales de vida" not in de_java:
                 raise Falla("el vigía no dejó dicho en logcat que vio al servicio caído")
             if re.search(rf"FATAL EXCEPTION[^\n]*\n[^\n]*Process: {re.escape(PKG)}",
-                         equipo.logcat()):
+                         equipo.logcat(desde=marca)):
                 raise Falla("la app se cerró con error al correr el vigía")
 
             if equipo.pid_del_servicio() is not None:

@@ -5,9 +5,14 @@ name: Android (variante Google Play)
 # Play y lo prueba en emuladores de Android.
 #
 # NO publica nada: deja el APK de prueba y el App Bundle como artefactos de la
-# corrida. El release de siempre (APK en GitHub Releases) sigue saliendo de
-# build-release.yml y no se toca.
+# corrida. El App Bundle firmado solo sale si los emuladores pasaron. El release
+# de siempre (APK en GitHub Releases) sigue saliendo de build-release.yml y no
+# se toca.
 
+# Corre cuando cambia algo que termina adentro del APK o que lo prueba: el
+# código de la app, sus dependencias, el build de Android, las pruebas del
+# emulador y los tests que corre este workflow. Las dos listas de `paths` son
+# la misma (tests/test_play_manifest_hook.py lo controla).
 on:
   workflow_dispatch:
     inputs:
@@ -15,24 +20,63 @@ on:
         description: "Firmar el App Bundle con la clave de release (para subirlo a Play Console)"
         type: boolean
         default: false
-  push:
+  pull_request:
+    branches:
+      - "v3.0.x"
     paths:
+      - "src/fiscalberry/**"
+      - "src/main.py"
+      - "requirements*.txt"
       - "buildozer.play.android.spec"
       - "p4a_hooks/**"
       - "android_src/**"
       - "build_tools/verificar_android_play.py"
+      - "build_tools/firmar_app_bundle.sh"
       - "build_tools/probar_en_emulador.sh"
+      - "build_tools/probar_conexion_en_emulador.py"
+      - "build_tools/servidores_de_prueba/**"
       - "build_tools/p4a_pip_constraints.txt"
-      # Los tests que este workflow corre antes de compilar, y sus dobles de Java.
-      - "tests/test_play_manifest_hook.py"
-      - "tests/test_verificar_android_play.py"
-      - "tests/test_desempaquetado_de_a_uno.py"
-      - "tests/test_servicio_android_reinicio.py"
+      - "build_tools/versiones_de_conexion.txt"
+      - "tests/conftest.py"
+      - "tests/soporte_*.py"
       - "tests/android_java/**"
+      - "tests/test_*android*.py"
+      - "tests/test_play_manifest_hook.py"
+      - "tests/test_desempaquetado_de_a_uno.py"
+      - "tests/test_firma_del_app_bundle.py"
+      - "tests/test_conexion_en_emulador.py"
+      - "tests/test_servidores_de_prueba.py"
+      - ".github/workflows/android-play.yml"
+  push:
+    paths:
+      - "src/fiscalberry/**"
+      - "src/main.py"
+      - "requirements*.txt"
+      - "buildozer.play.android.spec"
+      - "p4a_hooks/**"
+      - "android_src/**"
+      - "build_tools/verificar_android_play.py"
+      - "build_tools/firmar_app_bundle.sh"
+      - "build_tools/probar_en_emulador.sh"
+      - "build_tools/probar_conexion_en_emulador.py"
+      - "build_tools/servidores_de_prueba/**"
+      - "build_tools/p4a_pip_constraints.txt"
+      - "build_tools/versiones_de_conexion.txt"
+      - "tests/conftest.py"
+      - "tests/soporte_*.py"
+      - "tests/android_java/**"
+      - "tests/test_*android*.py"
+      - "tests/test_play_manifest_hook.py"
+      - "tests/test_desempaquetado_de_a_uno.py"
+      - "tests/test_firma_del_app_bundle.py"
+      - "tests/test_conexion_en_emulador.py"
+      - "tests/test_servidores_de_prueba.py"
       - ".github/workflows/android-play.yml"
 
+# Una corrida por rama: el push a una rama con un PR abierto dispara dos (la
+# del push y la del PR) y con una alcanza.
 concurrency:
-  group: android-play-${{ github.ref }}
+  group: android-play-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
@@ -77,15 +121,17 @@ jobs:
           restore-keys: |
             play-buildozer-global-
 
-      # Lo ya compilado (Python, SDL2, Kivy... por arquitectura). Una sola
-      # entrada por versión del spec: el caché del repositorio (10 GB) se
-      # comparte con build-release.yml y no hay que desalojarle el suyo.
+      # Lo ya compilado (Python, SDL2, Kivy... por arquitectura) y las
+      # bibliotecas de Python ya instaladas: por eso la clave incluye las
+      # versiones fijadas. Una sola entrada por versión del spec: el caché del
+      # repositorio (10 GB) se comparte con build-release.yml y no hay que
+      # desalojarle el suyo.
       - name: Cache Buildozer project directory
         id: cache-proyecto
         uses: actions/cache/restore@v4
         with:
           path: .buildozer
-          key: play-buildozer-project-${{ hashFiles('buildozer.play.android.spec', 'p4a_hooks/**', 'android_src/**') }}
+          key: play-buildozer-project-${{ hashFiles('buildozer.play.android.spec', 'p4a_hooks/**', 'android_src/**', 'build_tools/p4a_pip_constraints.txt', 'build_tools/versiones_de_conexion.txt') }}
 
       # Las mismas dependencias del Dockerfile de python-for-android v2026.05.09.
       - name: Install system dependencies
@@ -94,18 +140,31 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ant autoconf automake autopoint build-essential ccache cmake git \
             lbzip2 libffi-dev libltdl-dev libssl-dev libtool patch pkg-config \
-            unzip wget zip zlib1g-dev
+            unzip wget zip zlib1g-dev \
+            libcups2-dev xvfb
 
       - name: Install Buildozer
         run: |
           python -m pip install --upgrade pip
           pip install "buildozer==1.6.0" "cython<3.1" virtualenv androguard
 
-      - name: Tests del manifest y del verificador
+      # Todo lo que se puede saber sin compilar: el manifest, el verificador,
+      # el Java propio (contra dobles de Android) y el Python del servicio y de
+      # la pantalla que solo corre en Android. Si esto falla no tiene sentido
+      # gastar media hora de build. Van en un entorno aparte, con las
+      # dependencias de la app, para no mezclarlas con las de buildozer.
+      - name: Tests de lo que es de Android
+        env:
+          KIVY_NO_CONSOLELOG: 1
+          KIVY_NO_ARGS: 1
+          KIVY_GL_BACKEND: mock
         run: |
-          pip install pytest
-          python -m pytest tests/test_play_manifest_hook.py tests/test_verificar_android_play.py \
-            tests/test_desempaquetado_de_a_uno.py tests/test_servicio_android_reinicio.py -q
+          python -m venv "$RUNNER_TEMP/tests"
+          "$RUNNER_TEMP/tests/bin/pip" install -q -r requirements.txt -r requirements.kivy.txt -r requirements.dev.txt
+          xvfb-run -a "$RUNNER_TEMP/tests/bin/python" -m pytest -q \
+            tests/test_*android*.py tests/test_play_manifest_hook.py \
+            tests/test_desempaquetado_de_a_uno.py tests/test_firma_del_app_bundle.py \
+            tests/test_conexion_en_emulador.py tests/test_servidores_de_prueba.py
 
       # buildozer 1.6.0 instala "las build-tools más nuevas" que lista
       # sdkmanager, y cuando la más nueva es una release candidate (hoy
@@ -185,37 +244,12 @@ jobs:
           python build_tools/verificar_android_play.py bin/*.apk \
             --arch arm64-v8a --arch armeabi-v7a --arch x86_64
 
-      # La clave de firma es la misma del APK de GitHub Releases (ver
-      # build-release.yml). Solo se usa cuando alguien lo pide a mano.
-      - name: Preparar keystore de firma
-        id: keystore
-        if: github.event_name == 'workflow_dispatch' && inputs.firmar
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::Se pidió firmar pero no está el secret ANDROID_KEYSTORE_BASE64"
-            exit 1
-          fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/fiscalberry.keystore"
-          echo "disponible=true" >> "$GITHUB_OUTPUT"
-
-      - name: Build App Bundle (release)
-        env:
-          HAY_KEYSTORE: ${{ steps.keystore.outputs.disponible }}
-          KEYSTORE_PASSWD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      # El App Bundle se compila siempre SIN firmar: sirve para controlar el
+      # build y no se puede subir a Play. La clave de release lo firma después,
+      # en el job "firmar", y solo si los emuladores pasaron.
+      - name: Build App Bundle (release, sin firmar)
         run: |
           set -o pipefail
-          if [ "$HAY_KEYSTORE" = "true" ]; then
-            # buildozer firma solo si están estas cuatro variables.
-            export P4A_RELEASE_KEYSTORE="$RUNNER_TEMP/fiscalberry.keystore"
-            export P4A_RELEASE_KEYALIAS=fiscalberry
-            export P4A_RELEASE_KEYSTORE_PASSWD="$KEYSTORE_PASSWD"
-            export P4A_RELEASE_KEYALIAS_PASSWD="$KEYSTORE_PASSWD"
-            echo "App Bundle FIRMADO con la clave de release."
-          else
-            echo "App Bundle SIN FIRMAR: sirve para controlar el build, no para subir a Play."
-          fi
           export PIP_CONSTRAINT="$GITHUB_WORKSPACE/build_tools/p4a_pip_constraints.txt"
           buildozer -v android release 2>&1 | tee build-release.log | tail -n 1000
           ls -la bin/
@@ -225,10 +259,29 @@ jobs:
           python build_tools/verificar_android_play.py bin/*.aab --release \
             --arch arm64-v8a --arch armeabi-v7a --arch x86_64
 
-      - name: Upload App Bundle
+      # El paso de firma se ensaya en cada corrida con una clave hecha en el
+      # momento, que se descarta: así no se descubre que la firma está rota el
+      # día que hay que publicar. El bundle firmado de ensayo no se guarda.
+      - name: Ensayo de la firma del App Bundle
+        env:
+          CLAVE_DEL_KEYSTORE: ensayo-de-firma
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ensayo.keystore" \
+            -storepass "$CLAVE_DEL_KEYSTORE" -keypass "$CLAVE_DEL_KEYSTORE" \
+            -alias fiscalberry -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Ensayo de firma"
+          mkdir -p "$RUNNER_TEMP/ensayo"
+          for aab in bin/*.aab; do
+            bash build_tools/firmar_app_bundle.sh "$aab" "$RUNNER_TEMP/ensayo/$(basename "$aab")" \
+              "$RUNNER_TEMP/ensayo.keystore" fiscalberry
+          done
+          python build_tools/verificar_android_play.py "$RUNNER_TEMP"/ensayo/*.aab --release \
+            --arch arm64-v8a --arch armeabi-v7a --arch x86_64
+          rm -rf "$RUNNER_TEMP/ensayo" "$RUNNER_TEMP/ensayo.keystore"
+
+      - name: Upload App Bundle sin firmar
         uses: actions/upload-artifact@v4
         with:
-          name: fiscalberry-play-aab${{ steps.keystore.outputs.disponible == 'true' && '-firmado' || '-sin-firmar' }}
+          name: fiscalberry-play-aab-sin-firmar
           path: bin/*.aab
           retention-days: 14
 
@@ -264,6 +317,24 @@ jobs:
           name: fiscalberry-play-debug-apk
           path: apk
 
+      # Los servidores contra los que se prueban las conexiones de la app
+      # (build_tools/servidores_de_prueba): una pasarela Socket.IO, un broker
+      # MQTT de verdad (mosquitto) y una impresora de red, en esta máquina. Con
+      # las mismas versiones de las bibliotecas que lleva el APK.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Servidores de prueba
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mosquitto
+          # El paquete deja un broker del sistema corriendo: no es el de la prueba.
+          sudo systemctl disable --now mosquitto || true
+          pip install -q -c build_tools/versiones_de_conexion.txt python-socketio aiohttp paho-mqtt
+          /usr/sbin/mosquitto -h | head -n 1 || true
+
       - name: Habilitar KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -281,9 +352,10 @@ jobs:
           disk-size: 4096M
           disable-animations: true
           # -dns-server: una dirección que no contesta (reservada para
-          # documentación). La prueba corre sin red para no registrar equipos de
-          # prueba en el servidor; el script además apaga el Wi-Fi y los datos y
-          # comprueba que no haya red antes de instalar la app.
+          # documentación). Sin nombres, la app no puede llegar a PaxaPos ni
+          # registrar equipos de prueba en el servidor. El script además apaga
+          # el Wi-Fi y los datos hasta la etapa de conexiones, donde la app se
+          # apunta por dirección a los servidores de prueba de esta máquina.
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -dns-server 192.0.2.1
           script: bash build_tools/probar_en_emulador.sh apk/*.apk resultado-emulador
 
@@ -295,3 +367,64 @@ jobs:
           path: resultado-emulador
           retention-days: 14
           if-no-files-found: ignore
+
+  # El App Bundle para subir a Play Console. Solo cuando alguien lo pide a mano,
+  # y solo si el build y los tres emuladores pasaron: la clave de release no
+  # firma un build que no se probó. Firma el mismo archivo que el job "build"
+  # compiló y controló (el artefacto sin firmar), sin volver a compilar.
+  firmar:
+    name: Firmar el App Bundle
+    needs: [build, emulador]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.firmar && needs.build.result == 'success' && needs.emulador.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Download App Bundle sin firmar
+        uses: actions/download-artifact@v4
+        with:
+          name: fiscalberry-play-aab-sin-firmar
+          path: sin-firmar
+
+      # La clave de firma es la misma del APK de GitHub Releases (ver
+      # build-release.yml).
+      - name: Firmar con la clave de release
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CLAVE_DEL_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$CLAVE_DEL_KEYSTORE" ]; then
+            echo "::error::Se pidió firmar pero faltan los secrets ANDROID_KEYSTORE_BASE64 o ANDROID_KEYSTORE_PASSWORD"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/fiscalberry.keystore"
+          mkdir -p firmado
+          for aab in sin-firmar/*.aab; do
+            bash build_tools/firmar_app_bundle.sh "$aab" "firmado/$(basename "$aab")" \
+              "$RUNNER_TEMP/fiscalberry.keystore" fiscalberry
+          done
+          rm -f "$RUNNER_TEMP/fiscalberry.keystore"
+
+      - name: Controlar el App Bundle firmado
+        run: |
+          python build_tools/verificar_android_play.py firmado/*.aab --release \
+            --arch arm64-v8a --arch armeabi-v7a --arch x86_64
+
+      - name: Upload App Bundle firmado
+        uses: actions/upload-artifact@v4
+        with:
+          name: fiscalberry-play-aab-firmado
+          path: firmado/*.aab
+          retention-days: 14

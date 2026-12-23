@@ -23,14 +23,23 @@
 #      el servicio no desempaquetan el código Python los dos a la vez;
 #   7. que la pantalla abre con el servicio ya corriendo, y ninguno de los dos
 #      procesos deja afuera al otro;
-#   8. y que con la app abierta varios minutos, sin red, nada se cae ni Android
+#   8. que con la app abierta varios minutos, sin red, nada se cae ni Android
 #      se reinicia, y cuánta memoria, hilos y archivos abiertos usa cada proceso
-#      al empezar y al terminar (lo que crece sin parar es una pérdida).
+#      al empezar y al terminar (lo que crece sin parar es una pérdida);
+#   9. y que, ya con red, el servicio se conecta a Socket.IO y a MQTT, imprime,
+#      y vuelve solo de cada falla (servidor caído, red muda, proceso muerto,
+#      equipo en reposo): build_tools/probar_conexion_en_emulador.py, contra
+#      los servidores de build_tools/servidores_de_prueba levantados en esta
+#      máquina. Necesita python3 con python-socketio, aiohttp y paho-mqtt, y
+#      mosquitto. Con SIN_CONEXION=1 esa etapa no se corre.
 #
-# El emulador queda SIN red a propósito: la app no vinculada intentaría
-# registrarse contra el servidor de PaxaPos en cada corrida. De paso se prueba
-# que arranca sin conexión. La vinculación se simula escribiendo un comercio de
-# mentira en el config.ini de la app (por eso hace falta `adb root`).
+# El emulador queda SIN red a propósito hasta la última etapa: la app no
+# vinculada intentaría registrarse contra el servidor de PaxaPos en cada
+# corrida. De paso se prueba que arranca sin conexión. La vinculación se simula
+# escribiendo un tenant de mentira en el config.ini de la app (por eso hace
+# falta `adb root`). En la última etapa la red vuelve, pero el emulador sigue
+# sin poder resolver nombres de Internet (el workflow lo arranca con un DNS que
+# no contesta) y la app se apunta a esta máquina por su dirección.
 #
 # Deja en la carpeta de salida capturas de pantalla y el logcat de cada etapa, y
 # a la salida un resumen de lo que hace falta para entender una falla.
@@ -42,6 +51,9 @@ SALIDA="${2:-emulador}"
 PKG="com.paxapos.fiscalberry"
 PROCESO_UI="$PKG"
 PROCESO_SERVICIO="$PKG:service_fiscalberryservice"
+
+AQUI="$(cd "$(dirname "$0")" && pwd)"
+PYTHON="${PYTHON:-python3}"
 
 mkdir -p "$SALIDA"
 FALLAS=0
@@ -131,7 +143,7 @@ agrandar_logcat() { adb logcat -G 16M >/dev/null 2>&1 || true; }
 guardar_logcat() {
     adb logcat -d > "$SALIDA/logcat-$1.txt" 2>/dev/null || true
     # Lo de Python y lo nuestro, aparte: el logcat entero son miles de líneas.
-    grep -E "python|Fiscalberry|$PKG|AndroidRuntime|ActivityManager.*(fiscalberry|ANR)" \
+    grep -E "python|Fiscalberry|$PKG|AndroidRuntime|ANR in|ActivityManager.*(fiscalberry|ANR)" \
         "$SALIDA/logcat-$1.txt" > "$SALIDA/logcat-$1-app.txt" 2>/dev/null || true
 }
 
@@ -146,14 +158,41 @@ resumen_de() {
     grep -E "ActivityManager.*($PKG|ANR in)|ActivityTaskManager.*$PKG|FATAL EXCEPTION|Fatal signal|AndroidRuntime|WATCHDOG|Watchdog|Scheduling restart|ForegroundService|not allowed|system_server|lowmemorykiller|Zygote *:" \
         "$archivo" | grep -v "avc: " | tail -n 50
     echo "--- $1: la app ---"
-    grep -E " (python|fiscalberryservice|FiscalberryService|FiscalberryBoot|FiscalberryUnpack) *: " "$archivo" \
+    grep -E " (python|fiscalberryservice|FiscalberryService|FiscalberryBoot|FiscalberryUnpack|FiscalberryVigia|FiscalberryAvisos|FiscalberryEstado) *: " "$archivo" \
         | grep -v -E "DEBUG|Checking pattern|avc: " | tail -n 70
 }
 captura() { adb exec-out screencap -p > "$SALIDA/$1.png" 2>/dev/null || true; }
 
-# hay_red: ¿el equipo resuelve un nombre de Internet? (`ping` muestra la
-# dirección en su primera línea aunque después nadie le conteste).
-hay_red() { adb shell "ping -c 1 -W 3 example.com 2>&1" 2>/dev/null | con "^PING "; }
+# resuelve_nombres: ¿el equipo resuelve un nombre de Internet? (`ping` muestra
+# la dirección en su primera línea aunque después nadie le conteste). Es lo que
+# no puede pasar nunca en esta prueba: sin nombres, la app no llega a PaxaPos.
+resuelve_nombres() { adb shell "ping -c 1 -W 3 example.com 2>&1" 2>/dev/null | con "^PING "; }
+
+# llega_al_anfitrion: ¿una conexión TCP abierta desde el equipo llega a esta
+# máquina (10.0.2.2 para el emulador)? Lo dice quien la recibe, no el equipo:
+# que no resuelva nombres no prueba que la red esté cortada. La "sonda" es una
+# impresora de mentira que anota lo que le mandan.
+SONDA_EVENTOS="$SALIDA/sonda.jsonl"
+PUERTO_SONDA=""
+PID_SONDA=""
+levantar_sonda() {
+    PUERTO_SONDA="$("$PYTHON" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' 2>/dev/null)"
+    [ -n "$PUERTO_SONDA" ] || return 1
+    "$PYTHON" "$AQUI/servidores_de_prueba/impresora.py" --puerto "$PUERTO_SONDA" \
+        --eventos "$SONDA_EVENTOS" >/dev/null 2>&1 &
+    PID_SONDA=$!
+    trap 'kill "$PID_SONDA" 2>/dev/null' EXIT
+    sleep 1
+    kill -0 "$PID_SONDA" 2>/dev/null
+}
+llega_al_anfitrion() {
+    [ -n "$PID_SONDA" ] || return 1
+    local marca="sonda-$$-$RANDOM-$SECONDS"
+    adb shell "echo $marca | nc -w 3 10.0.2.2 $PUERTO_SONDA" >/dev/null 2>&1
+    sleep 1
+    grep -q -- "$marca" "$SONDA_EVENTOS" 2>/dev/null
+}
+
 # cortar_la_red: Wi-Fi y datos apagados, y modo avión, que se mantienen al
 # reiniciar. Se comprueba: en el emulador de Android 16 apagar el Wi-Fi y los
 # datos no alcanzó, y la app llegó al servidor. El workflow además arranca el
@@ -167,9 +206,18 @@ cortar_la_red() {
         adb shell settings put global airplane_mode_on 1 >/dev/null 2>&1 || true
         adb shell am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true >/dev/null 2>&1 || true
         sleep 5
-        hay_red || return 0
+        resuelve_nombres || return 0
     done
     return 1
+}
+# sin_red_de_verdad <cuándo>: informa si, además de no resolver nombres, el
+# equipo quedó sin llegar a ningún lado.
+sin_red_de_verdad() {
+    if llega_al_anfitrion; then
+        echo "  aviso: $1 el emulador no resuelve nombres pero sus conexiones TCP salen (llegan a esta máquina)"
+    else
+        bien "$1 ninguna conexión TCP del emulador llega a esta máquina"
+    fi
 }
 
 # etapa <nombre>: el título, y si el emulador ya no responde se informa lo que
@@ -227,7 +275,7 @@ terminar() {
     [ -n "$LOG_DE_LA_APP" ] && adb shell "cat '$LOG_DE_LA_APP' 2>/dev/null" > "$SALIDA/fiscalberry.log" 2>/dev/null
 
     paso "Errores en el registro"
-    local etapas="pantalla sin-vincular reinicio actualizacion sin-permiso-de-bateria abrir-al-actualizar abierta"
+    local etapas="pantalla sin-vincular reinicio actualizacion sin-permiso-de-bateria abrir-al-actualizar abierta conexion"
     local nombre archivo terminado trazas reinicios
     for nombre in $etapas; do
         archivo="$SALIDA/logcat-$nombre.txt"
@@ -236,10 +284,16 @@ terminar() {
             grep -A25 "FATAL EXCEPTION" "$archivo" | head -60
             falla "excepción fatal de Android en la etapa '$nombre'"
         fi
-        # Que Python termine es un error, salvo en dos etapas: sin vincular el
-        # servicio termina a propósito, y sin permiso de batería lo mata la prueba.
+        # La pantalla o el servicio que dejan de contestarle a Android ("la
+        # aplicación no responde"): es la pantalla trabada que ve el usuario.
+        if grep -E "ANR in $PKG|Input dispatching timed out.*$PKG" "$archivo" > "$SALIDA/.anr" 2>/dev/null; then
+            head -n 5 "$SALIDA/.anr" | cut -c1-300 | sed 's/^/    /'
+            falla "la app dejó de responder (ANR) en la etapa '$nombre'"
+        fi
+        # Que Python termine es un error, salvo donde termina a propósito: sin
+        # vincular; y donde la prueba mata o detiene el servicio.
         terminado="La pantalla de Fiscalberry no pudo abrir|Python for android ended"
-        case "$nombre" in sin-vincular|sin-permiso-de-bateria) terminado="La pantalla de Fiscalberry no pudo abrir" ;; esac
+        case "$nombre" in sin-vincular|sin-permiso-de-bateria|conexion) terminado="La pantalla de Fiscalberry no pudo abrir" ;; esac
         if grep -qE "$terminado" "$archivo"; then
             grep -B30 -E "$terminado" "$archivo" | grep python | tail -45
             falla "Python terminó con error en la etapa '$nombre'"
@@ -299,8 +353,10 @@ anotar_sistema
 
 # Sin red: ver el comentario de arriba. Si no se puede cortar, no se instala la
 # app: registraría equipos de prueba en el servidor.
+levantar_sonda || echo "  aviso: no se pudo levantar la sonda de red (¿falta $PYTHON?)"
 if cortar_la_red; then
     bien "el emulador quedó sin red (no resuelve nombres de Internet)"
+    sin_red_de_verdad "con la red cortada"
 else
     adb shell 'dumpsys connectivity 2>/dev/null | grep -m1 -i "Active default network"; ip -o -4 addr show 2>/dev/null | grep -v " lo "' 2>/dev/null | sed 's/^/    /'
     falla "no se pudo dejar el emulador sin red: no se instala la app"
@@ -427,10 +483,11 @@ else
     agrandar_logcat
     desbloquear
     anotar_sistema
-    if hay_red; then
+    if resuelve_nombres; then
         falla "después del reinicio el emulador volvió a tener red: no se sigue"
         terminar
     fi
+    sin_red_de_verdad "después del reinicio"
     if esperar 300 servicio_arranco_vinculado; then
         bien "el servicio de impresión arrancó solo tras el reinicio"
     else
@@ -601,5 +658,28 @@ fi
 captura abierta
 guardar_logcat abierta
 sistema_estable abierta
+
+# ---------------------------------------------------------------------------
+etapa "Conexiones: Socket.IO, MQTT e impresión contra servidores de prueba"
+# Lo único que le importa al local: que el servicio esté conectado e imprima,
+# y que vuelva solo de cada falla. Acá la red del emulador vuelve; la app se
+# apunta a servidores de prueba levantados en esta máquina.
+if [ "${SIN_CONEXION:-0}" = "1" ]; then
+    echo "  aviso: SIN_CONEXION=1, no se prueban las conexiones"
+elif [ -z "$CONFIG" ]; then
+    falla "sin config.ini no se puede apuntar la app a los servidores de prueba"
+else
+    adb logcat -c || true
+    if "$PYTHON" "$AQUI/probar_conexion_en_emulador.py" --config "$CONFIG" --salida "$SALIDA/conexion"; then
+        bien "las conexiones de la app pasaron todas las pruebas"
+    else
+        falla "la prueba de las conexiones no pasó (el detalle está arriba)"
+    fi
+    responde || falla "el emulador dejó de responder durante la prueba de las conexiones"
+    desbloquear
+    captura conexion
+    guardar_logcat conexion
+    sistema_estable conexion
+fi
 
 terminar
