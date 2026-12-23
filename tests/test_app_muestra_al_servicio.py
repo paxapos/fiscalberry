@@ -198,6 +198,8 @@ def salud_de_android(monkeypatch):
         dialogos_de_permisos = []
         ajustes = []
         se_abre = True
+        # Un Event: abrir el ajuste no vuelve hasta que lo sueltan.
+        abrir_espera_a = None
 
     def leer():
         Android.lecturas_en.append(threading.current_thread())
@@ -205,6 +207,8 @@ def salud_de_android(monkeypatch):
 
     def abrir(problema):
         Android.ajustes.append((problema, threading.current_thread()))
+        if Android.abrir_espera_a is not None:
+            Android.abrir_espera_a.wait(5)
         return Android.se_abre
 
     monkeypatch.setattr(salud, "leer_salud", leer)
@@ -902,6 +906,53 @@ def test_el_permiso_de_bateria_solo_se_pide_cuando_tocan_el_boton(armar, android
 
     assert [problema for problema, _ in android.ajustes] == ["bateria"]
     assert android.ajustes[0][1] is not threading.current_thread()
+
+
+def test_dos_toques_seguidos_en_el_aviso_abren_un_solo_ajuste(armar, android):
+    """Con dos pedidos quedaban dos pantallas de ajustes (o dos diálogos de
+    batería) una encima de la otra."""
+    android.lectura = {**SANO, "sin_restriccion_de_bateria": False}
+    android.abrir_espera_a = threading.Event()
+    app, _, _ = armar(android=True)
+    app.on_start()
+    _esperar_a_android(app)
+
+    app.resolver_problema_de_salud()
+    app.resolver_problema_de_salud()
+    app.resolver_problema_de_salud()
+    android.abrir_espera_a.set()
+    _esperar_el_hilo("salud-ajuste")
+    _pasar_el_tiempo()
+
+    assert len(android.ajustes) == 1
+
+    app.resolver_problema_de_salud()
+    _esperar_el_hilo("salud-ajuste")
+    assert len(android.ajustes) == 2, "terminado el primero, se puede volver a tocar"
+
+
+def test_si_abrir_el_ajuste_falla_el_boton_no_queda_trabado(armar, android, monkeypatch):
+    from fiscalberry.android import salud
+
+    android.lectura = {**SANO, "notificaciones": False}
+    app, _, _ = armar(android=True)
+    app.on_start()
+    _esperar_a_android(app)
+    intentos = []
+
+    def roto(problema):
+        intentos.append(problema)
+        raise RuntimeError("ActivityNotFoundException")
+
+    monkeypatch.setattr(salud, "abrir_ajuste", roto)
+
+    for _ in range(2):
+        app.resolver_problema_de_salud()
+        _esperar_el_hilo("salud-ajuste")
+        _pasar_el_tiempo()
+
+    assert len(intentos) == 2
+    assert app.salud_mensaje.startswith("No se pudo abrir el ajuste")
 
 
 def test_al_volver_de_los_ajustes_con_el_problema_resuelto_el_aviso_se_va(armar, android):

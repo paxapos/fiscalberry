@@ -130,6 +130,7 @@ class FiscalberryApp(App):
         self._salud_problema = ""
         # De cuándo es la lectura de salud que se muestra (epoch).
         self._salud_al = 0.0
+        self._abriendo_ajuste = False
         self._hilo_de_android = None
 
         self.updatePropertiesWithConfig()
@@ -585,15 +586,23 @@ class FiscalberryApp(App):
     def resolver_problema_de_salud(self):
         """Botón del aviso: abre el ajuste de Android que arregla el problema."""
         problema = self._salud_problema
-        if not problema:
+        # Con un pedido en curso no se hace otro: quedarían dos pantallas de
+        # ajustes (o dos diálogos del sistema) una encima de la otra.
+        if not problema or self._abriendo_ajuste:
             return
+        self._abriendo_ajuste = True
 
         def abrir():
             from fiscalberry.android import salud
 
-            return salud.abrir_ajuste(problema)
+            try:
+                return salud.abrir_ajuste(problema)
+            except Exception as e:
+                logger.warning(f"No se pudo abrir el ajuste para '{problema}': {e}")
+                return False
 
         def abierto(se_abrio):
+            self._abriendo_ajuste = False
             if not se_abrio and self._salud_problema == problema:
                 from fiscalberry.ui import salud_en_pantalla
 
