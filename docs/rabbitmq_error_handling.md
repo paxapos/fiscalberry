@@ -83,9 +83,22 @@ publica en su archivo de estado. `esta_conectado()` es verdadero solo en
 
 - Trabajo de impresión (`printerName`): se guarda en el spooler y recién
   entonces se manda el PUBACK. Si no se pudo guardar (disco lleno, base rota) no
-  se confirma y se corta la conexión; el broker lo reentrega al reconectar. Con
-  paho 1.x, que no tiene confirmación manual, el corte se hace dentro del
-  callback para que el PUBACK automático no llegue a salir.
+  se confirma y se corta la conexión; el broker lo reentrega al reconectar. Lo
+  que llega detrás mientras sale el corte no se guarda ni se confirma: vuelve
+  todo, en el mismo orden. Con paho 1.x, que no tiene confirmación manual, el
+  corte se hace dentro del callback para que el PUBACK automático no llegue a
+  salir.
+- Trabajo que no se puede guardar nunca por lo que trae (`printerName` que no es
+  texto, contenido que no se puede serializar): se descarta, se confirma al
+  broker y se avisa (`INVALID_PRINT_JOB` por el canal de errores y, si trae
+  `jobId`, un fallo final al servidor). No frena a los que vienen detrás. Un
+  texto con un carácter cortado por la mitad (medio emoji) no se descarta: se
+  guarda con un `?` en ese lugar.
+- Red de seguridad: si el mismo trabajo falla 5 veces seguidas al guardarse por
+  algo que no es el almacenamiento, se lo aparta igual (`PRINT_JOB_DISCARDED`).
+  Una falla de disco o de la base nunca descarta un trabajo.
+- Mensaje que no es JSON válido: se confirma y se descarta con un aviso
+  (`JSON_PARSE_WARNING`).
 - Cualquier otro comando: se confirma y se ejecuta en un hilo aparte
   (`mqtt-comandos`), en orden, con una cola de hasta 50.
 

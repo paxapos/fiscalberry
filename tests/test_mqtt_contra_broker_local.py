@@ -14,6 +14,7 @@ import json
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,11 +53,22 @@ class Conexion:
 
     def publicar(self, payload, mid, topic=UUID, dup=False):
         """PUBLISH QoS 1 hacia el equipo."""
+        self.sock.sendall(self._publish(payload, mid, topic, dup))
+
+    def publicar_juntos(self, mensajes, dup=False):
+        """Varios PUBLISH en un solo envío: al equipo le llegan pegados, como
+        cuando el broker reentrega lo que juntó con el equipo desconectado.
+        `mensajes` es una lista de (payload, mid)."""
+        self.sock.sendall(b"".join(
+            self._publish(payload, mid, UUID, dup) for payload, mid in mensajes))
+
+    @staticmethod
+    def _publish(payload, mid, topic, dup):
         if not isinstance(payload, bytes):
             payload = json.dumps(payload).encode("utf-8")
         cabecera = 0x32 | (0x08 if dup else 0)
         resto = len(topic).to_bytes(2, "big") + topic.encode() + mid.to_bytes(2, "big") + payload
-        self.sock.sendall(bytes([cabecera]) + _largo_variable(len(resto)) + resto)
+        return bytes([cabecera]) + _largo_variable(len(resto)) + resto
 
     def tirar(self):
         """Corta sin avisar, como un broker que se reinicia."""
@@ -185,9 +197,13 @@ class SpoolerFalso:
     def __init__(self):
         self.guardados = []
         self.falla = None
+        # Cuántos guardados más fallan (None = todos mientras `falla` esté puesta).
+        self.fallas_restantes = None
 
     def enqueue(self, job_id, ticket, printer_name=None):
-        if self.falla:
+        if self.falla and self.fallas_restantes != 0:
+            if self.fallas_restantes:
+                self.fallas_restantes -= 1
             raise self.falla
         self.guardados.append(job_id)
         return True
@@ -214,6 +230,9 @@ def spooler(monkeypatch):
     falso = SpoolerFalso()
     monkeypatch.setattr(consumer_mod, "get_print_spooler", lambda: falso)
     monkeypatch.setattr(consumer_mod, "publish_error", lambda **k: None)
+    monkeypatch.setattr(consumer_mod, "get_confirmador", lambda: SimpleNamespace(
+        reportar_fallo=lambda *a, **k: None))
+    monkeypatch.setattr(consumer_mod, "_sin_guardar", consumer_mod.TrabajosSinGuardar())
     return falso
 
 
@@ -291,6 +310,49 @@ def test_si_no_se_pudo_guardar_no_hay_puback_y_el_broker_puede_reentregar(
 
     assert _esperar(lambda: segunda.pubacks == [41])
     assert spooler.guardados == ["j-1"]
+
+
+def test_lo_que_llega_pegado_al_trabajo_que_fallo_vuelve_despues_y_en_orden(
+        handler, broker, spooler):
+    """
+    Guardar A falla una vez y B y C ya venían en el mismo envío. Si B se
+    guardara igual saldría antes que A, y como su PUBACK no llega a salir, el
+    broker lo reentrega: sin `jobId` se imprimiría dos veces.
+    """
+    _start_rabbit(handler, broker)
+    primera = broker.esperar_conexion(1)
+    spooler.falla, spooler.fallas_restantes = OSError("database is locked"), 1
+    tanda = [({"printerName": "cocina", "jobId": letra}, mid)
+             for mid, letra in enumerate("ABC", start=1)]
+
+    primera.publicar_juntos(tanda)
+
+    assert primera.cerrada.wait(5), "la conexión se tiene que reciclar"
+    assert primera.pubacks == []
+    assert spooler.guardados == [], "nada de lo que venía detrás se guarda salteando al que falló"
+
+    segunda = broker.esperar_conexion(2)
+    segunda.publicar_juntos(tanda, dup=True)
+
+    assert _esperar(lambda: segunda.pubacks == [1, 2, 3])
+    assert spooler.guardados == ["A", "B", "C"]
+
+
+def test_un_trabajo_mal_armado_no_frena_a_los_que_vienen_detras(handler, broker, spooler):
+    """Antes el broker lo reentregaba primero en cada reconexión y nada más se imprimía."""
+    _start_rabbit(handler, broker)
+    con = broker.esperar_conexion(1)
+
+    con.publicar_juntos([
+        ({"printerName": {"nombre": "cocina"}, "jobId": "malo"}, 1),
+        ({"printerName": "cocina", "jobId": "B"}, 2),
+        ({"printerName": "cocina", "jobId": "C"}, 3),
+    ])
+
+    assert _esperar(lambda: con.pubacks == [1, 2, 3])
+    assert spooler.guardados == ["B", "C"]
+    assert len(broker.conexiones) == 1 and not con.cerrada.is_set()
+    assert handler.esta_conectado()
 
 
 def test_un_comando_de_control_se_confirma_y_corre_fuera_del_hilo_de_paho(

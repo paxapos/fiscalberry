@@ -14,6 +14,7 @@ El cliente paho es falso: no hay red. Lo que se fija:
 
 import json
 import logging
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -108,11 +109,26 @@ def cliente(monkeypatch):
     return falso
 
 
+class ConfirmadorFalso:
+    """Los avisos al servidor de "este trabajo no se va a imprimir"."""
+
+    def __init__(self):
+        self.fallos = []
+
+    def reportar_fallo(self, job_id, ticket, exc, intentos, final):
+        self.fallos.append((job_id, str(exc), final))
+
+
 @pytest.fixture
 def spooler(monkeypatch):
     falso = SpoolerFalso()
+    falso.errores = []
+    falso.confirmador = ConfirmadorFalso()
     monkeypatch.setattr(consumer_mod, "get_print_spooler", lambda: falso)
-    monkeypatch.setattr(consumer_mod, "publish_error", lambda **k: None)
+    monkeypatch.setattr(consumer_mod, "publish_error",
+                        lambda **k: falso.errores.append(k["error_type"]))
+    monkeypatch.setattr(consumer_mod, "get_confirmador", lambda: falso.confirmador)
+    monkeypatch.setattr(consumer_mod, "_sin_guardar", consumer_mod.TrabajosSinGuardar())
     return falso
 
 
@@ -399,6 +415,16 @@ def test_un_mensaje_que_no_es_json_se_confirma_y_se_descarta(cliente, spooler):
     assert comandos.encolados == [] and spooler.guardados == []
 
 
+def test_un_json_con_demasiados_niveles_tambien_se_descarta(cliente, spooler):
+    """No es un ValueError: sin atajarlo cortaba la conexión y el broker lo reentregaba siempre."""
+    c = _consumer()
+
+    c._on_message(cliente, None, _mensaje(b"[" * 200000))
+
+    assert cliente.acks == [(11, 1)]
+    assert cliente.cortes == 0
+
+
 def test_un_ticket_con_saltos_de_linea_crudos_tambien_se_guarda(cliente, spooler):
     """El backend manda textos con \\n sin escapar; el parseo estricto lo rechazaba."""
     cuerpo = b'{"printerName": "cocina", "jobId": "j-2", "texto": "linea 1\nlinea 2"}'
@@ -427,6 +453,156 @@ def test_el_log_no_muestra_el_contenido_del_ticket_ni_la_password(cliente, spool
     assert "Mensaje MQTT recibido" in texto
     assert "DATO-DEL-CLIENTE" not in texto
     assert "CLAVE-DEL-BROKER" not in texto
+
+
+# ---------------------------------------------------------------------------
+# Un trabajo que no se puede guardar no frena a los que vienen detrás
+# ---------------------------------------------------------------------------
+
+def test_tras_fallar_un_guardado_lo_que_llega_detras_no_se_guarda_ni_se_confirma(cliente, spooler):
+    """
+    El corte tarda en salir y paho alcanza a entregar un mensaje más. Guardarlo
+    lo adelantaría al que falló, y sin confirmar se imprimiría de nuevo en cada
+    reconexión: el broker reentrega los dos, en orden.
+    """
+    spooler.falla = OSError("database is locked")
+    c = _consumer()
+    c._on_message(cliente, None, _mensaje({"printerName": "cocina", "jobId": "A"}, mid=1))
+    spooler.falla = None
+
+    c._on_message(cliente, None, _mensaje({"printerName": "cocina", "jobId": "B"}, mid=2))
+    c._on_message(cliente, None, _mensaje({"getStatus": {}}, mid=3))
+
+    assert spooler.guardados == []
+    assert cliente.acks == []
+    assert c._comandos.encolados == []
+
+
+def test_un_trabajo_con_medio_emoji_se_guarda_con_el_caracter_reemplazado(cliente, spooler):
+    """
+    Un texto cortado por la mitad de un emoji no se puede escribir en la base.
+    Antes fallaba siempre, el broker lo reentregaba primero en cada reconexión
+    y el equipo no imprimía nada más.
+    """
+    cuerpo = b'{"printerName": "cocina", "jobId": "j-9", "obs": "sin cebolla \\ud83d"}'
+    guardado = {}
+    spooler.enqueue = lambda job_id, ticket, printer_name=None: guardado.update(ticket)
+
+    _consumer()._on_message(cliente, None, _mensaje(cuerpo))
+
+    assert guardado["obs"] == "sin cebolla ?"
+    json.dumps(guardado, ensure_ascii=False).encode("utf-8")
+    assert cliente.acks == [(11, 1)]
+
+
+def test_un_trabajo_sin_job_id_y_con_medio_emoji_tambien_se_guarda(cliente, spooler):
+    cuerpo = b'{"printerName": "cocina", "obs": "sin cebolla \\ud83d"}'
+
+    _consumer()._on_message(cliente, None, _mensaje(cuerpo))
+
+    assert len(spooler.guardados) == 1
+    assert cliente.acks == [(11, 1)]
+
+
+@pytest.mark.parametrize("impresora", [["cocina"], {"n": "cocina"}, 7, True])
+def test_un_trabajo_con_una_impresora_que_no_es_texto_se_descarta_y_se_confirma(
+        cliente, spooler, impresora):
+    """Reentregarlo no lo arregla: se avisa, se confirma y se sigue con el resto."""
+    c = _consumer()
+    hilo, _ = _atender_en_hilo(c)
+    assert _esperar(lambda: cliente.loop)
+
+    c._on_message(cliente, None, _mensaje({"printerName": impresora, "jobId": "j-malo"}, mid=1))
+    c._on_message(cliente, None, _mensaje({"printerName": "cocina", "jobId": "j-bueno"}, mid=2))
+
+    assert spooler.guardados == [("j-bueno", "cocina")]
+    assert cliente.acks == [(1, 1), (2, 1)]
+    assert spooler.errores == ["INVALID_PRINT_JOB"]
+    assert [(f[0], f[2]) for f in spooler.confirmador.fallos] == [("j-malo", True)], \
+        "el servidor tiene que saber que ese trabajo no se va a imprimir"
+    assert cliente.cortes == 0, "la conexión no se recicla por un trabajo mal armado"
+    c.cortar()
+    hilo.join(timeout=3)
+
+
+def test_con_el_spooler_de_verdad_ningun_contenido_deja_el_trabajo_sin_confirmar(
+        cliente, monkeypatch, tmp_path):
+    """Los tres contenidos que hacían fallar el guardado para siempre."""
+    from fiscalberry.common.print_spooler import DurablePrintSpooler
+
+    real = DurablePrintSpooler(lambda ticket: None, db_path=str(tmp_path / "spool.db"))
+    monkeypatch.setattr(consumer_mod, "get_print_spooler", lambda: real)
+    monkeypatch.setattr(consumer_mod, "publish_error", lambda **k: None)
+    monkeypatch.setattr(consumer_mod, "get_confirmador", lambda: ConfirmadorFalso())
+    c = _consumer()
+    cuerpos = [
+        b'{"printerName":"cocina","jobId":"S","obs":"sin cebolla \\ud83d"}',
+        b'{"printerName":"cocina","obs":"sin cebolla \\ud83d"}',
+        b'{"printerName":{"n":"cocina"},"jobId":"X"}',
+        b'{"printerName":"cocina","jobId":{"a":1}}',
+    ]
+    try:
+        for mid, cuerpo in enumerate(cuerpos, start=1):
+            c._on_message(cliente, None, _mensaje(cuerpo, mid=mid))
+    finally:
+        real.stop()
+
+    assert cliente.acks == [(1, 1), (2, 1), (3, 1), (4, 1)]
+    assert cliente.cortes == 0
+
+
+def test_una_falla_de_disco_nunca_descarta_el_trabajo(cliente, spooler):
+    """Disco lleno por horas: el ticket sigue en el broker, no se pierde."""
+    spooler.falla = sqlite3.OperationalError("database or disk is full")
+
+    for _ in range(consumer_mod.TrabajosSinGuardar.MAXIMO * 3):
+        _consumer()._on_message(cliente, None, _mensaje({"printerName": "cocina", "jobId": "j-1"}))
+
+    assert cliente.acks == []
+    assert spooler.confirmador.fallos == []
+
+
+def test_si_no_se_puede_abrir_el_spooler_nunca_se_descarta_el_trabajo(cliente, spooler, monkeypatch):
+    def spooler_roto():
+        raise RuntimeError("no se pudo abrir la base")
+
+    monkeypatch.setattr(consumer_mod, "get_print_spooler", spooler_roto)
+
+    for _ in range(consumer_mod.TrabajosSinGuardar.MAXIMO * 3):
+        _consumer()._on_message(cliente, None, _mensaje({"printerName": "cocina", "jobId": "j-1"}))
+
+    assert cliente.acks == []
+
+
+def test_el_mismo_trabajo_que_falla_siempre_por_algo_que_no_es_el_disco_se_aparta(cliente, spooler):
+    """
+    Red de seguridad: un contenido que rompe el guardado de una forma no
+    prevista volvería primero en cada reconexión y frenaría toda la impresión.
+    """
+    spooler.falla = TypeError("contenido que el spooler no sabe guardar")
+    maximo = consumer_mod.TrabajosSinGuardar.MAXIMO
+
+    for _ in range(maximo - 1):
+        _consumer()._on_message(cliente, None, _mensaje({"printerName": "cocina", "jobId": "j-1"}))
+    assert cliente.acks == [], "los primeros fallos dejan que el broker lo reentregue"
+
+    _consumer()._on_message(cliente, None, _mensaje({"printerName": "cocina", "jobId": "j-1"}))
+
+    assert cliente.acks == [(11, 1)]
+    assert spooler.errores[-1] == "PRINT_JOB_DISCARDED"
+    assert [(f[0], f[2]) for f in spooler.confirmador.fallos] == [("j-1", True)]
+
+
+def test_la_cuenta_de_fallos_es_del_mismo_trabajo_y_seguidos(cliente, spooler):
+    spooler.falla = TypeError("boom")
+    maximo = consumer_mod.TrabajosSinGuardar.MAXIMO
+
+    for n in range(maximo * 2):
+        # Alternan dos trabajos: ninguno llega a fallar `maximo` veces seguidas.
+        _consumer()._on_message(
+            cliente, None, _mensaje({"printerName": "cocina", "jobId": f"j-{n % 2}"}))
+
+    assert cliente.acks == []
 
 
 # ---------------------------------------------------------------------------

@@ -10,8 +10,11 @@ Qué garantiza:
 - Sesión persistente (clean_session=False, QoS 1, mismo client id): lo que el
   backend publica con el equipo desconectado llega al reconectar.
 - Un trabajo de impresión se confirma al broker (PUBACK) recién cuando quedó
-  guardado en el spooler. Si no se pudo guardar no se confirma y la conexión
-  se corta, así el broker lo vuelve a entregar.
+  guardado en el spooler. Si ahora no se puede guardar (disco, base) no se
+  confirma y la conexión se corta, así el broker lo vuelve a entregar, y nada
+  de lo que llegue detrás se toca: vuelve todo, en orden.
+- Un trabajo que no se va a poder guardar nunca (por lo que trae) se descarta
+  avisando: no frena a los que vienen detrás.
 - En el hilo de red de paho no corre nada lento: guardar un trabajo es un
   INSERT; los comandos que no son de impresión van a `ComandosDeControl`.
 """
@@ -19,6 +22,7 @@ Qué garantiza:
 import functools
 import json
 import queue
+import sqlite3
 import threading
 import time
 
@@ -27,6 +31,7 @@ import paho.mqtt.client as mqtt
 from fiscalberry.common.ComandosHandler import (
     ComandosHandler, TraductorException, get_print_spooler)
 from fiscalberry.common.Configberry import Configberry
+from fiscalberry.common.confirmacion_impresion import get_confirmador
 from fiscalberry.common.print_spooler import compute_job_id
 from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
@@ -220,8 +225,79 @@ class ComandosDeControl:
             logger.warning("Comando MQTT lento: %.2fs", tardo)
 
 
+class _TrabajoInvalido(Exception):
+    """El trabajo no se puede guardar por lo que trae: reentregarlo no lo arregla."""
+
+
+def _preparar_trabajo(trabajo):
+    """Deja el trabajo listo para guardar y devuelve `(trabajo, job_id)`.
+
+    Lanza `_TrabajoInvalido` si no se va a poder guardar nunca. Todo lo que se
+    revisa acá depende solo del contenido, no del disco ni de la base.
+    """
+    impresora = trabajo.get("printerName")
+    if impresora is not None and not isinstance(impresora, str):
+        raise _TrabajoInvalido(
+            f"printerName tiene que ser un texto y llegó {type(impresora).__name__}")
+    try:
+        try:
+            json.dumps(trabajo, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            # Un texto cortado por la mitad de un emoji (un string truncado del
+            # lado del servidor) no se puede escribir en la base. Se imprime con
+            # un '?' en ese lugar antes que perder la comanda entera.
+            limpio = json.dumps(trabajo, ensure_ascii=False).encode("utf-8", "replace")
+            trabajo = json.loads(limpio.decode("utf-8"), strict=False)
+            logger.warning("Trabajo de impresión con un carácter cortado: se reemplazó por '?'")
+        return trabajo, compute_job_id(trabajo)
+    except Exception as e:
+        raise _TrabajoInvalido(f"{type(e).__name__}: {e}") from e
+
+
+def _es_falla_de_almacenamiento(error):
+    """Disco lleno, base bloqueada o rota: le pasa a cualquier trabajo y se arregla sola o a mano."""
+    return (isinstance(error, (OSError, sqlite3.OperationalError, sqlite3.InternalError))
+            # "database disk image is malformed" llega como la clase base.
+            or type(error) is sqlite3.DatabaseError)
+
+
+class TrabajosSinGuardar:
+    """
+    Red de seguridad para un trabajo que falla siempre al guardarse por algo que
+    no es el almacenamiento.
+
+    El broker reentrega primero lo que quedó sin confirmar: un trabajo así
+    volvería a fallar en cada reconexión y nada de lo que viene detrás se
+    imprimiría. Tras `MAXIMO` fallos seguidos del mismo trabajo se lo aparta.
+    """
+
+    MAXIMO = 5
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._job_id = None
+        self._veces = 0
+
+    def anotar(self, job_id):
+        """Anota otro fallo de `job_id`. Devuelve True si ya hay que apartarlo."""
+        with self._lock:
+            if job_id != self._job_id:
+                self._job_id, self._veces = job_id, 0
+            self._veces += 1
+            if self._veces < self.MAXIMO:
+                return False
+            self._job_id, self._veces = None, 0
+            return True
+
+    def olvidar(self):
+        """Se guardó un trabajo o el problema es del almacenamiento: la cuenta arranca de nuevo."""
+        with self._lock:
+            self._job_id, self._veces = None, 0
+
+
 _bindings = BindingsAmqp()
 _comandos = ComandosDeControl()
+_sin_guardar = TrabajosSinGuardar()
 
 
 class _Frenado(Exception):
@@ -289,6 +365,9 @@ class RabbitMQConsumer:
         self._fin = threading.Event()
         self._motivo = None
         self._suscripto = False
+        # Un trabajo no se pudo guardar y la conexión se está cortando para
+        # que el broker lo reentregue.
+        self._reciclando = False
 
     # -- ciclo de vida -------------------------------------------------------
     def atender(self):
@@ -419,6 +498,12 @@ class RabbitMQConsumer:
 
     @_sin_matar_el_hilo_de_red
     def _on_message(self, client, userdata, msg):
+        if self._reciclando:
+            # El corte tarda en salir y paho alcanza a entregar lo que ya estaba
+            # en el socket. Guardarlo lo adelantaría al trabajo que falló, y sin
+            # confirmar se imprimiría otra vez en cada reconexión. No se toca:
+            # el broker lo reentrega detrás del que falló.
+            return
         self._al_recibir()
         cuerpo = msg.payload
         # Dejar constancia de TODO lo que llega (sin el contenido). Sin esta
@@ -432,7 +517,7 @@ class RabbitMQConsumer:
             # strict=False como ComandosHandler.send_command: acepta saltos de
             # línea crudos dentro de los textos del ticket.
             datos = json.loads(cuerpo, strict=False)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             logger.warning("Mensaje MQTT descartado, no es JSON válido: %s", e)
             publish_error(
                 error_type="JSON_PARSE_WARNING",
@@ -452,19 +537,56 @@ class RabbitMQConsumer:
     def _guardar_trabajo(self, client, msg, trabajo):
         """Trabajo de impresión: a la cola durable, y recién después el PUBACK."""
         try:
-            job_id = compute_job_id(trabajo)
-            get_print_spooler().enqueue(job_id, trabajo, trabajo.get("printerName"))
-        except Exception as e:
-            logger.error(
-                "No se pudo guardar el trabajo de impresión (%s: %s). No se confirma: "
-                "el broker lo vuelve a entregar al reconectar.", type(e).__name__, e)
-            publish_error(
-                error_type="SPOOLER_PERSIST_ERROR",
-                error_message=f"No se pudo guardar el trabajo de impresión: {e}",
-                context={"topic": self.topic}, exception=e)
-            mqtt_compat.dejar_sin_confirmar(client)
-            self._terminar(f"no se pudo guardar un trabajo de impresión: {e}")
+            trabajo, job_id = _preparar_trabajo(trabajo)
+        except _TrabajoInvalido as e:
+            self._descartar_trabajo(
+                client, msg, trabajo, trabajo.get("jobId"), "INVALID_PRINT_JOB",
+                f"Trabajo de impresión descartado, no se puede guardar: {e}", e)
             return
+
+        try:
+            spooler = get_print_spooler()
+        except Exception as e:
+            _sin_guardar.olvidar()
+            self._reciclar(client, e)
+            return
+        try:
+            spooler.enqueue(job_id, trabajo, trabajo.get("printerName"))
+        except Exception as e:
+            if _es_falla_de_almacenamiento(e):
+                _sin_guardar.olvidar()
+            elif _sin_guardar.anotar(job_id):
+                self._descartar_trabajo(
+                    client, msg, trabajo, job_id, "PRINT_JOB_DISCARDED",
+                    f"Trabajo de impresión descartado: falló {TrabajosSinGuardar.MAXIMO} "
+                    f"veces seguidas al guardarse ({type(e).__name__}: {e})", e)
+                return
+            self._reciclar(client, e)
+            return
+        _sin_guardar.olvidar()
+        mqtt_compat.confirmar(client, msg)
+
+    def _reciclar(self, client, error):
+        """Ahora no se puede guardar: sin PUBACK y a cortar, que el broker reentregue."""
+        self._reciclando = True
+        logger.error(
+            "No se pudo guardar el trabajo de impresión (%s: %s). No se confirma: "
+            "el broker lo vuelve a entregar al reconectar.", type(error).__name__, error)
+        publish_error(
+            error_type="SPOOLER_PERSIST_ERROR",
+            error_message=f"No se pudo guardar el trabajo de impresión: {error}",
+            context={"topic": self.topic}, exception=error)
+        mqtt_compat.dejar_sin_confirmar(client)
+        self._terminar(f"no se pudo guardar un trabajo de impresión: {error}")
+
+    def _descartar_trabajo(self, client, msg, trabajo, job_id, tipo, mensaje, error):
+        """Este trabajo no se va a poder guardar nunca: se avisa y se sigue con el resto."""
+        logger.error("%s (job %s)", mensaje, job_id)
+        publish_error(
+            error_type=tipo, error_message=mensaje,
+            context={"topic": self.topic, "job_id": job_id}, exception=error)
+        # Quien lo mandó tiene que enterarse de que no va a salir.
+        get_confirmador().reportar_fallo(job_id, trabajo, error, 0, True)
         mqtt_compat.confirmar(client, msg)
 
     # -- binding AMQP legacy -------------------------------------------------

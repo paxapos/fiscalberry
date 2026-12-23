@@ -157,8 +157,12 @@ def dejar_sin_confirmar(client):
     En paho 1.x cortar es además la única forma de no confirmar: no hay ack
     manual y el PUBACK se encola apenas vuelve el callback. Como el DISCONNECT
     se encola antes y paho cierra el socket al mandarlo, ese PUBACK no sale
-    nunca. En 2.x alcanza con no llamar a `confirmar`, pero cortar igual frena
-    los mensajes que vienen atrás, que si no se guardarían salteando a este.
+    nunca. En 2.x alcanza con no llamar a `confirmar`.
+
+    El corte no es inmediato: antes de mandar el DISCONNECT paho puede entregar
+    a `on_message` lo que ya había leído del socket. Quien llama tiene que
+    dejar pasar esos mensajes sin guardarlos ni confirmarlos (en 1.x su PUBACK
+    queda encolado detrás del DISCONNECT y tampoco sale).
     """
     try:
         client.disconnect()
