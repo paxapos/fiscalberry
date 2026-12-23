@@ -429,7 +429,7 @@ class Etapa:
         self.una_sola_vez("mudo-", ["mudo-1", "mudo-2"])
         informe.bien("notó el corte, volvió sola cuando volvió la red e imprimió lo pendiente")
 
-    def matan_al_servicio(self):
+    def matan_al_servicio(self, trabajo="muerto-1", cuando=""):
         banco, informe = self.banco, self.informe
         presentaciones = len(banco.conexiones_mqtt_del_equipo())
         anterior = self.equipo.matar_el_servicio()
@@ -438,21 +438,23 @@ class Etapa:
         inicio = time.monotonic()
         time.sleep(1)
         # Llega con el servicio muerto (o recién vuelto): lo guarda el broker.
-        banco.publicar("muerto-1")
+        banco.publicar(trabajo)
 
         self.esperar("que el proceso del servicio vuelva",
                      lambda: self.equipo.pid_del_servicio() not in (None, anterior),
                      self.plazos.vuelta_del_servicio)
-        informe.medir("vuelve el proceso del servicio", time.monotonic() - inicio)
+        informe.medir("vuelve el proceso del servicio" + cuando, time.monotonic() - inicio)
         queda = max(5.0, self.plazos.vuelta_del_servicio - (time.monotonic() - inicio))
         self.esperar("que el servicio vuelva a presentarse al broker",
                      lambda: len(banco.conexiones_mqtt_del_equipo()) > presentaciones, queda)
-        informe.medir("conectado a MQTT tras la muerte del servicio", time.monotonic() - inicio)
+        informe.medir("conectado a MQTT tras la muerte del servicio" + cuando,
+                      time.monotonic() - inicio)
         queda = max(5.0, self.plazos.vuelta_del_servicio - (time.monotonic() - inicio))
         self.esperar("imprimir lo que llegó con el servicio muerto",
-                     lambda: "muerto-1" in self._impresos("muerto-"), queda)
-        informe.medir("impreso lo que llegó con el servicio muerto", time.monotonic() - inicio)
-        self.una_sola_vez("muerto-", ["muerto-1"])
+                     lambda: trabajo in self._impresos(trabajo), queda)
+        informe.medir("impreso lo que llegó con el servicio muerto" + cuando,
+                      time.monotonic() - inicio)
+        self.una_sola_vez(trabajo, [trabajo])
         self.esperar("que el estado diga que está conectado a todo", self.equipo.conectado,
                      self.plazos.recuperacion)
         informe.bien("el servicio volvió solo, se conectó e imprimió una sola vez lo que "
@@ -808,7 +810,6 @@ class EtapaAndroid(Etapa):
                         "tiene salida a Internet y la app no se abre")
         informe.bien("el emulador llega a esta máquina y sigue sin resolver nombres de Internet")
 
-        self._adb.shell(f"dumpsys deviceidle whitelist +{PKG}")
         equipo.abrir_la_app()
         return time.monotonic()
 
@@ -858,7 +859,6 @@ class EtapaAndroid(Etapa):
 
     def _entrar_en_reposo(self):
         adb = self._adb
-        adb.shell(f"dumpsys deviceidle whitelist +{PKG}")
         adb.shell("svc power stayon false")
         adb.shell("dumpsys battery unplug")
         adb.shell("input keyevent KEYCODE_SLEEP")
@@ -885,8 +885,9 @@ class EtapaAndroid(Etapa):
         return reposo == "IDLE" and pantalla in ("Asleep", "Dozing")
 
     def en_reposo(self):
-        """Pantalla apagada, desenchufado y en reposo profundo (Doze), con la
-        app sin restricciones de batería, como va a estar en un local."""
+        """Pantalla apagada, desenchufado y en reposo profundo (Doze). La
+        app no tiene "sin restricciones de batería": alcanza con el servicio en
+        primer plano y sus candados."""
         banco, informe, equipo = self.banco, self.informe, self.equipo
         presentaciones = len(banco.conexiones_mqtt_del_equipo())
         conexiones = len(banco.conexiones_sio_del_equipo())
@@ -937,6 +938,21 @@ class EtapaAndroid(Etapa):
         finally:
             self._salir_del_reposo()
 
+    def lo_matan_en_reposo(self):
+        """Lo peor que le pasa a un equipo que nadie mira: el servicio muere con
+        la pantalla apagada, desenchufado y en reposo profundo."""
+        try:
+            respuesta = self._entrar_en_reposo()
+            if esperar(self._esta_en_reposo, 10, 1) is None:
+                raise Falla(f"el equipo no entró en reposo: `force-idle` dijo {respuesta!r}")
+            time.sleep(30)
+            self.matan_al_servicio("muerto-en-reposo-1", " (en reposo)")
+            if not self._esta_en_reposo():
+                raise Falla("el equipo salió del reposo antes de tiempo (reposo profundo {!r}, "
+                            "pantalla {})".format(*self._reposo_y_pantalla()))
+        finally:
+            self._salir_del_reposo()
+
     # -- vigía -----------------------------------------------------------------
 
     def _correr_el_vigia(self):
@@ -952,8 +968,7 @@ class EtapaAndroid(Etapa):
     def el_vigia(self):
         """
         El servicio queda detenido de verdad (no muerto: a un servicio que
-        muere Android lo vuelve a levantar solo), la pantalla cerrada y la app
-        sin el permiso de batería. Se corre el vigía a mano: o vuelve a iniciar
+        muere Android lo vuelve a levantar solo), la pantalla cerrada. Se corre el vigía a mano: o vuelve a iniciar
         el servicio, o Android no lo deja y queda el aviso de "no está
         imprimiendo". En ningún caso la app se cierra con error.
         """
@@ -961,7 +976,6 @@ class EtapaAndroid(Etapa):
         carpeta = equipo.carpeta
         presentaciones = len(banco.conexiones_mqtt_del_equipo())
         try:
-            adb.shell(f"dumpsys deviceidle whitelist -{PKG}")
             adb.shell("input keyevent KEYCODE_HOME")
             time.sleep(3)
             # Con la pantalla abierta, es ella la que vuelve a pedir el servicio.
@@ -1013,7 +1027,7 @@ class EtapaAndroid(Etapa):
             if equipo.pid_del_servicio() is not None:
                 informe.bien("el vigía volvió a iniciar el servicio")
             else:
-                # Android no dejó (pasa desde Android 12 sin el permiso de batería).
+                # Android no dejó (pasa desde Android 12: no es un reinicio).
                 if "arranque_rechazado.json" not in adb.shell(f"ls '{carpeta}'"):
                     raise Falla("el vigía inició el servicio, que arrancó y se cayó enseguida")
                 if not notificacion_publicada(equipo.volcar("notification"), PKG,
@@ -1039,7 +1053,6 @@ class EtapaAndroid(Etapa):
                              lambda: "arranque_rechazado.json" not in adb.shell(f"ls '{carpeta}'"),
                              30)
         finally:
-            adb.shell(f"dumpsys deviceidle whitelist +{PKG}")
             if equipo.pid_del_servicio() is None:
                 equipo.abrir_la_app()
 
@@ -1127,7 +1140,9 @@ def correr(opciones, adb=None, plazos=None):
                          lambda: etapa.la_red_queda_muda(etapa.tocar_la_pantalla))
             etapa.correr("Android mata el proceso del servicio", etapa.matan_al_servicio)
             etapa.correr("Pantalla apagada, desenchufado y en reposo", etapa.en_reposo)
-            etapa.correr("El vigía, con el servicio detenido y sin permiso de batería",
+            etapa.correr("Android mata el proceso del servicio con el equipo en reposo",
+                         etapa.lo_matan_en_reposo)
+            etapa.correr("El vigía, con el servicio detenido",
                          etapa.el_vigia)
             # Al final: de acá en más MQTT no pasa por el proxy que corta la red.
             etapa.correr("MQTT cifrado (TLS) con una CA propia", etapa.mqtt_cifrado)

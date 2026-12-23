@@ -470,6 +470,22 @@ def test_si_el_equipo_no_entra_en_reposo_la_parte_no_pasa(armar_etapa, reposo, p
     assert "dumpsys battery reset" in etapa.equipo.adb.comandos
 
 
+@pytest.mark.parametrize("al_volver, pasa", [("IDLE\n", True), ("ACTIVE\n", False)])
+def test_matarlo_en_reposo_solo_vale_si_el_equipo_siguio_en_reposo(armar_etapa, al_volver, pasa):
+    respuestas = iter(["IDLE\n"])
+    etapa = _etapa_en_reposo(armar_etapa, lambda _: next(respuestas, al_volver),
+                             "  mWakefulness=Asleep\n")
+    muertes = []
+    etapa.matan_al_servicio = lambda *datos: muertes.append(datos)
+    if pasa:
+        etapa.lo_matan_en_reposo()
+    else:
+        with pytest.raises(prueba.Falla, match="salió del reposo"):
+            etapa.lo_matan_en_reposo()
+    assert len(muertes) == 1
+    assert "dumpsys battery reset" in etapa.equipo.adb.comandos
+
+
 def test_si_el_equipo_sale_del_reposo_a_mitad_de_camino_la_parte_no_pasa(armar_etapa):
     respuestas = iter(["IDLE\n"])
     etapa = _etapa_en_reposo(armar_etapa, lambda _: next(respuestas, "ACTIVE\n"),

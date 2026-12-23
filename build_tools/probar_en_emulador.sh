@@ -20,9 +20,8 @@
 #   3. que en un equipo VINCULADO el servicio arranca solo después de REINICIAR
 #      el equipo (BOOT_COMPLETED → BootReceiver), sin que nadie abra la app;
 #   4. que vuelve solo después de una ACTUALIZACIÓN (MY_PACKAGE_REPLACED);
-#   5. que si el proceso del servicio muere con la app en segundo plano y sin el
-#      permiso de "sin restricciones de batería", la app no queda cerrándose con
-#      error una y otra vez (Android 12+ no la deja volver a primer plano);
+#   5. que si el proceso del servicio muere con la app hace rato en segundo
+#      plano, vuelve solo y a primer plano, también la segunda y la tercera vez;
 #   6. que si justo después de actualizar alguien abre la app, la pantalla y
 #      el servicio no desempaquetan el código Python los dos a la vez;
 #   7. que la pantalla abre con el servicio ya corriendo, y ninguno de los dos
@@ -36,6 +35,8 @@
 #      los servidores de build_tools/servidores_de_prueba levantados en esta
 #      máquina. Necesita python3 con python-socketio, aiohttp y paho-mqtt, y
 #      mosquitto. Con SIN_CONEXION=1 esa etapa no se corre.
+#
+# Todo corre sin el permiso "sin restricciones de batería".
 #
 # El emulador queda SIN red a propósito hasta la última etapa: la app no
 # vinculada intentaría registrarse contra el servidor de PaxaPos en cada
@@ -299,7 +300,7 @@ terminar() {
     [ -n "$LOG_DE_LA_APP" ] && adb shell "cat '$LOG_DE_LA_APP' 2>/dev/null" > "$SALIDA/fiscalberry.log" 2>/dev/null
 
     paso "Errores en el registro"
-    local etapas="pantalla sin-vincular reinicio actualizacion sin-permiso-de-bateria abrir-al-actualizar abierta conexion"
+    local etapas="pantalla sin-vincular reinicio actualizacion segundo-plano abrir-al-actualizar abierta conexion"
     local nombre archivo terminado trazas reinicios
     for nombre in $etapas; do
         archivo="$SALIDA/logcat-$nombre.txt"
@@ -317,7 +318,7 @@ terminar() {
         # Que Python termine es un error, salvo donde termina a propósito: sin
         # vincular; y donde la prueba mata o detiene el servicio.
         terminado="La pantalla de Fiscalberry no pudo abrir|Python for android ended"
-        case "$nombre" in sin-vincular|sin-permiso-de-bateria|conexion) terminado="La pantalla de Fiscalberry no pudo abrir" ;; esac
+        case "$nombre" in sin-vincular|segundo-plano|conexion) terminado="La pantalla de Fiscalberry no pudo abrir" ;; esac
         if grep -qE "$terminado" "$archivo"; then
             grep -B30 -E "$terminado" "$archivo" | grep python | tail -45
             falla "Python terminó con error en la etapa '$nombre'"
@@ -418,9 +419,13 @@ else
     falla "el APK no instala en Android API $API"
     exit 1
 fi
-# Como si el usuario ya hubiera aceptado "sin restricciones de batería": si no,
-# el diálogo del sistema tapa la app en la captura.
-adb shell dumpsys deviceidle whitelist "+$PKG" >/dev/null 2>&1 || true
+# Toda la corrida va sin "sin restricciones de batería": la app tiene que andar
+# aunque nadie se lo haya dado. Desde Android 12 es además la situación en la que
+# menos se le permite a una app en segundo plano.
+adb shell dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1 || true
+if adb shell dumpsys deviceidle whitelist 2>/dev/null | con -F ",$PKG,"; then
+    falla "la app quedó con \"sin restricciones de batería\": la corrida no probaría lo que tiene que probar"
+fi
 
 # ---------------------------------------------------------------------------
 etapa "La pantalla arranca"
@@ -574,45 +579,46 @@ guardar_logcat actualizacion
 sistema_estable actualizacion
 
 # ---------------------------------------------------------------------------
-etapa "Vinculado, sin permiso de batería: el servicio muere con la app en segundo plano"
+etapa "Vinculado: el servicio muere con la app hace rato en segundo plano"
 # El servicio es "sticky": si su proceso muere, Android lo vuelve a levantar por
-# su cuenta. Desde Android 12 una app en segundo plano no puede pasar un servicio
-# a primer plano, salvo excepciones; la que tiene esta app es "sin restricciones
-# de batería", que el usuario puede no haber dado. Android puede entonces no
-# dejarlo volver: lo que NO puede pasar es que la app quede cerrándose con error
-# una y otra vez (android_src/.../FiscalberryService.java).
-adb shell dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1 || true
+# su cuenta, y desde Android 12 ese reinicio no cuenta como un arranque en
+# segundo plano. Lo inició la actualización, no una pantalla. Se espera más de un
+# minuto porque recién salida de la pantalla la app tiene unos segundos de gracia,
+# y se lo mata más de una vez porque lo que se mata después es ya un reinicio.
 adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
-# Recién salida de la pantalla, la app todavía tiene unos segundos en los que
-# Android la deja pasar a primer plano. En un local lleva horas en segundo plano.
 sleep 5
 adb shell input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true
 sleep 70
 adb logcat -c || true
-antes="$(veces "$ARRANQUE")"
-PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
-if [ -n "$PID_SERVICIO" ]; then
+en_primer_plano() {
+    adb shell dumpsys activity services "$PKG" 2>/dev/null | con "isForeground=true"
+}
+for muerte in 1 2 3; do
+    antes="$(veces "$ARRANQUE")"
+    PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
+    if [ -z "$PID_SERVICIO" ]; then
+        falla "el servicio no estaba corriendo antes de matarlo (vez $muerte)"
+        break
+    fi
     adb shell kill -9 "$PID_SERVICIO" >/dev/null 2>&1 || true
-    if esperar 150 servicio_arranco_vinculado; then
-        bien "Android volvió a levantar el servicio y quedó imprimiendo"
+    desde=$SECONDS
+    if esperar 150 servicio_arranco_vinculado && esperar 20 en_primer_plano; then
+        bien "Android volvió a levantar el servicio en primer plano (vez $muerte, $((SECONDS - desde)) s)"
     else
-        # No es una falla: es lo que Android 12+ hace sin el permiso de batería.
-        echo "  aviso: el servicio no volvió solo; vuelve cuando se abre la app"
+        falla "el servicio murió en segundo plano y no volvió a primer plano (vez $muerte)"
+        break
     fi
-    sleep 20
-    guardar_logcat sin-permiso-de-bateria
-    if grep -A3 "FATAL EXCEPTION" "$SALIDA/logcat-sin-permiso-de-bateria.txt" | con "$PKG"; then
-        falla "al reiniciarse en segundo plano el servicio se cerró con error"
-    else
-        bien "la app no se cerró con error al reiniciarse el servicio en segundo plano"
-    fi
-    resumen_de sin-permiso-de-bateria
-    sistema_estable sin-permiso-de-bateria
-    desbloquear
+    sleep 10
+done
+guardar_logcat segundo-plano
+if grep -A3 "FATAL EXCEPTION" "$SALIDA/logcat-segundo-plano.txt" | con "$PKG"; then
+    falla "al reiniciarse en segundo plano el servicio se cerró con error"
 else
-    echo "  aviso: el servicio no estaba corriendo; no se puede probar su reinicio"
+    bien "la app no se cerró con error al reiniciarse el servicio en segundo plano"
 fi
-adb shell dumpsys deviceidle whitelist "+$PKG" >/dev/null 2>&1 || true
+resumen_de segundo-plano
+sistema_estable segundo-plano
+desbloquear
 
 # ---------------------------------------------------------------------------
 etapa "Actualización con código nuevo, abriendo la app enseguida"
