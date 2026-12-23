@@ -37,6 +37,7 @@ from fiscalberry.common.Configberry import Configberry  # noqa: E402
 from fiscalberry.common.fiscalberry_logger import getLogger, setup_file_logging  # noqa: E402
 from fiscalberry.ui import estado_en_pantalla, servicio_de_impresion  # noqa: E402
 from fiscalberry.ui.adopt_screen import AdoptScreen  # noqa: E402
+from fiscalberry.ui.enlaces import POLITICA_DE_PRIVACIDAD, abrir_url  # noqa: E402
 from fiscalberry.ui.log_screen import LogScreen  # noqa: E402
 from fiscalberry.ui.main_screen import MainScreen  # noqa: E402
 from fiscalberry.ui.segundo_plano import en_segundo_plano  # noqa: E402
@@ -917,6 +918,11 @@ class FiscalberryApp(App):
         logger.info(f"Equipo vinculado: se sigue en '{destino}'")
 
         self.on_start_service()
+
+    def abrir_politica_de_privacidad(self, enlace):
+        """Si el equipo no tiene navegador, el enlace muestra la dirección."""
+        if not abrir_url(POLITICA_DE_PRIVACIDAD):
+            enlace.text = POLITICA_DE_PRIVACIDAD
 
     def open_printer_setup(self):
         """Botón "Impresoras" de la pantalla principal (y la bandeja)."""

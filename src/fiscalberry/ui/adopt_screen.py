@@ -7,7 +7,7 @@ from kivy.properties import StringProperty, BooleanProperty
 
 from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.fiscalberry_logger import getLogger
-from fiscalberry.common.updater.install_kind import is_android
+from fiscalberry.ui.enlaces import abrir_url
 
 logger = getLogger("GUI.AdoptScreen")
 
@@ -358,54 +358,12 @@ class AdoptScreen(Screen):
         Si no se puede, lo dice en pantalla con el link y la alternativa del
         QR, en vez de dejarlo solo en el log.
         """
-        try:
-            if is_android():
-                abierto = self._open_url_android(url)
-            else:
-                import webbrowser
-                abierto = webbrowser.open(url)
-        except Exception as e:
-            logger.error(f"Error al abrir navegador: {e}", exc_info=True)
-            abierto = False
-
+        abierto = abrir_url(url)
         if not abierto:
-            logger.error("No se pudo abrir el navegador con %s", url)
             self.linkError = ("No se pudo abrir el navegador. Escaneá el QR "
                               f"o entrá a:\n{url}")
         return abierto
-    
-    def _open_url_android(self, url):
-        """
-        Abre una URL usando Intent de Android.
-        
-        Args:
-            url: URL a abrir
-            
-        Returns:
-            bool: True si se abrió exitosamente, False en caso contrario
-        """
-        try:
-            from jnius import autoclass
 
-            Intent = autoclass('android.content.Intent')
-            Uri = autoclass('android.net.Uri')
-            
-            intent = Intent()
-            intent.setAction(Intent.ACTION_VIEW)
-            intent.setData(Uri.parse(url))
-            
-            # Obtener la actividad actual usando PythonActivity
-            PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            currentActivity = PythonActivity.mActivity
-            currentActivity.startActivity(intent)
-            
-            logger.debug("Intent de Android lanzado")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error abriendo URL con Intent: {e}", exc_info=True)
-            return False
-    
     def manual_check_adoption(self):
         """Botón "Ya completé la vinculación": mira si el equipo quedó vinculado."""
         try:

@@ -211,8 +211,21 @@
                     halign: 'center'
                     text_size: self.width, None
 
+            EnlaceDePrivacidad:
+
             # Espaciador flexible
             Widget:
+
+<EnlaceDePrivacidad@Button>:
+    text: "Política de privacidad"
+    font_size: '12sp'
+    size_hint_y: None
+    height: dp(44)
+    background_normal: ''
+    background_down: ''
+    background_color: 0, 0, 0, 0
+    color: 0.2, 0.35, 0.65, 1
+    on_press: app.abrir_politica_de_privacidad(self)
 
 # ── Indicador circular grande de estado (verde / ámbar / rojo) ──────
 <StatusDot@Widget>:
@@ -561,6 +574,8 @@
                 halign: 'center'
                 valign: 'middle'
                 text_size: self.width, None
+
+            EnlaceDePrivacidad:
 
 <LineaDeLog@Label>:
     font_size: '13sp'

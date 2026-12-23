@@ -53,7 +53,7 @@ except ImportError:
     _instalar_kivy_de_mentira()
 
 from fiscalberry.common import discover  # noqa: E402
-from fiscalberry.ui import adopt_screen  # noqa: E402
+from fiscalberry.ui import adopt_screen, enlaces  # noqa: E402
 
 URL = "https://beta.paxapos.com/adopt/00000000-0000-4000-8000-000000000001"
 
@@ -82,7 +82,7 @@ def pantalla(monkeypatch):
     # El resultado del hilo vuelve a la UI por Clock: en los tests, en el acto.
     monkeypatch.setattr(adopt_screen, "Clock",
                         types.SimpleNamespace(schedule_once=lambda fn, t=0: fn(0)))
-    monkeypatch.setattr(adopt_screen, "is_android", lambda: False)
+    monkeypatch.setattr(enlaces, "is_android", lambda: False)
     p = adopt_screen.AdoptScreen(name="adopt")
     p.adoptarLink = URL
     return p

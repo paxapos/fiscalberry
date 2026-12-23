@@ -398,7 +398,8 @@ repositorio:
   del keystore actual) en vez de dejar que Google genere una nueva. Si Google
   firma con otra clave, los equipos que ya tienen el APK de GitHub no pueden
   actualizar a la versión de Play sin desinstalar.
-- **Política de privacidad**: una URL pública. Es obligatoria para publicar.
+- **Política de privacidad**: `https://www.paxapos.com/privacy`, la misma que enlaza
+  la app (`ui/enlaces.py`). Play exige las dos: en la ficha y dentro de la app.
 - **Seguridad de los datos**: declarar lo que la app envía al servidor de
   PaxaPos (identificador del equipo, datos del comercio vinculado, registros de
   errores de impresión). No usa ubicación, contactos ni archivos del usuario.
