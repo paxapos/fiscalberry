@@ -77,6 +77,10 @@ class FiscalberryApp(App):
     printer_problem_title = StringProperty("")
     printer_problem_message = StringProperty("")
     printer_problem_hint = StringProperty("")
+    printer_has_problem = BooleanProperty(False)
+    # Trabajos en la cola sin imprimir; con el aviso visible habilita los botones.
+    queued_jobs = NumericProperty(0)
+    queue_busy = BooleanProperty(False)
     logs = StringProperty("")  # Logs en tiempo real para MainScreen
     start_minimized = BooleanProperty(False)
 
@@ -1007,16 +1011,21 @@ class FiscalberryApp(App):
             from fiscalberry.common.printer_health import resumen_para_pantalla
 
             snap = self._service_status_snapshot()
-            resumen = resumen_para_pantalla(snap.get("printer_problems") or [],
-                                            snap.get("pending_jobs") or 0)
+            problemas = snap.get("printer_problems") or []
+            pendientes = snap.get("pending_jobs") or 0
+            resumen = resumen_para_pantalla(problemas, pendientes,
+                                            snap.get("failed_jobs") or 0)
         except Exception as e:
             logger.debug(f"Error verificando impresoras: {e}")
             return
 
         titulo, mensaje, aviso = resumen or ("", "", "")
-        if (titulo, mensaje, aviso) != (self.printer_problem_title,
-                                        self.printer_problem_message,
-                                        self.printer_problem_hint):
+        self.queued_jobs = pendientes
+        if (titulo, mensaje, aviso, bool(problemas)) != (self.printer_problem_title,
+                                                         self.printer_problem_message,
+                                                         self.printer_problem_hint,
+                                                         self.printer_has_problem):
+            self.printer_has_problem = bool(problemas)
             self.printer_problem_title = titulo
             self.printer_problem_message = mensaje
             self.printer_problem_hint = aviso
@@ -1030,9 +1039,12 @@ class FiscalberryApp(App):
         sio = self.sioConnected
         rabbit = self.rabbitMqConnected
 
-        if self.printer_problem_title:
+        if self.printer_has_problem:
             self.status_level = "error"
             self.status_message = "No está imprimiendo"
+        elif sio and rabbit and self.printer_problem_title:
+            self.status_level = "warn"
+            self.status_message = "Hay tickets sin imprimir"
         elif sio and rabbit:
             self.status_level = "ok"
             self.status_message = "Listo para imprimir"
@@ -1046,6 +1058,117 @@ class FiscalberryApp(App):
             self.status_level = "error"
             self.status_message = "Sin conexión - verificando..."
     
+    def imprimir_pendientes(self):
+        """Botón «Imprimir todos»: mismo camino que el comando imprimirPendientes."""
+        self._accion_sobre_la_cola({"imprimirPendientes": True})
+
+    def descartar_pendientes(self, hasta):
+        """Mismo camino que el comando descartarPendientes."""
+        self._accion_sobre_la_cola({"descartarPendientes": True, "hasta": hasta})
+
+    def confirmar_descarte(self):
+        """Botón «Descartar»: pide confirmación antes de vaciar la cola."""
+        from kivy.metrics import dp
+        from kivy.uix.boxlayout import BoxLayout
+        from kivy.uix.button import Button
+        from kivy.uix.label import Label
+        from kivy.uix.popup import Popup
+
+        # Se descarta lo que había al tocar el botón, no lo que llegue después.
+        hasta = int(time.time())
+
+        content = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
+        texto = Label(text='Los tickets pendientes no se van a imprimir\n'
+                           '(comandas y comprobantes).\n\n'
+                           'No se puede deshacer.', halign='center', valign='middle')
+        texto.bind(size=lambda w, size: setattr(w, 'text_size', size))
+        content.add_widget(texto)
+        botones = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(10))
+        cancelar = Button(text='Cancelar')
+        descartar = Button(text='Descartar', background_color=(0.8, 0.2, 0.2, 1))
+        botones.add_widget(cancelar)
+        botones.add_widget(descartar)
+        content.add_widget(botones)
+
+        popup = Popup(title='¿Descartar los tickets?', content=content,
+                      size_hint=(0.9, 0.5), auto_dismiss=False)
+
+        def _descartar(*_):
+            popup.dismiss()
+            self.descartar_pendientes(hasta)
+
+        cancelar.bind(on_release=popup.dismiss)
+        descartar.bind(on_release=_descartar)
+        popup.open()
+
+    def _accion_sobre_la_cola(self, comando):
+        """En escritorio el spooler es de este proceso; en Android, del servicio."""
+        if self.queue_busy:
+            return
+        self.queue_busy = True
+        try:
+            if self._is_android:
+                from fiscalberry.common import service_status
+
+                self._esperar_respuesta_del_servicio(service_status.pedir_al_servicio(comando))
+                return
+            from fiscalberry.common.ComandosHandler import ejecutar_comando_de_cola
+
+            respuesta = ejecutar_comando_de_cola(comando)
+        except Exception as e:
+            logger.error(f"Error sobre la cola de impresión: {e}", exc_info=True)
+            respuesta = {"err": str(e)}
+        self._terminar_accion_de_cola(respuesta)
+
+    def _esperar_respuesta_del_servicio(self, pedido_id, intentos=40):
+        def _revisar(_dt):
+            from fiscalberry.common import service_status
+
+            respuesta = service_status.leer_respuesta(pedido_id)
+            if respuesta is not None:
+                self._terminar_accion_de_cola(respuesta)
+            elif intentos > 1:
+                self._esperar_respuesta_del_servicio(pedido_id, intentos - 1)
+            else:
+                service_status.cancelar_pedido()
+                self._terminar_accion_de_cola(None)
+
+        Clock.schedule_once(_revisar, 0.5)
+
+    def _terminar_accion_de_cola(self, respuesta):
+        self.queue_busy = False
+        if respuesta is None:
+            texto = "El servicio de impresión no respondió. Probá de nuevo."
+        elif respuesta.get("err"):
+            texto = "No se pudo hacer. Probá de nuevo."
+        elif respuesta["action"] == "descartarPendientes":
+            n = respuesta["rta"]["discarded"]
+            texto = "Se descartó 1 ticket." if n == 1 else f"Se descartaron {n} tickets."
+        else:
+            rta = respuesta["rta"]
+            n = max(rta["pending_count"], rta["requeued_failed"] + rta["retried_now"])
+            texto = ("Se mandó a imprimir 1 ticket." if n == 1
+                     else f"Se mandaron a imprimir {n} tickets.")
+        self._check_printer_status(0)
+        self._mostrar_aviso_de_cola(texto)
+
+    def _mostrar_aviso_de_cola(self, texto):
+        from kivy.metrics import dp
+        from kivy.uix.boxlayout import BoxLayout
+        from kivy.uix.button import Button
+        from kivy.uix.label import Label
+        from kivy.uix.popup import Popup
+
+        content = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
+        etiqueta = Label(text=texto, halign='center', valign='middle')
+        etiqueta.bind(size=lambda w, size: setattr(w, 'text_size', size))
+        content.add_widget(etiqueta)
+        boton = Button(text='Entendido', size_hint_y=None, height=dp(48))
+        content.add_widget(boton)
+        popup = Popup(title='Cola de impresión', content=content, size_hint=(0.9, 0.4))
+        boton.bind(on_release=popup.dismiss)
+        popup.open()
+
     def _update_logs(self, dt):
         """
         Actualiza la propiedad logs con el final del archivo.

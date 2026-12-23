@@ -6,7 +6,7 @@ import socketio
 from fiscalberry.common.fiscalberry_sio import FiscalberrySio
 from fiscalberry.common.discover import send_discover_in_thread
 from fiscalberry.common.Configberry import Configberry
-from fiscalberry.common.service_status import write_status, clear_status
+from fiscalberry.common.service_status import write_status, clear_status, atender_pedido
 import time
 import threading
 
@@ -315,6 +315,8 @@ class ServiceController:
                 # Publicar estado para la UI: en Android corre en otro proceso y
                 # no puede ver estos objetos.
                 now = time.monotonic()
+                if self._atender_pedido_de_la_pantalla():
+                    last_status_write = 0.0
                 if now - last_status_write >= self.STATUS_WRITE_INTERVAL_SECONDS:
                     last_status_write = now
                     try:
@@ -459,6 +461,10 @@ class ServiceController:
             get_print_spooler()
         except Exception as e:
             logger.warning(f"No se pudo iniciar el spooler durable: {e}")
+
+    def _atender_pedido_de_la_pantalla(self):
+        from fiscalberry.common.ComandosHandler import ejecutar_comando_de_cola
+        return atender_pedido(ejecutar_comando_de_cola)
 
     def _stop_print_spooler(self):
         """
