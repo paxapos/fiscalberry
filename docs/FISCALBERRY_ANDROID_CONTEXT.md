@@ -569,6 +569,7 @@ deja en `ANDROID_PRIVATE`):
 | ----------------------------- | ------------------------------------------------ |
 | `crash-servicio.log`          | lo que el servicio no pudo dejar en su log: errores nativos, y excepciones de antes de tener log |
 | `crash-servicio.anterior.log` | la copia entera del último rastro que se pasó al log |
+| `crash-pantalla.log`          | el error con el que la pantalla no llegó a abrir (`android/app/main.py`); el arranque siguiente lo pasa a `fiscalberry-ui.log` ("La vez anterior la pantalla se cerró por un error") y borra el archivo |
 
 Van ahí y no con los logs porque esa carpeta se conoce sin importar nada del
 proyecto, que es justo lo que puede estar fallando.
