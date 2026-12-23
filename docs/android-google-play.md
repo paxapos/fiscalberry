@@ -4,7 +4,7 @@ Fiscalberry para Android se compila de dos maneras desde el mismo código:
 
 |                      | APK de GitHub Releases            | Variante de Google Play                  |
 | -------------------- | --------------------------------- | ---------------------------------------- |
-| Spec                 | `buildozer.spec`                  | `buildozer.play.android.spec`            |
+| Spec                 | `buildozer.ui.android.spec`       | `buildozer.play.android.spec`            |
 | Workflow             | `build-release.yml`               | `android-play.yml`                       |
 | Android mínimo       | 5.1 (API 22)                      | 7.0 (API 24)                             |
 | Target               | el del spec de siempre            | API 36 (lo que exige Play)               |
@@ -52,14 +52,19 @@ de arranque, sin vigía y sin avisos. En un equipo que lo tiene instalado:
   notificación "Fiscalberry no está imprimiendo": lo único que queda es el
   motivo de salida que el servicio copia al log la próxima vez que arranca
   (Android 11+). El local deja de imprimir hasta que alguien abre la app.
-- Con la exención de batería dada (la pantalla la pide), o en Android 11 o
+- Con la exención de batería dada (hay que tocar «Permitir» en el aviso de la
+  pantalla principal; el diálogo no aparece solo), o en Android 11 o
   anterior, Android lo reinicia como a cualquier servicio "sticky": casi
   siempre, pero sin nadie que lo levante o avise las veces que no lo hace.
 
 Las mejoras de conexión (Socket.IO, MQTT, reintentos, estado en pantalla) son
-Python compartido y sí le llegan. Las de ciclo de vida son todas del Java de la
-variante de Play; en los equipos que pueden usarla (Android 7.0 o más nuevo)
-es la que hay que instalar.
+Python compartido y sí le llegan. Una excepción: en Android 5.1 no reacciona a
+los cambios de red, porque la consulta que usa (`getActiveNetwork`) existe desde
+Android 6.0; ahí la reconexión depende solo de los keepalive y de los
+reintentos.
+
+Las de ciclo de vida son todas del Java de la variante de Play; en los equipos
+que pueden usarla (Android 7.0 o más nuevo) es la que hay que instalar.
 
 ## Qué cambia en la variante de Play
 

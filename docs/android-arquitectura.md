@@ -50,18 +50,33 @@ procesos para ahorrar batería.
 
 Tres reglas ordenan todo:
 
-1. **Un solo dueño de las conexiones.** Solo el proceso del servicio abre
-   Socket.IO y MQTT e imprime. La pantalla es una vista: lee el archivo de
-   estado. Antes, durante la vinculación, la pantalla abría sus propias
-   conexiones y podía quedar peleando con el servicio por el mismo client id.
+1. **Un solo dueño de las conexiones.** Solo el proceso del servicio abre MQTT
+   e imprime, y con el equipo vinculado también es el único que abre Socket.IO.
+   La pantalla es una vista: lee el archivo de estado. Hay una excepción:
+   mientras el equipo no está vinculado y el servicio no corre, la pantalla
+   mantiene una conexión de Socket.IO solo para recibir la vinculación, y la
+   cierra al vincularse (ver «La pantalla de vinculación» en
+   [`conexion-y-estado-del-servicio.md`](conexion-y-estado-del-servicio.md#la-pantalla-de-vinculación)).
+   Antes abría también MQTT y podía quedar peleando con el servicio por el
+   mismo client id.
 2. **Una sola regla de reconexión.** Socket.IO y MQTT reintentan igual: de 1 a
    30 s con jitter, la espera se corta cuando Android avisa que volvió la red y
    las dos conexiones se reciclan si el equipo cambió de red. Ninguna librería
    reconecta por su cuenta y el servicio no se rinde nunca. Un Socket.IO que
    reconecta no toca un MQTT sano.
-3. **El estado no miente.** «Conectado» es Socket.IO arriba y MQTT con la
-   suscripción confirmada y la cola enlazada. La pantalla, la notificación y el
-   diagnóstico de soporte salen del mismo archivo de estado.
+3. **El estado no miente.** La pantalla, la notificación y el diagnóstico de
+   soporte salen del mismo archivo de estado, pero no contestan lo mismo:
+
+   - **Pantalla en verde** («Listo para imprimir»): Socket.IO conectado y MQTT
+     suscripto y sin `ultimo_error` (con la cola enlazada).
+   - **Notificación «Listo para imprimir»**: solo MQTT suscripto y sin
+     `ultimo_error`, porque por ahí llegan los tickets. Con Socket.IO caído, o
+     sin red mientras MQTT todavía no lo notó, la pantalla dice «Reconectando
+     con el servidor…» o «Sin internet» y la notificación sigue diciendo que
+     está listo.
+   - **En el archivo**, `fase: conectado` habla solo de Socket.IO, y
+     `mqtt_connected: true` no dice si la cola está enlazada: eso lo dice
+     `mqtt.ultimo_error`.
 
 ## Las alternativas que se evaluaron
 
@@ -78,14 +93,27 @@ Tres reglas ordenan todo:
 | Capa | Qué resuelve |
 |---|---|
 | Servicio en primer plano `connectedDevice`, `sticky` | Android no lo trata como proceso en segundo plano y lo reinicia si lo mata. `connectedDevice` puede arrancar al prender el equipo y no tiene el tope de 6 h de `dataSync` (Android 15). |
-| Exención de optimización de batería | Sin ella, en reposo (Doze) Android corta la red y, desde Android 12, **no deja volver a iniciar el servicio desde segundo plano**. Es la pieza de la que depende todo lo demás. La pantalla la pide después de vincular, explicando para qué, y avisa con un cartel mientras falte. |
+| Exención de optimización de batería | Desde Android 12, sin ella Android **no deja volver a iniciar el servicio** si muere con la app en segundo plano (salvo al prender el equipo o tras actualizar la app). Es la pieza de la que depende todo lo demás. Qué cambia durante el reposo está en «La batería y el reposo», abajo. No se pide sola: mientras falte, la pantalla principal muestra un aviso que explica para qué es y un botón «Permitir», que abre el diálogo de Android. **Al instalar hay que tocarlo.** |
 | CPU retenida (wake lock parcial) y wifi en alto rendimiento | Con la pantalla apagada el equipo no se duerme con la conexión abierta. Se sueltan al desvincular. |
-| Monitor de red (una consulta por segundo) | Volvió la red → se reintenta ya. Cambió la red → se reciclan los sockets, que quedaron muertos. |
-| Keepalive de TCP y de MQTT, ping de Socket.IO | Una red que deja de responder sin avisar se nota en alrededor de un minuto como mucho. |
+| Monitor de red (una consulta por segundo, desde Android 6.0) | Volvió la red → se reintenta ya. Cambió la red → se reciclan los sockets, que quedaron muertos. |
+| Keepalive de TCP y de MQTT, ping de Socket.IO | Una red que deja de responder sin avisar se nota en alrededor de un minuto como mucho ([cuánto tarda en cada caso](conexion-y-estado-del-servicio.md#lo-que-el-sistema-no-avisa)). |
 | `BootReceiver` | Arranca al prender el equipo y después de actualizar la app. |
 | Vigía (`JobService` cada 15 min, persistente) | Si el servicio murió y Android no lo reinició (gestores de batería de fabricante), lo levanta; si no puede, notifica. |
 | Notificación con estado y cartel en la pantalla | Si algo impide imprimir (falta un permiso, batería «Restringida», sin internet), alguien del local se entera sin abrir un log. |
 | Spooler durable + confirmación al broker después de guardar | Un ticket no se pierde por un corte ni por un reinicio; lo que llega mientras el equipo está caído se imprime al volver. |
+
+### La batería y el reposo
+
+En Android sin modificar, un servicio en primer plano conserva la red y la CPU
+que tenga retenida durante el reposo (Doze), aunque la app no tenga la exención
+de batería. La documentación oficial de Android solo lo garantiza con la
+exención, y algunos fabricantes son más estrictos. Por eso, ante un «de noche
+deja de imprimir», lo primero que hay que mirar es si el proceso murió y no pudo
+volver, no el reposo: la causa queda en el log (ver
+[«Por qué se cayó»](FISCALBERRY_ANDROID_CONTEXT.md#por-qué-se-cayó)).
+
+Esto sale de leer el código de Android; la prueba en emulador de la CI pone el
+equipo en reposo con la exención ya dada, no sin ella.
 
 ## Permisos
 
@@ -102,7 +130,7 @@ almacenamiento, cámara ni contactos.
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CONNECTED_DEVICE` | El servicio de impresión permanente (Android 9+ / 14+) | Notificación fija |
 | `POST_NOTIFICATIONS` | La notificación del servicio y el aviso «no está imprimiendo» (Android 13+) | Diálogo |
 | `RECEIVE_BOOT_COMPLETED` | Arrancar al prender el equipo; lo necesita también el vigía | No |
-| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Pedir la exención de batería | Diálogo del sistema, tras explicar |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Pedir la exención de batería | Diálogo del sistema, recién al tocar «Permitir» en el aviso de la pantalla |
 | `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN` (`neverForLocation`) | Impresoras Bluetooth (Android 12+) | Diálogo «dispositivos cercanos» |
 | `BLUETOOTH`, `BLUETOOTH_ADMIN` (`maxSdkVersion=30`) | Lo mismo en Android 11 o anterior | No |
 | `BIND_JOB_SERVICE` (en el `<service>` del vigía) | Que solo el sistema pueda ejecutar el vigía | No |
@@ -126,8 +154,11 @@ instante— se rompe sin ella). El paso a paso está en `android-google-play.md`
   `NetworkCapabilities`), el programador de trabajos que usa el vigía y el resto
   de las APIs que se usan existen desde API 23/24; lo posterior (canales de notificación
   en 26, restricción de segundo plano en 28, motivo de salida del proceso en 30,
-  permisos de Bluetooth en 31, de notificaciones en 33, tipo de servicio en 34)
-  va detrás de una guarda por versión.
+  permisos de Bluetooth en 31, de notificaciones en 33) va detrás de una guarda
+  por versión. El tipo del servicio en primer plano (obligatorio desde Android
+  14) no tiene guarda en el código: se declara en el manifest, las versiones
+  que no lo conocen lo ignoran y el build se corta si falta
+  (`p4a_hooks/play_manifest_hook.py`).
 - CI compila y prueba en emuladores de Android 7.0 (API 24), 11 (API 30) y
   16 (API 36).
 
@@ -144,9 +175,20 @@ consumo, y una comanda puede demorar unos segundos más.
 
 `buildozer.ui.android.spec` (Android 5.1+, python-for-android de 2024, Python
 3.11) **no llega al 100% y no puede llegar**: no tiene el código Java de
-arranque, vigía ni avisos, así que después de reiniciar el equipo o de que
-Android mate el servicio no vuelve hasta que alguien abre la app. Recibe las
-mejoras de conexión, que son Python compartido, pero no las de ciclo de vida.
+arranque, vigía ni avisos.
+
+- **Después de reiniciar el equipo** no imprime hasta que alguien abre la app,
+  en cualquier versión de Android.
+- **Si Android mata el servicio**, casi siempre lo reinicia él mismo en Android
+  11 o anterior, o con la exención de batería dada. En Android 12 o más nuevo
+  sin la exención no vuelve hasta que alguien abre la app.
+- **En ningún caso avisa** que dejó de imprimir.
+
+Recibe las mejoras de conexión, que son Python compartido, pero no las de ciclo
+de vida. En Android 5.1 tampoco reacciona a los cambios de red: el monitor usa
+una consulta que existe desde Android 6.0, así que ahí la reconexión depende
+solo de los keepalive y de los reintentos (y el estado publica `red: null`).
+
 Lo recomendado es congelarla (solo arreglos de seguridad) y llevar la flota a la
 variante de Play. Qué hacer con los equipos en Android 5.1 y 6 es una decisión
 de negocio: no hay forma de darles el mismo nivel de servicio.
@@ -161,10 +203,12 @@ de negocio: no hay forma de darles el mismo nivel de servicio.
   hasta que alguien abra la app.
 - **Batería en «Restringida»**: Android descarta el arranque del servicio sin
   dar error. La pantalla lo muestra como problema con un botón a los ajustes.
-- **Cortes mudos**: una red que deja de responder sin cerrar la conexión se
-  detecta en 35 a 60 s (medido en escritorio contra servidores de prueba).
-  Durante ese lapso el estado todavía dice
-  «conectado»; los tickets no se pierden, llegan al reconectar.
+- **Cortes mudos**: una red que deja de responder sin cerrar la conexión tarda
+  en notarse, hasta alrededor de un minuto en el peor caso. Los tiempos están
+  en una sola tabla, en
+  [«Lo que el sistema no avisa»](conexion-y-estado-del-servicio.md#lo-que-el-sistema-no-avisa).
+  Durante ese lapso el estado todavía dice «conectado»; los tickets no se
+  pierden, llegan al reconectar.
 
 ## Lo que sigue (no es deuda de este trabajo, son decisiones)
 

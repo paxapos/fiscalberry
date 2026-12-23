@@ -86,6 +86,10 @@ El bucle de `start()` da una vuelta por segundo y le pregunta al monitor de red
 | Volvió la red | Corta la pausa en curso y reintenta ya. | `adelantar_reintento()` |
 | Cambió la red (otra wifi, de wifi a datos) | Cierra la conexión y arma una nueva: el socket de la red anterior está muerto aunque parezca abierto. | `reconectar()` |
 
+En Android esto funciona desde la versión 6.0: la consulta que usa el monitor
+(`getActiveNetwork`) no existe en Android 5.1. Ahí, igual que en escritorio, no
+hay novedades y la reconexión depende solo de los keepalive y de los reintentos.
+
 "Se quedó sin red" es que Android no informa ninguna red activa
 (`hay_red()` pasa a `False`); queda una línea en el log. Sin cerrar las
 conexiones, el estado decía `conectado` con `red: false` hasta que vencía el
@@ -93,18 +97,24 @@ ping del servidor (se midieron 43 s).
 
 ### Lo que el sistema no avisa
 
-Si la red sigue asociada pero dejó de pasar tráfico (el router perdió la
-salida, un equipo intermedio descarta los paquetes) Android no informa nada.
-Ahí Socket.IO se entera solo:
+Si la red sigue asociada pero dejó de pasar tráfico, Android no informa nada y
+cada conexión se entera sola. Cuánto tarda depende de cómo se cortó:
 
-- Por websocket, con el keepalive de TCP: entre **20 y 25 s** desde el último
-  paquete que llegó (medido descartando todo el tráfico del puerto con
-  `iptables`: 17 s, contra 42 s sin estas opciones).
-- Por *polling*, o si el sistema no acepta las opciones de socket: cuando
-  vence el pedido en curso o el ping del servidor, hasta **45 s** con sus
-  valores por defecto (`pingInterval` 25 s + `pingTimeout` 20 s).
+| Qué pasa | Quién lo nota | Socket.IO | MQTT |
+| -------- | ------------- | --------- | ---- |
+| **Los paquetes se pierden** (el router perdió la salida, un equipo intermedio los descarta) | El sistema: keepalive de TCP y tope de datos sin acuse (`TCP_USER_TIMEOUT`, 20 s) | hasta unos 25 s (medido: 11 a 19 s) | hasta unos 40 s (medido: 11 a 35 s) |
+| **Un equipo intermedio contesta los acuses pero no reenvía** (un proxy colgado) | Solo los latidos de cada protocolo | hasta 45 s (`pingInterval` 25 s + `pingTimeout` 20 s, los fija el servidor) | hasta 60 s (dos keepalive de 30 s) |
 
-Durante ese rato el estado dice `conectado`. Es el peor caso que queda.
+Son segundos desde el corte hasta que el estado deja de decir `conectado`. Para
+una alarma del lado del servidor el número que vale es el peor caso, **60 s**, con
+unos segundos de margen (la prueba automática exige 66). Socket.IO por *polling*,
+o cualquiera de las dos en un sistema que no acepta las opciones de socket, tarda
+en el primer caso lo mismo que en el segundo.
+
+La primera fila se midió en una PC con Linux, seis cortes en distintos momentos,
+descartando con `iptables` todo el tráfico de los dos puertos; en un equipo con
+Android no se midió. La segunda es la que cubre la prueba automática
+(`tests/integracion`, modo `agujero` del proxy).
 
 ## Cuándo se recicla Socket.IO
 
@@ -220,10 +230,10 @@ siguiente") y se borra cuando termina el servicio.
 | `pid` | El proceso que lo escribió. |
 | `fase` | Ver abajo. |
 | `sio_connected` | Socket.IO conectado. |
-| `mqtt_connected` | MQTT conectado y suscripto (`esta_conectado()`). |
+| `mqtt_connected` | MQTT conectado y suscripto (`esta_conectado()`). No dice si la cola está enlazada: si falta, está en `mqtt.ultimo_error`. |
 | `sio` | `conectado`, `desde`, `transporte`, `reconexiones`, `ultimo_error`, `proximo_intento_en`. |
 | `mqtt` | El `estado()` de MQTT: `estado`, `desde`, `ultimo_error`, `proximo_intento_en`, `reconexiones`, `ultimo_mensaje`. `null` si no se pudo leer. |
-| `red` | `true`, `false` o `null` si el sistema no informa. |
+| `red` | `true`, `false` o `null` si el sistema no informa (siempre `null` en escritorio y en Android 5.1). |
 | `printer_problems`, `pending_jobs` | Estado de impresión. |
 | otras | Lo que se registre con `agregar_al_estado(clave, proveedor)`. |
 
@@ -234,7 +244,7 @@ siguiente") y se borra cuando termina el servicio.
 | `iniciando` | Arrancando: todavía no intentó conectar. |
 | `registrando` | Equipo sin vincular, esperando al discover. |
 | `conectando` | Hay un intento de Socket.IO en curso. |
-| `conectado` | Socket.IO conectado. |
+| `conectado` | Socket.IO conectado. No dice nada de MQTT. |
 | `reintentando` | En la pausa entre dos intentos de conexión, o con los servicios detenidos esperando para volver a arrancar; `sio.proximo_intento_en` dice cuántos segundos faltan. |
 
 En `sio`:
@@ -275,7 +285,10 @@ resto de la pantalla no la conoce:
 | Detener y reiniciar | sí (`stop_for_gui()`; espera al ticket en vuelo) | no hacen nada: el servicio maneja su propia vida |
 
 En Android la pantalla nunca arma un `ServiceController`, un `FiscalberrySio`
-ni un cliente MQTT, y no carga esas librerías.
+ni un cliente MQTT: del camino de impresión no carga nada. Lo único que abre es
+la conexión de Socket.IO de la vinculación, mientras el equipo no está vinculado
+(ver "La pantalla de vinculación"); esa librería se carga recién ahí, en otro
+hilo.
 
 ### El sondeo
 
@@ -294,15 +307,26 @@ ni un cliente MQTT, y no carga esas librerías.
 
 ### Qué se ve
 
+Vale la primera fila que se cumple, de arriba hacia abajo:
+
 | Situación | Color | Mensaje |
 | --------- | ----- | ------- |
-| Socket.IO conectado y `mqtt.estado == "conectado"` | verde | Listo para imprimir |
+| Una impresora con problemas | rojo | No está imprimiendo, con cuál y qué hacer. |
+| Socket.IO conectado, `mqtt.estado == "conectado"` y sin `mqtt.ultimo_error` | verde | Listo para imprimir |
+| `mqtt.estado == "conectado"` con `mqtt.ultimo_error` (la cola sin enlazar) | ámbar | Conectando la impresión… Todavía no llegan comandas. Se sigue intentando solo. |
+| `red` es `false` | rojo | Sin internet |
 | Socket.IO conectado, MQTT no | ámbar | Conectando la impresión… (y "Nuevo intento en N s." si MQTT está esperando) |
 | MQTT conectado, Socket.IO no | ámbar | Reconectando con el servidor… Las comandas se siguen imprimiendo. |
-| Nada conectado, todavía no falló ningún intento | ámbar | Iniciando… / Registrando el equipo… / Conectando… |
 | Nada conectado y ya falló un intento | rojo | Sin conexión con el servidor (y en cuánto reintenta) |
-| `red` es `false` | rojo | Sin internet |
-| Una impresora con problemas | rojo | No está imprimiendo, con cuál y qué hacer. Tapa todo lo demás. |
+| Nada conectado, todavía no falló ningún intento | ámbar | Iniciando… / Registrando el equipo… / Conectando… |
+
+La tercera fila, cuando no se va sola, suele ser el puerto AMQP (5672, o 5671
+con TLS) bloqueado en la red del local: ver
+[Binding AMQP legacy](rabbitmq_error_handling.md#binding-amqp-legacy).
+
+La notificación fija de Android sigue otra regla: dice "Listo para imprimir"
+con solo MQTT recibiendo, aunque Socket.IO esté caído (ver
+[La notificación fija](FISCALBERRY_ANDROID_CONTEXT.md#la-notificación-fija)).
 
 Debajo van las dos conexiones por separado ("Servidor" y "Cola de impresión"),
 cada una con su estado o con los segundos que faltan para el próximo intento.
@@ -469,11 +493,12 @@ pisando a otro con el mismo id.
 
 Dos límites que estas pruebas dejan a la vista y que no son fallas:
 
-- **Un corte mudo tarda hasta un minuto en notarse.** Socket.IO lo descubre
-  cuando vence el ping del servidor (25 s + 20 s, lo fija el servidor) y MQTT
-  a los dos keepalive (30 s + 30 s). Mientras tanto el estado dice
-  "conectado". En Android el aviso del sistema de que cambió o se cayó la red
-  llega antes; este es el caso en que el sistema no avisa nada.
+- **Un corte mudo tarda hasta un minuto en notarse.** Mientras tanto el estado
+  dice "conectado". El modo `agujero` del proxy deja abierto el socket del
+  equipo y el sistema sigue contestando los acuses, así que esta prueba cubre
+  el peor de los dos casos de "Lo que el sistema no avisa", no el de los
+  paquetes que se pierden. En Android el aviso del sistema de que cambió o se
+  cayó la red llega antes; este es el caso en que el sistema no avisa nada.
 - **El trabajo que estaba en la impresora cuando mataron al proceso puede salir
   dos veces.** Los bytes ya habían salido, pero no quedó anotado que terminó:
   al volver se lo reimprime, porque entre un ticket repetido y uno perdido se
