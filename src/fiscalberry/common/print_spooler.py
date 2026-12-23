@@ -124,13 +124,14 @@ class _AvisoEspaciado:
 class _Espera:
     """Un grupo de trabajos de un carril que viene fallando. Se borra al primer éxito."""
 
-    __slots__ = ("fallos", "libre_en", "rowid_fallido", "aviso")
+    __slots__ = ("fallos", "libre_en", "rowid_fallido", "aviso", "deuda")
 
     def __init__(self):
         self.fallos = 0            # seguidos, de cualquier trabajo del grupo
         self.libre_en = 0.0        # time.monotonic() desde el que se vuelve a probar
         self.rowid_fallido = 0     # el último trabajo que falló
         self.aviso = _AvisoEspaciado()
+        self.deuda = 0.0           # segundos de intentos fallidos todavía sin contar
 
 
 class _Carril:
@@ -234,11 +235,14 @@ class DurablePrintSpooler:
             anula y sale todo lo que había quedado.
         max_attempts: fallos tras los que un trabajo pasa a 'failed' (dead-letter).
             Cuentan los propios y, con la impresora caída, los de cualquier trabajo
-            de su carril mientras él esperaba (ver _registrar_fallo). Default alto
-            (1000) a propósito: con el tope de 30s son ~8 horas, así una impresora
-            caída un turno entero NO pierde el ticket. Además, los 'failed' se
-            re-encolan al reiniciar el proceso (ver _recover_on_start), así que un
-            "apagar y prender" siempre recupera todo lo pendiente.
+            de su carril mientras él esperaba; y lo que tarda cada intento en
+            rendirse cuenta como espera (ver _registrar_fallo). El plazo es
+            entonces max_attempts × max_delay de impresora caída, tarde lo que
+            tarde cada intento. Default alto (1000) a propósito: con el tope de
+            30s son ~8 horas, así una impresora caída un turno entero NO pierde
+            el ticket. Además, los 'failed' se re-encolan al reiniciar el proceso
+            (ver _recover_on_start), así que un "apagar y prender" siempre
+            recupera todo lo pendiente.
         idle_wait: cada cuánto se asoma el despachador sin que nadie lo despierte.
         en_vuelo_max: segundos tras los que un envío que no vuelve se da por
             colgado (ver _soltar_colgados).
@@ -815,6 +819,11 @@ class DurablePrintSpooler:
         se da por perdido ('failed') tras el mismo tiempo de impresora caída que
         cuando reintentaba por su cuenta, sin haber tocado la impresora.
 
+        Para que ese tiempo no dependa del driver, lo que tardó el intento en
+        rendirse (el timeout de una impresora apagada) cuenta como espera: cada
+        max_delay acumulado vale por un intento más. Sin eso, con intentos de
+        10 s los tickets se daban por perdidos unas 3 horas más tarde.
+
         Un trabajo que ya había fallado y vuelve a fallar justo después de que
         la impresora imprimió otro queda APARTADO: el problema es suyo. Sin eso,
         dos trabajos así hacían pasar por caída a una impresora sana tras cada
@@ -840,6 +849,13 @@ class DurablePrintSpooler:
                 carril.recien_impreso = False
             espera, segundos = self._frenar(carril, vuelo)
             caida = espera.fallos > 1
+            cuenta = 1
+            # De un envío colgado no: mientras tanto el carril siguió con otros.
+            if vuelo not in carril.colgados and self._max_delay > 0:
+                espera.deuda += time.monotonic() - vuelo.desde
+                de_mas = int(espera.deuda // self._max_delay)
+                espera.deuda -= de_mas * self._max_delay
+                cuenta += de_mas
             alcance, params = "rowid=?", (rowid,)
             if caida and aparte:
                 alcance = "job_id IN (%s)" % ",".join("?" * len(carril.apartados))
@@ -854,8 +870,8 @@ class DurablePrintSpooler:
                 "SELECT job_id, payload FROM jobs WHERE attempts=0 AND rowid<>? AND " + alcance,
                 (rowid,) + params).fetchall()
             self._conn.execute(
-                "UPDATE jobs SET attempts=attempts+1, last_error=?, updated_at=? WHERE " + alcance,
-                (error, time.time()) + params)
+                "UPDATE jobs SET attempts=attempts+?, last_error=?, updated_at=? WHERE " + alcance,
+                (cuenta, error, time.time()) + params)
             vencidos = self._conn.execute(
                 "SELECT rowid, job_id, payload, attempts FROM jobs WHERE attempts>=? AND "
                 + alcance, (self._max_attempts,) + params).fetchall()
@@ -898,7 +914,7 @@ class DurablePrintSpooler:
         for otro_id, payload in nuevos:
             if otro_id not in perdidos:
                 self._notify(self._on_failure, "on_failure", otro_id,
-                             self._leer_ticket(payload), exc, 1, False)
+                             self._leer_ticket(payload), exc, cuenta, False)
         for otro_rowid, otro_id, payload, otros_intentos in vencidos:
             if otro_rowid != rowid:
                 logger.error("Spooler: job %s FALLÓ tras %d intentos (dead-letter): %s",

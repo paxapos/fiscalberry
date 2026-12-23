@@ -238,3 +238,54 @@ def test_una_impresora_que_se_vuelve_a_caer_no_recibe_una_rafaga(db_path):
         assert sp.pending_count() == 19
     finally:
         sp.stop()
+
+
+# ------------------------------------------------------ cuándo se da por perdido
+
+def test_el_plazo_para_darlo_por_perdido_no_depende_de_cuanto_tarda_cada_intento(db_path):
+    """El plazo es max_attempts × max_delay de impresora caída. Un intento que
+    tarda en rendirse (el timeout de una impresora apagada) es tiempo de
+    impresora caída igual que la espera: antes no se contaba, y con intentos de
+    10 s los tickets se daban por perdidos unas 3 horas más tarde."""
+    intentos = []
+
+    def print_fn(ticket):
+        intentos.append(ticket["n"])
+        time.sleep(0.1)
+        raise OSError("timed out")
+
+    finales = []
+    sp = DurablePrintSpooler(print_fn, db_path=db_path, base_delay=0.1, max_delay=0.1,
+                             max_attempts=12,
+                             on_failure=lambda *a: a[4] and finales.append(a[0]))
+    try:
+        t0 = time.monotonic()
+        _encolar(sp, ["a", "b", "c"])
+
+        assert _wait_until(lambda: sp.failed_count() == 3, timeout=5.0)
+        # Cada vuelta dura 0,2 s (0,1 de intento y 0,1 de espera) y vale por
+        # dos: 6 intentos reales y ~1,2 s, no 12 intentos y ~2,4 s.
+        assert len(intentos) <= 8, intentos
+        assert time.monotonic() - t0 < 1.9
+        assert sorted(finales) == ["a", "b", "c"]
+    finally:
+        sp.stop()
+
+
+def test_un_intento_que_tarda_poco_no_adelanta_el_plazo(db_path):
+    """Con fallas instantáneas (conexión rechazada) cada intento vale por uno."""
+    intentos = []
+
+    def print_fn(ticket):
+        intentos.append(ticket["n"])
+        raise OSError("connection refused")
+
+    sp = DurablePrintSpooler(print_fn, db_path=db_path, base_delay=0.01, max_delay=0.2,
+                             max_attempts=6)
+    try:
+        _encolar(sp, ["a"])
+
+        assert _wait_until(lambda: sp.failed_count() == 1, timeout=5.0)
+        assert len(intentos) == 6
+    finally:
+        sp.stop()

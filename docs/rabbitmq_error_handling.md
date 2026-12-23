@@ -18,6 +18,10 @@
 >   tickets que esperan. Cuando la impresora vuelve, sale todo sin más espera.
 >   Las esperas usan el reloj monotónico: un cambio de hora del equipo no las
 >   altera. Reemplaza al circuit breaker por impresora, que ya no existe.
+>   Un ticket se da por perdido (`failed`) tras `max_attempts × max_delay` de
+>   impresora caída (1000 × 30 s ≈ 8,3 h), tarde lo que tarde cada intento en
+>   rendirse: ese tiempo cuenta como espera. Los `failed` vuelven a la cola al
+>   reiniciar o con "imprimir pendientes".
 > - **Tickets que fallan por lo suyo: se apartan** (`common/print_spooler.py`,
 >   `_registrar_fallo`). Un ticket que ya había fallado y vuelve a fallar justo
 >   después de que la impresora imprimió otro tiene un problema propio (un
