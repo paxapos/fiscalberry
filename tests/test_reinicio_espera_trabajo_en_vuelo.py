@@ -60,11 +60,8 @@ def servicio(tmp_path, monkeypatch):
     assert en_vuelo.wait(timeout=2.0)
 
     ctrl = object.__new__(sc_mod.ServiceController)   # sin __init__: no toca el config
-    ctrl._stop_event = threading.Event()
-    ctrl.updater = None
+    ctrl._estado_inicial()
     ctrl.sio = SioFalso()
-    ctrl.socketio_thread = None
-    ctrl.discover_thread = None
     monkeypatch.setattr(sc_mod, "clear_status", lambda: None)
 
     ctrl.soltar, ctrl.db_path = soltar, db_path

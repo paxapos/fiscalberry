@@ -13,6 +13,8 @@ directorio de config, que ambos procesos comparten (misma app, mismo UID).
 
 El estado se considera VENCIDO si nadie lo actualizó hace más de
 STATUS_MAX_AGE_SECONDS: un archivo viejo significa servicio caído, no conectado.
+
+Qué trae el archivo está en docs/conexion-y-estado-del-servicio.md.
 """
 
 import json
@@ -28,6 +30,9 @@ STATUS_FILE_NAME = "service_status.json"
 # Ventana de gracia: el servicio escribe cada ~5s, así que 20s tolera un par de
 # ciclos perdidos (GC, Doze) sin reportar "caído" en falso.
 STATUS_MAX_AGE_SECONDS = 20
+# Cuánto puede estar "en el futuro" la marca de tiempo sin darla por inválida:
+# alcanza para un ajuste fino del reloj entre que se escribe y se lee.
+STATUS_FUTURE_TOLERANCE_SECONDS = 2
 
 
 def _status_file_path():
@@ -42,14 +47,14 @@ def write_status(sio_connected, mqtt_connected, extra=None):
     Publica el estado actual. Nunca lanza: es telemetría, no puede tumbar el
     servicio de impresión.
     """
-    payload = {
+    # Lo básico va al final: nada de lo que se agregue puede pisarlo.
+    payload = dict(extra or {})
+    payload.update({
         "ts": time.time(),
         "pid": os.getpid(),
         "sio_connected": bool(sio_connected),
         "mqtt_connected": bool(mqtt_connected),
-    }
-    if extra:
-        payload.update(extra)
+    })
 
     try:
         path = _status_file_path()
@@ -87,7 +92,16 @@ def read_status(max_age_seconds=STATUS_MAX_AGE_SECONDS):
     ts = payload.get("ts")
     if not isinstance(ts, (int, float)):
         return None
-    if max_age_seconds is not None and (time.time() - ts) > max_age_seconds:
+    if max_age_seconds is None:
+        return payload
+    edad = time.time() - ts
+    if edad > max_age_seconds:
+        return None
+    # Una marca del futuro significa que el reloj se atrasó después de
+    # escribirla: no se puede saber qué tan vieja es. Con el servicio vivo se
+    # corrige sola en la próxima escritura; con el servicio muerto, darla por
+    # buena mostraría "conectado" hasta que el reloj la alcance.
+    if edad < -STATUS_FUTURE_TOLERANCE_SECONDS:
         return None
     return payload
 

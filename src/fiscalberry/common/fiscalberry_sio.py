@@ -1,35 +1,40 @@
-import threading
-import socketio
 import queue
-import os
+import threading
 import time
-from fiscalberry.common.ComandosHandler import ComandosHandler, TraductorException
-from fiscalberry.common.fiscalberry_logger import getLogger
+
+from fiscalberry.common.ComandosHandler import ComandosHandler
 from fiscalberry.common.Configberry import Configberry
+from fiscalberry.common.conexion_sio import ConexionSio, ESPERA_DE_CIERRE
+from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.rabbitmq.process_handler import RabbitMQProcessHandler
-from fiscalberry.version import VERSION
 
-
-environment = os.getenv('ENVIRONMENT', 'production')
-sioLogger = True if environment == 'development' else False
 logger = getLogger("SocketIO")
 
-# Cuánto esperar a que el servidor confirme el namespace después del handshake.
-#
-# python-socketio usa 1 segundo por defecto. Con la latencia de un local (wifi
-# mala, antivirus que inspecciona HTTPS) la confirmación de /paxaprinter llega
-# después, y connect() aborta con "One or more namespaces failed to connect:"
-# sin nombrar ningún namespace (no hubo rechazo, solo se venció el plazo). Se
-# reintentaba cada 5s con el mismo segundo de margen, así que el equipo no
-# conectaba nunca y el comercio quedaba sin imprimir.
-NAMESPACE_CONNECT_TIMEOUT = 15
+# Tope para esperar a una configuración de MQTT en curso antes de detenerlo
+# (`configurar` promete volver en unos 6 segundos).
+ESPERA_DE_CONFIGURACION_MQTT = 8
 
 
 class FiscalberrySio:
+    """
+    El canal de Socket.IO del servicio de impresión: por acá llegan los
+    comandos de gestión y `start_rabbit`, que trae la configuración del broker
+    MQTT.
+
+    Cada `start()` hace UN intento de conexión y su hilo termina cuando esa
+    conexión se cae. Reintentar es trabajo de quien lo llama (ServiceController),
+    que es el único que sabe de esperas, de red y de cuándo parar.
+    """
+
     _instance = None
     _lock = threading.Lock()
-    
-    rabbitmq_thread = None
+
+    # Del proceso y no de la instancia: el servicio de Android rearma el
+    # controlador (y con él esta clase) sin reiniciar el proceso, y ni la cuenta
+    # de reconexiones ni el hilo de una conexión que todavía se está cerrando
+    # pueden perderse en el camino.
+    _hilo = None
+    _conexiones_logradas = 0
 
     def __new__(cls, *a, **k):
         with cls._lock:
@@ -37,125 +42,201 @@ class FiscalberrySio:
                 cls._instance = super().__new__(cls)
                 cls._instance._initialized = False
             return cls._instance
-    
+
     @classmethod
     def reset_singleton(cls):
         """
-        Resetea el estado del singleton para permitir reinicialización.
-        CRÍTICO para Android cuando la app se cierra y reabre.
+        La próxima construcción arma una instancia nueva. La anterior no se
+        toca: si le queda una conexión cerrándose, termina sola.
         """
         with cls._lock:
-            if cls._instance:
-                # Limpiar stop_event si existe
-                if hasattr(cls._instance, 'stop_event'):
-                    cls._instance.stop_event.clear()
-                # Marcar como no inicializado
-                cls._instance._initialized = False
-                # Limpiar referencias a threads muertos
-                if hasattr(cls._instance, 'thread'):
-                    cls._instance.thread = None
-                if hasattr(cls._instance, 'rabbitmq_thread'):
-                    cls._instance.rabbitmq_thread = None
-                # Resetear también RabbitMQ handler
-                try:
-                    from fiscalberry.common.rabbitmq.process_handler import RabbitMQProcessHandler
-                    RabbitMQProcessHandler.reset_singleton()
-                except Exception:
-                    pass
+            cls._instance = None
+        RabbitMQProcessHandler.reset_singleton()
 
-    def __init__(self, server_url: str, uuid: str, namespaces='/paxaprinter', on_message=None):
+    def __init__(self, server_url: str, uuid: str, namespaces='/paxaprinter'):
         if self._initialized:
-            logger.debug("FiscalberrySio ya inicializado, saltando...")
             return
-            
+
         logger.info(f"FiscalberrySio: {server_url} ns={namespaces}")
-        
+
         self.server_url = server_url
         self.uuid = uuid
         self.namespaces = namespaces
-        self.on_message = on_message
-        
+        self.config = Configberry()
+        self.message_queue = queue.Queue()
+        self.rabbit_handler = RabbitMQProcessHandler()
+
+        self._detenido = threading.Event()
+        self._conexion = None
+
+        self._estado_lock = threading.Lock()
+        self._desde = None
+        self._ultimo_error = None
+        self._ultima_duracion = 0.0
+        self._conecto_en = None
+        self._caida_desde = None
+        self._con_start_rabbit = None
+
+        # start_rabbit: se aplican de a uno y, si llegan varios juntos, el que
+        # espera es siempre el más nuevo.
+        self._rabbit_lock = threading.Lock()
+        self._config_pendiente = None
+        self._hilo_rabbit = None
+
+        self._initialized = True
+
+    # --- conexión -------------------------------------------------------------
+
+    def start(self) -> threading.Thread:
+        """
+        Lanza un intento de conexión y devuelve su hilo. Si todavía hay una
+        conexión en curso (o terminando de cerrarse) devuelve ese hilo: nunca
+        hay dos conexiones del mismo equipo a la vez.
+        """
+        with FiscalberrySio._lock:
+            hilo = FiscalberrySio._hilo
+            if hilo is not None and hilo.is_alive():
+                return hilo
+            self._detenido.clear()
+            conexion = ConexionSio(
+                self.server_url, self.uuid, self.namespaces,
+                registrar=self._registrar_eventos,
+                al_conectar=self._al_conectar,
+            )
+            self._conexion = conexion
+            hilo = threading.Thread(target=self._run, args=(conexion,),
+                                    daemon=True, name="socketio")
+            FiscalberrySio._hilo = hilo
+            hilo.start()
+            return hilo
+
+    def _run(self, conexion):
         try:
-            self.sio = self._create_client()
+            conexion.correr()
+        finally:
+            self._al_terminar(conexion)
 
-            self.stop_event = threading.Event()
-            self.thread = None
-            self.config = Configberry()
-            self.message_queue = queue.Queue()
-            # Serializa/coalesce los start_rabbit: evita que dos eventos concurrentes
-            # lancen dos configure_and_restart compitiendo por el _thread del handler.
-            self._start_rabbit_lock = threading.Lock()
+    def _al_conectar(self):
+        ahora = time.monotonic()
+        with self._estado_lock:
+            caida_desde, self._caida_desde = self._caida_desde, None
+            self._desde = time.time()
+            self._conecto_en = ahora
+            self._ultimo_error = None
+            with FiscalberrySio._lock:
+                FiscalberrySio._conexiones_logradas += 1
+        if caida_desde is not None:
+            logger.info(f"Socket.IO volvió después de {ahora - caida_desde:.0f} s sin conexión")
 
-            self.rabbit_handler = RabbitMQProcessHandler()
+    def _al_terminar(self, conexion):
+        estuvo_conectada = conexion.duracion > 0
+        with self._estado_lock:
+            self._ultima_duracion = conexion.duracion
+            if conexion.error is not None:
+                self._ultimo_error = conexion.error
+            if estuvo_conectada:
+                self._desde = time.time()
+                self._caida_desde = time.monotonic()
+        if conexion.error is None:
+            logger.info("Socket.IO: conexión cerrada")
+        elif estuvo_conectada:
+            logger.warning(
+                f"Socket.IO desconectado tras {conexion.duracion:.0f} s: {conexion.error}")
+        else:
+            logger.warning(f"Socket.IO: no se pudo conectar: {conexion.error}")
 
-            self._initialized = True
+    def reconectar(self, motivo):
+        """
+        Cierra la conexión actual para que el próximo intento arme una nueva.
+        Vuelve enseguida; si no hay conexión en curso no hace nada.
+        """
+        conexion = self._conexion
+        hilo = FiscalberrySio._hilo
+        if conexion is None or conexion.cerrada or hilo is None or not hilo.is_alive():
+            return
+        logger.warning(f"Socket.IO: se recicla la conexión ({motivo})")
+        conexion.cerrar(motivo)
 
+    def stop(self, timeout=ESPERA_DE_CIERRE + 2):
+        """Cierra la conexión y detiene MQTT. Vuelve en un tiempo acotado."""
+        self._detenido.set()
+        conexion = self._conexion
+        if conexion is not None:
+            conexion.cerrar("se detiene el servicio")
+
+        # Primero termina la configuración de MQTT que estuviera en curso: si
+        # MQTT se detuviera antes, esa configuración lo volvería a levantar.
+        self._esperar_configuracion_mqtt()
+        try:
+            self.rabbit_handler.stop()
         except Exception as e:
-            logger.error(f"Error durante inicialización de FiscalberrySio: {e}", exc_info=True)
-            raise
+            logger.error(f"Error al detener MQTT: {e}")
 
-    def _create_client(self):
+        hilo = FiscalberrySio._hilo
+        if hilo is not None and hilo.is_alive() and hilo is not threading.current_thread():
+            hilo.join(timeout)
+            if hilo.is_alive():
+                logger.warning(
+                    f"Socket.IO: la conexión no terminó de cerrarse en {timeout}s; "
+                    "sigue cerrándose en segundo plano")
+
+    # --- estado -----------------------------------------------------------------
+
+    def estado(self):
         """
-        Crea un socketio.Client NUEVO con sus eventos registrados.
-
-        Nunca reusar un Client viejo entre ciclos de conexión: tras una
-        suspensión (Doze en Android) el socket puede quedar half-open y el
-        Client mantiene connected=True para siempre; cualquier connect()
-        posterior lanza "Already connected" y no reconecta jamás.
+        `conectado`; `desde`: cuándo conectó o se cayó por última vez (epoch,
+        None si nunca conectó); `transporte`: 'websocket' o 'polling' (None sin
+        conexión); `reconexiones`: conexiones logradas en este proceso después
+        de la primera; `ultimo_error`: por qué falló o se cayó la última vez
+        (None una vez que vuelve a conectar).
         """
-        # Verificación TLS configurable (backends con CA privada).
-        # engineio/socketio aceptan ssl_verify como bool; si hay ca_bundle (str) la
-        # verificación de polling usa el sistema, así que en ese caso dejamos True.
-        _verify = Configberry().get_ssl_verify()
-        ssl_verify = _verify if isinstance(_verify, bool) else True
-        if ssl_verify is False:
-            logger.warning("SocketIO: verificación TLS DESACTIVADA (verify_ssl=false)")
-            try:
-                import urllib3
-                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            except Exception:
-                pass
+        with self._estado_lock:
+            conexion = self._conexion
+            conectado = bool(conexion is not None and conexion.conectada)
+            return {
+                "conectado": conectado,
+                "desde": self._desde,
+                "transporte": conexion.transporte if conectado else None,
+                "reconexiones": max(0, FiscalberrySio._conexiones_logradas - 1),
+                "ultimo_error": self._ultimo_error,
+            }
 
-        client = socketio.Client(
-            reconnection=True,
-            reconnection_attempts=0,
-            reconnection_delay=1,  # Reducido para reconexión más rápida
-            reconnection_delay_max=10,  # Reducido para reconexión más rápida
-            logger=sioLogger,
-            engineio_logger=False,
-            ssl_verify=ssl_verify,
-        )
-        self._register_events(client)
-        logger.debug("Cliente SocketIO creado exitosamente")
-        return client
+    def duracion_de_la_ultima_conexion(self):
+        """Segundos que estuvo conectado el último intento (0 si no conectó)."""
+        with self._estado_lock:
+            return self._ultima_duracion
 
-    def _register_events(self, client):
-        ns = self.namespaces
-        logger.debug(f"Registrando eventos SocketIO para namespace: {ns}")
+    def segundos_esperando_start_rabbit(self):
+        """
+        Cuánto lleva conectado sin que el servidor mande `start_rabbit` por
+        esta conexión. None si no está conectado o si ya lo mandó.
+        """
+        with self._estado_lock:
+            conexion = self._conexion
+            if conexion is None or not conexion.conectada or self._conecto_en is None:
+                return None
+            if self._con_start_rabbit is conexion:
+                return None
+            return time.monotonic() - self._conecto_en
 
-        @client.event(namespace=ns)
-        def connect():
-            logger.debug(f"SocketIO conectado (SID: {client.sid})")
+    # --- eventos ----------------------------------------------------------------
 
-        @client.event(namespace=ns)
-        def connect_error(err):
-            logger.error(f"SocketIO error de conexión: {err}")
+    def _registrar_eventos(self, cliente, conexion):
+        ns = conexion.namespace
 
-        @client.event(namespace=ns)
-        def disconnect():
-            logger.warning("SocketIO desconectado")
-
-        @client.event(namespace=ns)
+        @cliente.event(namespace=ns)
         def error(err):
             logger.error(f"SocketIO error: {err}")
 
-        @client.event(namespace=ns)
+        @cliente.event(namespace=ns)
         def start_sio():
             logger.info("Recibido evento start_sio")
 
-        @client.event(namespace=ns)
+        @cliente.event(namespace=ns)
         def adopt(data):
-            """Eliminar de configberry la info de la seccion paxaprinter"""
+            """El servidor desvinculó el equipo: se olvida la vinculación."""
+            if self._ya_no_se_atiende(conexion):
+                return
             logger.info("Evento adopt recibido")
             try:
                 self.rabbit_handler.stop()
@@ -163,211 +244,84 @@ class FiscalberrySio:
                 logger.debug("Adopt: RabbitMQ detenido, config limpiada")
             except Exception as e:
                 logger.error(f"Error en adopt: {e}")
-            
 
-        @client.event(namespace=ns)
-        def message(data):
-            logger.debug(f"Mensaje SocketIO recibido")
-            if self.on_message:
-                try:
-                    self.on_message(data)
-                except Exception as e:
-                    logger.error(f"Error en on_message: {e}")
-
-        @client.event(namespace=ns)
+        @cliente.event(namespace=ns)
         def command(cfg: dict):
             logger.debug("Comando SocketIO recibido")
-            
-            # Procesamiento optimizado de comandos con manejo async
             try:
-                # Crear un handler de comandos para procesar
                 handler = ComandosHandler()
-                
-                # Procesar comando de forma no bloqueante
+
                 def process_command():
                     try:
                         start_time = time.time()
                         result = handler.send_command(cfg)
                         processing_time = time.time() - start_time
-                        
-                        # Log optimizado para comandos lentos
+
                         if processing_time > 1.0:
                             logger.warning(f"Comando lento procesado en {processing_time:.2f}s")
                         else:
                             logger.debug(f"Comando procesado en {processing_time:.2f}s")
-                            
-                        # Enviar respuesta de vuelta si es necesario
+
                         if result and "err" in result:
                             logger.error(f"Error procesando comando: {result['err']}")
                         else:
                             logger.debug("Comando procesado exitosamente")
-                            
+
                     except Exception as e:
                         logger.error(f"Error procesando comando: {e}", exc_info=True)
-                
-                # Ejecutar en hilo separado para no bloquear SocketIO
+
+                # En hilo aparte para no bloquear SocketIO
                 threading.Thread(target=process_command, daemon=True).start()
-                
+
             except Exception as e:
                 logger.error(f"Error en manejo de comando SocketIO: {e}", exc_info=True)
 
-        @client.event(namespace=ns)
+        @cliente.event(namespace=ns)
         def start_rabbit(cfg: dict):
-            logger.debug("Evento start_rabbit recibido")
-            # El backend reenvía start_rabbit en CADA (re)conexión de Socket.IO con las mismas
-            # credenciales del broker. Si ya hay una reconfiguración en vuelo, no lanzamos otra:
-            # la que corre ya deja el consumer conectado, y dos configure_and_restart a la vez
-            # compiten por el _thread del handler (singleton) sin lock. Si las credenciales
-            # llegaran a rotar, el próximo start_rabbit (sin reconfig en curso) las aplica.
-            with self._start_rabbit_lock:
-                if self.rabbitmq_thread and self.rabbitmq_thread.is_alive():
-                    logger.debug("start_rabbit ignorado: reconfiguración de RabbitMQ ya en curso")
-                    return
-                try:
-                    # En un hilo aparte y SIN join(): configure_and_restart hace stop()+start()
-                    # del consumer (puede tardar varios segundos). Bloquear acá congelaría el
-                    # loop de eventos de Socket.IO (no se procesarían command/disconnect/etc.).
-                    self.rabbitmq_thread = threading.Thread(
-                        target=self.rabbit_handler.configure_and_restart,
-                        args=(cfg, self.message_queue),
-                        daemon=True
-                    )
-                    self.rabbitmq_thread.start()
-                    logger.info("RabbitMQ (re)configurándose en segundo plano")
-                except Exception as e:
-                    logger.error(f"Error iniciando RabbitMQ: {e}")
-            
-    def isRabbitMQRunning(self):
-        """
-        Estado real del consumer MQTT.
+            self._al_start_rabbit(conexion, cfg)
 
-        OJO: NO usar self.rabbitmq_thread, que corre configure_and_restart y muere
-        enseguida tras lanzar el consumer real (vive en RabbitMQProcessHandler._thread).
-        Delegamos en el handler, que reporta hilo vivo + conexión MQTT efectiva.
-        """
-        try:
-            return self.rabbit_handler.is_running()
-        except Exception:
-            return False
-    
-    def isSioRunning(self):
-        """
-        Verifica si el hilo de SIO está en ejecución.
-        """
-        if self.thread and self.thread.is_alive():
-            return True
-        else:
-            return False
-        # Si no hay hilo, significa que SIO no está corriendo
+    def _ya_no_se_atiende(self, conexion):
+        # Un evento puede venir en camino por una conexión que ya se cerró (la
+        # librería atiende cada mensaje en su propio hilo). Atenderlo levantaría
+        # o bajaría MQTT con el servicio detenido o por cuenta de una conexión
+        # que ya no es la vigente.
+        return conexion.cerrada or self._detenido.is_set()
 
-    def isSioConnected(self):
-        """
-        Lo que el cliente CREE sobre su conexión (puede mentir: tras Doze el
-        socket queda half-open y este flag sigue en True — es justamente la
-        señal que usa el watchdog anti-zombie).
-        """
-        try:
-            return bool(self.sio and self.sio.connected)
-        except Exception:
-            return False
-
-    @staticmethod
-    def _shutdown_client(client):
-        """
-        Cierra un Client de forma DEFINITIVA.
-
-        OJO: disconnect() NO alcanza. Con reconnection_attempts=0 (infinito),
-        al caerse la conexión el Client arranca su propio _reconnect_task y
-        wait() queda bloqueado joineándolo; disconnect() es un no-op fuera del
-        estado 'connected', así que el hilo nunca sale y el cliente sigue
-        reintentando de por vida. shutdown() sí aborta ese task (además de
-        desconectar si está conectado).
-        """
-        if client is None:
+    def _al_start_rabbit(self, conexion, cfg):
+        if self._ya_no_se_atiende(conexion):
+            logger.debug("start_rabbit ignorado: llegó por una conexión que ya se cerró")
             return
-        try:
-            client.shutdown()
-        except Exception as e:
-            logger.error(f"Error cerrando cliente SocketIO: {e}")
-
-    def _run(self):
-        # Cliente NUEVO en cada ciclo de conexión (mismo patrón que el consumer
-        # MQTT, que recrea el objeto en cada reintento). Si el ciclo anterior
-        # dejó un Client con estado stale ("Already connected" sobre un socket
-        # muerto tras Doze), acá se descarta y se parte de cero.
-        self._shutdown_client(self.sio)
-
-        # En una variable LOCAL: self.sio puede ser reemplazado por otro ciclo
-        # mientras este corre. Sin esto, el finally de un hilo viejo cerraría
-        # la conexión sana del hilo nuevo.
-        client = self._create_client()
-        self.sio = client
-
-        try:
-            # Si stop() llegó mientras recreábamos el cliente, no reconectar.
-            if self.stop_event.is_set():
-                logger.debug("SIO run: stop solicitado, no se conecta")
+        with self._estado_lock:
+            self._con_start_rabbit = conexion
+        logger.info("Configuración del broker recibida (start_rabbit)")
+        with self._rabbit_lock:
+            self._config_pendiente = cfg
+            if self._hilo_rabbit is not None:
                 return
+            # En un hilo aparte: configurar MQTT puede tardar varios segundos y
+            # el hilo del evento tiene que quedar libre.
+            self._hilo_rabbit = threading.Thread(
+                target=self._configurar_mqtt, daemon=True, name="mqtt-config")
+            self._hilo_rabbit.start()
 
-            logger.debug(f"SIO run: {self.server_url}")
-            client.connect(
-                self.server_url,
-                namespaces=self.namespaces,
-                headers={'x-uuid': self.uuid, 'x-version': VERSION},
-                wait_timeout=NAMESPACE_CONNECT_TIMEOUT,
-            )
-            client.wait()
-        except Exception as e:
-            logger.error(f"SIO Error al conectar: {e}")
-        finally:
-            # Cerrar SOLO el cliente de este ciclo, nunca self.sio.
-            self._shutdown_client(client)
+    def _configurar_mqtt(self):
+        while True:
+            with self._rabbit_lock:
+                cfg, self._config_pendiente = self._config_pendiente, None
+                if cfg is None or self._detenido.is_set():
+                    self._hilo_rabbit = None
+                    return
+            try:
+                self.rabbit_handler.configurar(cfg, self.message_queue)
+            except Exception as e:
+                logger.error(f"Error configurando MQTT: {e}", exc_info=True)
 
-    def force_reconnect(self):
-        """
-        Cierra el cliente actual para que el hilo de _run termine y el loop de
-        reconexión del ServiceController recree la conexión desde cero (con un
-        Client nuevo). Pensado para watchdogs que detectan una conexión zombie
-        (el flag connected dice True pero el socket está muerto).
-        """
-        logger.warning("SIO force_reconnect: cerrando cliente actual para reciclar la conexión")
-        self._shutdown_client(self.sio)
-
-    def start(self) -> threading.Thread:
-        if self.thread and self.thread.is_alive():
-            return self.thread
-        self.stop_event.clear()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-       
-        return self.thread
-
-    def stop(self, timeout=2):
-        logger.debug("SIO STOP")
-        self.stop_event.set()
-        try:
-            # shutdown() y no disconnect(): hay que abortar el reconnect task
-            # interno o el hilo de _run nunca termina (ver _shutdown_client).
-            self._shutdown_client(self.sio)
-            self.rabbit_handler.stop() # detenemos RabbitMQ también
-        except Exception as e:
-            logger.error("Error al desconectar SIO o detener RabbitMQ: %s", e)
-        finally:
-            logger.debug("SIO y RabbitMQ disconnected OK")
-            
-        if self.thread and self.thread.is_alive():
-            logger.info(f"SIO es STILL LIVE!! no deberia, Waiting for SIO thread to stop, timeout={timeout} seconds.")
-            self.thread.join(timeout)
-            if self.thread.is_alive():
-                logger.debug(f"SIO thread did not stop within the timeout period of {timeout} seconds.")
-        self.thread = None
-        
-        if self.rabbitmq_thread and self.rabbitmq_thread.is_alive():
-            logger.info(f"RabbitMQ thread is STILL LIVE!! no deberia, Waiting for RabbitMQ thread to stop, timeout={timeout} seconds.")
-            self.rabbitmq_thread.join(timeout)
-            if self.rabbitmq_thread.is_alive():
-                logger.warning(f"RabbitMQ thread did not stop within the timeout period of {timeout} seconds.")
-        self.rabbitmq_thread = None
-        logger.debug("SIO y RabbitMQ disconnected OK")
-        
-        return True
+    def _esperar_configuracion_mqtt(self):
+        hilo = self._hilo_rabbit
+        if hilo is None or not hilo.is_alive() or hilo is threading.current_thread():
+            return
+        hilo.join(ESPERA_DE_CONFIGURACION_MQTT)
+        if hilo.is_alive():
+            logger.warning(
+                f"La configuración de MQTT en curso no terminó en "
+                f"{ESPERA_DE_CONFIGURACION_MQTT}s; se detiene MQTT igual")

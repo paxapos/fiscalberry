@@ -1,16 +1,19 @@
 # coding=utf-8
 """
-Tests de reconexión de FiscalberrySio y del ServiceController (fix Android).
+La conexión de Socket.IO del servicio de impresión.
 
-Cubren la causa raíz del "no reconecta tras apagar la pantalla" (Doze):
-  - _run() crea un socketio.Client NUEVO en cada ciclo de conexión, en vez de
-    reusar uno con estado stale ("Already connected" sobre un socket muerto).
-  - Un Client viejo con connected=True no bloquea el ciclo siguiente.
-  - force_reconnect() cierra el cliente actual para reciclar la conexión.
-  - ServiceController.reset_singleton() realmente permite el re-init
-    (regresión del guard hasattr/getattr en __init__).
+Lo que se fija acá:
 
-Se mockea socketio.Client por completo: sin red.
+- Cada intento es una conexión nueva y única: cuando se cae, el hilo termina y
+  el que reintenta es el ServiceController. Antes reintentaba la librería, con
+  1 segundo de margen para el namespace, y en un local con internet lento el
+  equipo no volvía a conectar nunca.
+- `start_rabbit` configura MQTT fuera del hilo del evento, de a uno, y deja de
+  atenderse en cuanto se pidió detener: si no, un evento que venía en camino
+  levantaba un consumer MQTT después del stop.
+- `estado()` dice la verdad sobre la conexión, para la pantalla y para soporte.
+
+Sin red: socketio.Client y el manejador de MQTT son dobles.
 """
 
 import threading
@@ -20,218 +23,401 @@ import pytest
 
 pytest.importorskip("socketio")
 
-from fiscalberry.common import fiscalberry_sio as sio_module
-from fiscalberry.common.fiscalberry_sio import FiscalberrySio
+from fiscalberry.common import conexion_sio  # noqa: E402
+from fiscalberry.common import fiscalberry_sio as sio_module  # noqa: E402
+from fiscalberry.common.fiscalberry_sio import FiscalberrySio  # noqa: E402
+from soporte_sio import ClienteFalso, esperar_hasta  # noqa: E402
 
 
-class FakeSioClient:
-    """
-    Doble de socketio.Client que replica la semántica REAL de la librería:
+class ManejadorMqttFalso:
+    """El contrato de RabbitMQProcessHandler que usa FiscalberrySio."""
 
-    - `disconnect()` solo actúa si el cliente está conectado; si está en pleno
-      reconnect loop (reconnection_attempts=0) es un no-op y NO libera `wait()`.
-    - `shutdown()` sí aborta el reconnect loop y libera `wait()` siempre.
+    def __init__(self):
+        self.configuraciones = []
+        self.hilos = []
+        self.stops = 0
+        self.a_la_vez = 0
+        self.maximo_a_la_vez = 0
+        self.demora = 0.0
+        self.entro = threading.Event()
+        self.seguir = None
+        self.eventos = []
 
-    Esta distinción es el corazón del bug: modelar `disconnect()` como si
-    siempre cortara hacía que los tests pasaran con el código roto.
-    """
+    def configurar(self, data, message_queue):
+        self.a_la_vez += 1
+        self.maximo_a_la_vez = max(self.maximo_a_la_vez, self.a_la_vez)
+        self.hilos.append(threading.current_thread())
+        self.entro.set()
+        if self.seguir is not None:
+            self.seguir.wait(timeout=3)
+        time.sleep(self.demora)
+        self.configuraciones.append(data)
+        self.eventos.append("configurar")
+        self.a_la_vez -= 1
 
-    instances = []
+    def stop(self, timeout=5):
+        self.stops += 1
+        self.eventos.append("stop")
 
-    def __init__(self, *a, **k):
-        self.connected = False
-        self.connect_calls = 0
-        self.disconnect_calls = 0
-        self.shutdown_calls = 0
-        self.handlers = {}
-        self.sid = "fake-sid"
-        self._wait_event = threading.Event()
-        FakeSioClient.instances.append(self)
-
-    def event(self, namespace=None):
-        def decorator(fn):
-            self.handlers[fn.__name__] = fn
-            return fn
-
-        return decorator
-
-    def connect(self, *a, **k):
-        if self.connected:
-            raise Exception("Already connected")
-        self.connected = True
-        self.connect_calls += 1
-        self.connect_kwargs = k
-
-    def wait(self):
-        # Solo retorna si el cliente fue realmente cerrado.
-        self._wait_event.wait(timeout=5)
-
-    def drop_connection(self):
-        """Simula caída de red: el cliente pasa a reintentar en background."""
-        self.connected = False
-
-    def disconnect(self):
-        self.disconnect_calls += 1
-        if not self.connected:
-            # No-op, igual que engineio fuera del estado 'connected'.
-            return
-        self.connected = False
-        self._wait_event.set()
-
-    def shutdown(self):
-        self.shutdown_calls += 1
-        self.connected = False
-        self._wait_event.set()
+    @classmethod
+    def reset_singleton(cls):
+        pass
 
 
 @pytest.fixture
-def fresh_sio(monkeypatch, tmp_path):
-    """FiscalberrySio limpio con socketio.Client mockeado y config en tmp."""
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    FakeSioClient.instances = []
-    monkeypatch.setattr(sio_module.socketio, "Client", FakeSioClient)
+def sio(monkeypatch):
+    ClienteFalso.reiniciar()
+    monkeypatch.setattr(conexion_sio.socketio, "Client", ClienteFalso)
+    monkeypatch.setattr(sio_module, "RabbitMQProcessHandler", ManejadorMqttFalso)
     FiscalberrySio.reset_singleton()
-    FiscalberrySio._instance = None
-    sio = FiscalberrySio("http://fake-server", "fake-uuid")
-    yield sio
-    try:
-        sio.stop()
-    except Exception:
-        pass
-    FiscalberrySio._instance = None
+    monkeypatch.setattr(FiscalberrySio, "_hilo", None)
+    monkeypatch.setattr(FiscalberrySio, "_conexiones_logradas", 0)
+    instancia = FiscalberrySio("http://servidor", "uuid-de-prueba")
+    yield instancia
+    colgada = ClienteFalso.desconexion_colgada
+    if colgada is not None:
+        colgada.set()
+    seguir = instancia.rabbit_handler.seguir
+    if seguir is not None:
+        seguir.set()
+    instancia.stop()
+    FiscalberrySio.reset_singleton()
 
 
-def test_run_crea_cliente_nuevo_por_ciclo(fresh_sio):
-    """Cada ciclo de _run debe descartar el Client anterior y crear uno nuevo."""
-    first_client = fresh_sio.sio
-    assert isinstance(first_client, FakeSioClient)
-
-    fresh_sio.stop_event.clear()
-    t = threading.Thread(target=fresh_sio._run, daemon=True)
-    t.start()
-    # Esperar a que el nuevo cliente conecte
-    for _ in range(50):
-        if fresh_sio.sio is not first_client and fresh_sio.sio.connected:
-            break
-        threading.Event().wait(0.05)
-
-    assert fresh_sio.sio is not first_client, "_run debe crear un Client nuevo"
-    assert fresh_sio.sio.connect_calls == 1
-    # El viejo tiene que haber sido cerrado con shutdown (no alcanza disconnect:
-    # no aborta el reconnect loop interno).
-    assert first_client.shutdown_calls >= 1
-
-    fresh_sio.sio.disconnect()
-    t.join(timeout=5)
-    assert not t.is_alive()
+def _conectar(sio):
+    antes = len(ClienteFalso.creados)
+    hilo = sio.start()
+    assert esperar_hasta(lambda: sio.estado()["conectado"])
+    assert len(ClienteFalso.creados) == antes + 1
+    return hilo, ClienteFalso.creados[-1]
 
 
-def test_cliente_stale_no_bloquea_el_siguiente_ciclo(fresh_sio):
-    """
-    Regresión del bug principal: un Client viejo con connected=True (socket
-    half-open tras Doze) hacía que connect() lanzara "Already connected" en
-    loop eterno. Con el fix, el ciclo siguiente conecta igual.
-    """
-    # Simular el estado zombie: el cliente actual se cree conectado
-    fresh_sio.sio.connected = True
-
-    fresh_sio.stop_event.clear()
-    t = threading.Thread(target=fresh_sio._run, daemon=True)
-    t.start()
-    for _ in range(50):
-        if fresh_sio.sio.connect_calls and fresh_sio.sio.connected:
-            break
-        threading.Event().wait(0.05)
-
-    assert fresh_sio.sio.connected, "el ciclo nuevo debe conectar pese al cliente stale"
-    assert fresh_sio.sio.connect_calls == 1
-
-    fresh_sio.sio.disconnect()
-    t.join(timeout=5)
+# --- una conexión por intento -----------------------------------------------
 
 
-def test_force_reconnect_desbloquea_wait(fresh_sio):
-    """force_reconnect() debe cerrar el cliente y hacer retornar el hilo de _run."""
-    fresh_sio.stop_event.clear()
-    t = threading.Thread(target=fresh_sio._run, daemon=True)
-    t.start()
-    for _ in range(50):
-        if fresh_sio.sio.connected:
-            break
-        threading.Event().wait(0.05)
-    assert fresh_sio.sio.connected
+def test_tras_una_caida_el_hilo_termina_y_no_reintenta_solo(sio):
+    hilo, cliente = _conectar(sio)
 
-    fresh_sio.force_reconnect()
-    t.join(timeout=5)
-    assert not t.is_alive(), "tras force_reconnect el hilo de _run debe terminar"
+    cliente.cortar()
+    hilo.join(timeout=3)
+
+    assert not hilo.is_alive()
+    assert len(ClienteFalso.creados) == 1
+    assert sio.estado()["conectado"] is False
 
 
-def test_force_reconnect_corta_aunque_este_reconectando(fresh_sio):
-    """
-    Regresión: con reconnection_attempts=0 el Client entra en un reconnect loop
-    infinito y wait() queda bloqueado; disconnect() ahí es un no-op, así que el
-    watchdog no lograba reciclar nada. Debe usar shutdown().
-    """
-    fresh_sio.stop_event.clear()
-    t = threading.Thread(target=fresh_sio._run, daemon=True)
-    t.start()
-    for _ in range(50):
-        if fresh_sio.sio.connected:
-            break
-        threading.Event().wait(0.05)
+def test_cada_intento_usa_un_cliente_nuevo(sio):
+    hilo, primero = _conectar(sio)
+    primero.cortar()
+    hilo.join(timeout=3)
 
-    # Se cae la red: el cliente queda "reconectando", wait() sigue bloqueado.
-    fresh_sio.sio.drop_connection()
+    hilo, segundo = _conectar(sio)
 
-    fresh_sio.force_reconnect()
-    t.join(timeout=5)
-    assert not t.is_alive(), "force_reconnect debe cortar aun en pleno reconnect loop"
-    assert fresh_sio.sio.shutdown_calls >= 1
+    assert segundo is not primero
+    assert segundo.connected
 
 
-def test_hilo_run_viejo_no_desconecta_al_cliente_nuevo(fresh_sio):
-    """
-    Regresión: el finally de _run cerraba self.sio (el atributo de instancia),
-    no el cliente de su propio ciclo. Un hilo viejo que terminaba tarde mataba
-    la conexión sana del ciclo nuevo.
-    """
-    fresh_sio.stop_event.clear()
-    t1 = threading.Thread(target=fresh_sio._run, daemon=True)
-    t1.start()
-    for _ in range(50):
-        if fresh_sio.sio.connected:
-            break
-        threading.Event().wait(0.05)
-    client_viejo = fresh_sio.sio
-    client_viejo.drop_connection()  # T1 queda colgado reconectando
+def test_el_intento_que_sigue_a_una_caida_da_el_mismo_margen_al_namespace(sio):
+    """La reconexión de la librería usaba 1 segundo; ahora todos los intentos
+    son iguales al primero."""
+    hilo, primero = _conectar(sio)
+    primero.cortar()
+    hilo.join(timeout=3)
 
-    # Arranca un ciclo nuevo que sí conecta bien.
-    t2 = threading.Thread(target=fresh_sio._run, daemon=True)
-    t2.start()
-    for _ in range(50):
-        if fresh_sio.sio is not client_viejo and fresh_sio.sio.connected:
-            break
-        threading.Event().wait(0.05)
-    client_nuevo = fresh_sio.sio
-    assert client_nuevo is not client_viejo
-    assert client_nuevo.connected
+    hilo, segundo = _conectar(sio)
 
-    # T1 termina: su finally NO debe tocar al cliente nuevo.
-    client_viejo.shutdown()
-    t1.join(timeout=5)
-
-    assert client_nuevo.connected, (
-        "el hilo _run viejo desconectó el cliente nuevo "
-        f"(shutdown_calls={client_nuevo.shutdown_calls})"
-    )
-    assert t2.is_alive(), "el ciclo nuevo debe seguir vivo"
+    for cliente in (primero, segundo):
+        assert cliente.opciones["reconnection"] is False
+        assert cliente.connect_kwargs["wait_timeout"] == 15
 
 
-def test_run_no_conecta_si_stop_pedido(fresh_sio):
-    """Si stop() llegó antes/durante la recreación del cliente, no reconectar."""
-    fresh_sio.stop_event.set()
-    fresh_sio._run()
-    assert fresh_sio.sio.connect_calls == 0
+def test_start_no_abre_dos_conexiones_a_la_vez(sio):
+    hilo, cliente = _conectar(sio)
+
+    assert sio.start() is hilo
+    assert len(ClienteFalso.creados) == 1
+
+
+def test_si_no_puede_conectar_el_hilo_termina_y_queda_el_error(sio):
+    def sin_servidor(cliente):
+        raise RuntimeError("Connection refused")
+
+    ClienteFalso.al_conectar = sin_servidor
+
+    hilo = sio.start()
+    hilo.join(timeout=3)
+
+    assert not hilo.is_alive()
+    assert sio.estado()["conectado"] is False
+    assert "Connection refused" in sio.estado()["ultimo_error"]
+
+
+# --- estado -------------------------------------------------------------------
+
+
+def test_estado_antes_de_conectar(sio):
+    assert sio.estado() == {
+        "conectado": False,
+        "desde": None,
+        "transporte": None,
+        "reconexiones": 0,
+        "ultimo_error": None,
+    }
+
+
+def test_estado_conectado_dice_desde_cuando_y_por_que_transporte(sio):
+    antes = time.time()
+    ClienteFalso.transporte = "polling"
+
+    _conectar(sio)
+
+    estado = sio.estado()
+    assert estado["conectado"] is True
+    assert estado["transporte"] == "polling"
+    assert antes <= estado["desde"] <= time.time()
+    assert estado["reconexiones"] == 0
+    assert estado["ultimo_error"] is None
+
+
+def test_estado_tras_la_caida_guarda_el_motivo_y_el_momento(sio):
+    hilo, cliente = _conectar(sio)
+    conectado_desde = sio.estado()["desde"]
+    time.sleep(0.05)
+
+    cliente.cortar("transport error")
+    hilo.join(timeout=3)
+
+    estado = sio.estado()
+    assert estado["conectado"] is False
+    assert estado["transporte"] is None
+    assert "transport error" in estado["ultimo_error"]
+    assert estado["desde"] > conectado_desde
+
+
+def test_estado_cuenta_las_reconexiones_y_limpia_el_error_al_volver(sio):
+    hilo, cliente = _conectar(sio)
+    cliente.cortar()
+    hilo.join(timeout=3)
+
+    _conectar(sio)
+
+    estado = sio.estado()
+    assert estado["reconexiones"] == 1
+    assert estado["ultimo_error"] is None
+
+
+def test_las_reconexiones_son_del_proceso_y_sobreviven_al_reinicio_del_servicio(sio):
+    hilo, cliente = _conectar(sio)
+    sio.stop()
+    FiscalberrySio.reset_singleton()
+
+    otra = FiscalberrySio("http://servidor", "uuid-de-prueba")
+    assert otra is not sio
+    _conectar(otra)
+
+    assert otra.estado()["reconexiones"] == 1
+    otra.stop()
+
+
+def test_duracion_de_la_ultima_conexion(sio):
+    assert sio.duracion_de_la_ultima_conexion() == 0
+
+    hilo, cliente = _conectar(sio)
+    time.sleep(0.1)
+    cliente.cortar()
+    hilo.join(timeout=3)
+
+    assert sio.duracion_de_la_ultima_conexion() >= 0.1
+
+
+# --- reconectar ---------------------------------------------------------------
+
+
+def test_reconectar_cierra_la_conexion_para_que_se_arme_otra(sio):
+    hilo, cliente = _conectar(sio)
+
+    sio.reconectar("cambió la red")
+    hilo.join(timeout=3)
+
+    assert not hilo.is_alive()
+    assert cliente.connected is False
+    assert sio.estado()["conectado"] is False
+
+
+def test_reconectar_no_espera_a_una_red_muerta(sio, monkeypatch):
+    monkeypatch.setattr(conexion_sio, "ESPERA_DE_CIERRE", 0.2)
+    ClienteFalso.desconexion_colgada = threading.Event()
+    hilo, cliente = _conectar(sio)
+
+    inicio = time.monotonic()
+    sio.reconectar("cambió la red")
+    assert time.monotonic() - inicio < 0.1
+    hilo.join(timeout=2)
+
+    assert not hilo.is_alive()
+
+
+def test_reconectar_sin_conexion_no_hace_nada(sio):
+    sio.reconectar("cambió la red")
+
+    assert ClienteFalso.creados == []
+
+
+# --- start_rabbit ---------------------------------------------------------------
+
+
+def test_start_rabbit_configura_mqtt_fuera_del_hilo_del_evento(sio):
+    hilo, cliente = _conectar(sio)
+    mqtt = sio.rabbit_handler
+    mqtt.seguir = threading.Event()
+
+    inicio = time.monotonic()
+    cliente.recibir("start_rabbit", {"RabbitMq": {"host": "broker"}})
+    assert time.monotonic() - inicio < 0.5, "el evento no espera a MQTT"
+
+    mqtt.seguir.set()
+    assert esperar_hasta(lambda: mqtt.configuraciones)
+    assert mqtt.configuraciones == [{"RabbitMq": {"host": "broker"}}]
+    assert mqtt.hilos[0] is not threading.current_thread()
+
+
+def test_start_rabbit_seguidos_se_aplican_de_a_uno_y_gana_el_ultimo(sio):
+    hilo, cliente = _conectar(sio)
+    mqtt = sio.rabbit_handler
+    mqtt.seguir = threading.Event()
+    cliente.recibir("start_rabbit", {"n": 0})
+    assert mqtt.entro.wait(timeout=3)
+
+    # Llegan cuatro más mientras la primera todavía se está aplicando.
+    for n in range(1, 5):
+        cliente.recibir("start_rabbit", {"n": n})
+    mqtt.seguir.set()
+
+    assert esperar_hasta(lambda: len(mqtt.configuraciones) == 2)
+    time.sleep(0.1)
+    assert mqtt.configuraciones == [{"n": 0}, {"n": 4}]
+    assert mqtt.maximo_a_la_vez == 1
+
+
+def test_start_rabbit_despues_de_stop_se_ignora(sio):
+    hilo, cliente = _conectar(sio)
+    mqtt = sio.rabbit_handler
+
+    sio.stop()
+    cliente.recibir("start_rabbit", {"RabbitMq": {}})
+    time.sleep(0.2)
+
+    assert mqtt.configuraciones == []
+
+
+def test_start_rabbit_de_una_conexion_vieja_se_ignora(sio):
+    """Un evento que venía en camino por la conexión que se recicló no
+    reconfigura nada: lo que vale es lo que mande la conexión nueva."""
+    hilo, viejo = _conectar(sio)
+    sio.reconectar("cambió la red")
+    hilo.join(timeout=3)
+    _conectar(sio)
+
+    viejo.recibir("start_rabbit", {"de": "la vieja"})
+    time.sleep(0.2)
+
+    assert sio.rabbit_handler.configuraciones == []
+
+
+def test_segundos_esperando_start_rabbit(sio):
+    assert sio.segundos_esperando_start_rabbit() is None, "sin conexión no se espera nada"
+
+    hilo, cliente = _conectar(sio)
+    time.sleep(0.1)
+    assert sio.segundos_esperando_start_rabbit() >= 0.1
+
+    cliente.recibir("start_rabbit", {"RabbitMq": {}})
+    assert sio.segundos_esperando_start_rabbit() is None
+
+
+def test_start_rabbit_que_llega_antes_de_terminar_de_conectar_cuenta(sio):
+    """El servidor lo manda antes de confirmar el namespace."""
+    ClienteFalso.al_conectar = lambda cliente: cliente.recibir("start_rabbit", {"RabbitMq": {}})
+
+    _conectar(sio)
+
+    assert sio.segundos_esperando_start_rabbit() is None
+    assert esperar_hasta(lambda: sio.rabbit_handler.configuraciones)
+
+
+# --- stop -----------------------------------------------------------------------
+
+
+def test_stop_cierra_la_conexion_y_detiene_mqtt(sio):
+    hilo, cliente = _conectar(sio)
+
+    sio.stop()
+
+    assert not hilo.is_alive()
+    assert cliente.connected is False
+    assert sio.rabbit_handler.stops == 1
+
+
+def test_stop_no_se_cuelga_con_la_red_muerta(sio, monkeypatch):
+    monkeypatch.setattr(conexion_sio, "ESPERA_DE_CIERRE", 0.2)
+    ClienteFalso.desconexion_colgada = threading.Event()
+    hilo, cliente = _conectar(sio)
+
+    inicio = time.monotonic()
+    sio.stop()
+
+    assert time.monotonic() - inicio < 2
+    assert sio.rabbit_handler.stops == 1
+
+
+def test_stop_detiene_mqtt_despues_de_la_configuracion_que_estaba_en_curso(sio):
+    """Si no, la configuración en vuelo dejaba un consumer MQTT levantado con
+    el servicio ya detenido."""
+    hilo, cliente = _conectar(sio)
+    mqtt = sio.rabbit_handler
+    mqtt.seguir = threading.Event()
+    cliente.recibir("start_rabbit", {"RabbitMq": {}})
+    assert mqtt.entro.wait(timeout=3)
+
+    threading.Timer(0.2, mqtt.seguir.set).start()
+    sio.stop()
+
+    assert mqtt.eventos == ["configurar", "stop"]
+
+
+def test_despues_de_stop_se_puede_volver_a_arrancar(sio):
+    hilo, cliente = _conectar(sio)
+    sio.stop()
+
+    hilo, nuevo = _conectar(sio)
+    nuevo.recibir("start_rabbit", {"RabbitMq": {}})
+
+    assert esperar_hasta(lambda: sio.rabbit_handler.configuraciones)
+
+
+# --- otros eventos ----------------------------------------------------------------
+
+
+def test_adopt_detiene_mqtt_y_borra_la_vinculacion(sio):
+    borradas = []
+    sio.config = type("ConfigFalso", (), {"delete_section": lambda self, s: borradas.append(s)})()
+    hilo, cliente = _conectar(sio)
+
+    cliente.recibir("adopt", {})
+
+    assert sio.rabbit_handler.stops == 1
+    assert borradas == ["Paxaprinter"]
+
+
+# --- singleton ----------------------------------------------------------------------
+
+
+def test_reset_singleton_da_una_instancia_nueva(sio):
+    assert FiscalberrySio("http://servidor", "uuid-de-prueba") is sio
+
+    FiscalberrySio.reset_singleton()
+
+    assert FiscalberrySio("http://servidor", "uuid-de-prueba") is not sio
 
 
 def test_service_controller_reset_singleton_permite_reinit(monkeypatch, tmp_path):
@@ -262,97 +448,4 @@ def test_service_controller_reset_singleton_permite_reinit(monkeypatch, tmp_path
         avanzo = True
     assert avanzo, "tras reset_singleton, __init__ debe reintentar el init completo"
     ServiceController._instance = None
-
-
-class FakeSioForWatchdog:
-    """Doble mínimo de FiscalberrySio para probar el watchdog del controller."""
-
-    def __init__(self, rabbit_running, sio_connected):
-        self._rabbit = rabbit_running
-        self._connected = sio_connected
-        self.force_reconnect_calls = 0
-
-    def isRabbitMQRunning(self):
-        return self._rabbit
-
-    def isSioConnected(self):
-        return self._connected
-
-    def force_reconnect(self):
-        self.force_reconnect_calls += 1
-
-
-def _controller_para_watchdog(sio, adoptado=True):
-    from fiscalberry.common.service_controller import ServiceController
-
-    ctrl = ServiceController.__new__(ServiceController)
-    ctrl.sio = sio
-    ctrl._zombie_reconnects = 0
-    ctrl.configberry = type("C", (), {"is_comercio_adoptado": lambda self: adoptado})()
-    return ctrl
-
-
-def test_watchdog_no_dispara_si_sio_sabe_que_esta_caido():
-    """
-    Falso positivo caro: con el broker MQTT caído (mantenimiento, firewall) pero
-    SocketIO sano y sabiéndose desconectado, NO hay que reciclar SIO — su propio
-    ciclo de reconexión se encarga. Antes se cortaba cada 180s, en toda la flota.
-    """
-    import time as _time
-
-    sio = FakeSioForWatchdog(rabbit_running=False, sio_connected=False)
-    ctrl = _controller_para_watchdog(sio)
-    hace_rato = _time.monotonic() - 10_000
-    assert ctrl._sio_looks_zombie(hace_rato) is False
-
-
-def test_watchdog_dispara_con_sio_conectado_y_mqtt_caido():
-    import time as _time
-
-    sio = FakeSioForWatchdog(rabbit_running=False, sio_connected=True)
-    ctrl = _controller_para_watchdog(sio)
-    hace_rato = _time.monotonic() - 10_000
-    assert ctrl._sio_looks_zombie(hace_rato) is True
-
-
-def test_watchdog_tiene_tope_de_reintentos():
-    """Si reciclar el socket no resuelve, el problema es el broker: parar."""
-    import time as _time
-    from fiscalberry.common.service_controller import ServiceController
-
-    sio = FakeSioForWatchdog(rabbit_running=False, sio_connected=True)
-    ctrl = _controller_para_watchdog(sio)
-    ctrl._zombie_reconnects = ServiceController.SIO_ZOMBIE_MAX_RECONNECTS
-    hace_rato = _time.monotonic() - 10_000
-    assert ctrl._sio_looks_zombie(hace_rato) is False
-
-
-def test_watchdog_no_dispara_sin_adopcion():
-    import time as _time
-
-    sio = FakeSioForWatchdog(rabbit_running=False, sio_connected=True)
-    ctrl = _controller_para_watchdog(sio, adoptado=False)
-    hace_rato = _time.monotonic() - 10_000
-    assert ctrl._sio_looks_zombie(hace_rato) is False
-
-
-def test_connect_da_margen_al_namespace(fresh_sio):
-    """
-    El default de python-socketio (1s) para confirmar el namespace no alcanza
-    con la latencia de un local: connect() abortaba con "One or more namespaces
-    failed to connect:" en cada reintento y el equipo no conectaba nunca.
-    """
-    fresh_sio.stop_event.clear()
-    t = threading.Thread(target=fresh_sio._run, daemon=True)
-    t.start()
-    for _ in range(50):
-        if fresh_sio.sio is not None and getattr(fresh_sio.sio, "connect_calls", 0):
-            break
-        time.sleep(0.02)
-
-    kwargs = fresh_sio.sio.connect_kwargs
-    assert kwargs["wait_timeout"] >= 10
-    assert kwargs["headers"]["x-uuid"] == "fake-uuid"
-
-    fresh_sio.stop()
-    t.join(timeout=5)
+    FiscalberrySio.reset_singleton()

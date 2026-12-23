@@ -1,66 +1,118 @@
 from fiscalberry.common.fiscalberry_logger import getLogger
+import json
 import sys
 import os
 import signal
-import socketio
+from fiscalberry.common import certificados
 from fiscalberry.common.fiscalberry_sio import FiscalberrySio
 from fiscalberry.common.discover import send_discover_in_thread
 from fiscalberry.common.Configberry import Configberry
+from fiscalberry.common.monitor_de_red import CAMBIO_DE_RED, VOLVIO_LA_RED, crear_monitor
+from fiscalberry.common.reintentos import Reintentos
 from fiscalberry.common.service_status import write_status, clear_status
 import time
 import threading
 
 logger = getLogger("ServiceController")
 
+
+class _Dosificador:
+    """
+    Deja pasar una acción cada vez más espaciada: `minimo` segundos entre las
+    dos primeras, el doble entre las siguientes, hasta `maximo`. Nunca en
+    ráfaga, y nunca deja de permitirla.
+    """
+
+    def __init__(self, minimo, maximo, reloj=time.monotonic):
+        self._minimo = minimo
+        self._maximo = maximo
+        self._reloj = reloj
+        self._espera = minimo
+        self._ultima = None
+        self._proxima = None
+
+    def permite(self):
+        ahora = self._reloj()
+        if self._proxima is not None and ahora < self._proxima:
+            return False
+        self._ultima = ahora
+        self._proxima = ahora + self._espera
+        self._espera = min(self._espera * 2, self._maximo)
+        return True
+
+    def reiniciar(self):
+        """El problema se resolvió: si vuelve, el espaciado arranca de `minimo`.
+        Igual nunca pasan menos de `minimo` segundos entre dos acciones."""
+        self._espera = self._minimo
+        if self._ultima is not None:
+            self._proxima = self._ultima + self._minimo
+
+
 class ServiceController:
     """
-    Controla el inicio y detención del servicio socketio de Fiscalberry.
-    El servicio controla 2 cosas: por un lado el socketio queda como daemond, el discover se ejecuta y finaliza.
-    SocketIO sirve para mensajear y recibir mensajes de la aplicación cliente. Sirve para comunicarse y enviarle comandos de managment bidireccionales.
-        Por ejemplo un event importante que tiene el servicio de SocketIO es inicializar el cliente de RabbitMQ (RabbitMQProcessHandler)
-    El discover:  es un request donde envia informacion como la IP, el UUID y datos de las impresoras instaladas en esta PC. Envia el request y el thread deberia finalizar.
-    
-    El servicio de socketio queda corriendo en segundo plano y se encarga de recibir mensajes y enviar respuestas.
+    Mantiene vivo el servicio de impresión.
+
+    Al arrancar registra el equipo en el servidor (discover) y levanta el
+    actualizador, el spooler y el heartbeat. Después mantiene la conexión de
+    Socket.IO, que es por donde llegan los comandos de gestión y `start_rabbit`
+    con la configuración del broker MQTT (los trabajos de impresión llegan por
+    MQTT, que maneja RabbitMQProcessHandler).
+
+    Dos hilos:
+      - el de reintentos: conecta Socket.IO, espera a que esa conexión termine,
+        hace la pausa que diga `Reintentos` y vuelve a conectar. Para siempre:
+        no hay un máximo de intentos después del cual se rinda.
+      - el de `start()`: una vuelta por segundo. Mira si cambió la red, si hace
+        falta pedirle de nuevo al servidor la configuración del broker, y
+        publica el estado para la pantalla.
     """
-    
+
     sio: FiscalberrySio = None
     _instance = None
 
-    # Watchdog: segundos con MQTT caído (y SIO "conectado") antes de asumir
-    # conexión zombie y forzar la reconexión completa de SocketIO.
-    SIO_ZOMBIE_RABBIT_DOWN_SECONDS = 180
-    # Tope de reciclados seguidos sin que MQTT levante. Si reciclar el socket no
-    # resuelve, el problema está en el broker: seguir cortando SIO solo agrega
-    # carga al backend (y a escala de flota, justo cuando la infra ya está mal).
-    SIO_ZOMBIE_MAX_RECONNECTS = 3
-    # Cada cuánto publica el estado para que lo lea la UI (otro proceso).
+    # Cada cuánto da una vuelta el bucle de start().
+    PASO_SECONDS = 1.0
+    # Cada cuánto publica el estado para que lo lea la UI (otro proceso). Si
+    # algo cambia (se conectó, se cayó) lo publica en la vuelta siguiente.
     STATUS_WRITE_INTERVAL_SECONDS = 5
     # Cada cuánto deja un latido en el log. Sirve para saber, leyendo el log
     # al otro día, hasta qué hora estuvo vivo el servicio y en qué estado.
     HEARTBEAT_LOG_SECONDS = 300
+    # Una conexión que duró menos que esto no cuenta como estable: la espera
+    # entre reintentos sigue creciendo. Si no, un servidor que acepta y corta
+    # enseguida recibiría un intento por segundo de cada equipo.
+    CONEXION_ESTABLE_SECONDS = 60
+    # Conectado a Socket.IO todo este tiempo sin que el servidor mande
+    # `start_rabbit`: algo quedó a medias del lado del servidor y sin ese
+    # mensaje MQTT no tiene a dónde conectarse. Se recicla la conexión.
+    SEGUNDOS_SIN_START_RABBIT = 30
+    # Espaciado de los reciclados de Socket.IO que se hacen para que el
+    # servidor vuelva a mandar la configuración del broker.
+    RECICLADO_MINIMO_SECONDS = 30
+    RECICLADO_MAXIMO_SECONDS = 300
 
+    # Del proceso y no de la instancia: quien lo consume (el servicio de
+    # Android) lo hace después de rearmar el controlador.
+    _reinicio_lock = threading.Lock()
+    _reinicio_solicitado = False
 
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super(ServiceController, cls).__new__(cls)
         return cls._instance
-    
+
     @classmethod
     def reset_singleton(cls):
         """
         Resetea el estado del singleton para permitir reinicialización.
-        
+
         CRÍTICO para Android: Cuando la app se cierra y reabre, el proceso Python
         puede sobrevivir y el singleton mantiene estado previo (_stop_event.set(),
         initialized=True) causando que el servicio no reinicie.
-        
+
         Debe llamarse desde FiscalberryApp.__init__() en Android.
         """
         if cls._instance:
-            # NO se limpia _stop_event acá a propósito: si quedara algún hilo
-            # vivo de la vuelta anterior, des-señalizar el stop hace que siga
-            # corriendo. start() lo limpia igual antes de arrancar, ya con los
-            # hilos viejos joineados.
             # Marcar como no inicializado para forzar re-init completo
             if hasattr(cls._instance, 'initialized'):
                 cls._instance.initialized = False
@@ -71,11 +123,10 @@ class ServiceController:
                 cls._instance.discover_thread = None
         # Resetear también el singleton de FiscalberrySio
         try:
-            from fiscalberry.common.fiscalberry_sio import FiscalberrySio
             FiscalberrySio.reset_singleton()
         except Exception:
             pass
-    
+
     def __init__(self):
         # getattr (no hasattr): reset_singleton() setea initialized=False y el
         # atributo sigue existiendo — con hasattr el re-init jamás ocurría.
@@ -83,20 +134,10 @@ class ServiceController:
             return
 
         self.initialized = True
-        self.socketio_thread = None
-        self.discover_thread = None
-        self._zombie_reconnects = 0
-        self.updater = None
-        self.heartbeat = None
-        # Una actualización recién se da por buena cuando el servicio conecta.
-        # Ver updater/commit_guard.py: "el binario ejecuta" no es lo mismo que
-        # "el servicio funciona", y solo lo segundo evita la reversión.
-        self._update_confirmed = False
+        self._estado_inicial()
 
         try:
             self.configberry = Configberry()
-            self._stop_event = threading.Event()
-            self.initial_retries = 0
 
             sio_host = self.configberry.get("SERVIDOR", "sio_host")
             if not sio_host:
@@ -120,50 +161,89 @@ class ServiceController:
 
         logger.debug(f"ServiceController: {sio_host} uuid={uuidval[:8]}...")
         self.sio = FiscalberrySio(sio_host, uuidval)
-        
+
         # Configurar manejo de señales
         self._setup_signal_handlers()
+
+    def _estado_inicial(self):
+        """Todo lo que no depende del config.ini."""
+        self.socketio_thread = None
+        self.discover_thread = None
+        self.updater = None
+        self.heartbeat = None
+        # Una actualización recién se da por buena cuando el servicio conecta.
+        # Ver updater/commit_guard.py: "el binario ejecuta" no es lo mismo que
+        # "el servicio funciona", y solo lo segundo evita la reversión.
+        self._update_confirmed = False
+
+        self._cerrando_por_senal = False
+        self._stop_event = threading.Event()
+        self._reintentos = Reintentos()
+        self._monitor = crear_monitor()
+        self._habia_red = None
+        self._reciclado_sin_start_rabbit = _Dosificador(
+            self.RECICLADO_MINIMO_SECONDS, self.RECICLADO_MAXIMO_SECONDS)
+        self._reciclado_por_credenciales = _Dosificador(
+            self.RECICLADO_MINIMO_SECONDS, self.RECICLADO_MAXIMO_SECONDS)
+        # start() y stop() corren en hilos distintos: sin esto, un intento de
+        # conexión lanzado justo después del stop quedaba vivo.
+        self._conexion_lock = threading.Lock()
+
+        self._fase = "iniciando"
+        self._proveedores_de_estado = {}
+        # Publicar y borrar el estado no se pueden cruzar: lo último que queda
+        # al detener el servicio es el archivo borrado.
+        self._estado_lock = threading.Lock()
+        self._ultima_publicacion = None
+        self._ultimo_resumen = None
+        self._inicio = time.monotonic()
+        self._ultimo_latido = None
+        self._fallos_avisados = {}
 
     def _setup_signal_handlers(self):
         """Configura los manejadores de señales para detener limpiamente."""
         # Guardar las referencias a los manejadores originales
         self._original_sigint_handler = signal.getsignal(signal.SIGINT)
         self._original_sigterm_handler = signal.getsignal(signal.SIGTERM)
-        
+
         # Registrar nuestros manejadores
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
-        
+
     def _signal_handler(self, sig, frame):
         """Manejador de señales para cierre graceful."""
         logger.debug(f"Recibida señal {signal.Signals(sig).name}. Deteniendo servicios...")
-        
-        # Solicitar detención limpia (sin sys.exit)
-        self._stop_services_only()
-        
-        # Terminar inmediatamente después de la limpieza
-        logger.info("Terminando aplicación...")
-        os._exit(0)  # Terminar de forma inmediata y definitiva
+        if self._cerrando_por_senal:
+            return
+        self._cerrando_por_senal = True
+        # En un hilo aparte: la señal interrumpe al hilo principal en cualquier
+        # punto, incluso con un lock tomado que la detención necesita, y
+        # detener desde acá mismo dejaría al proceso colgado. No es daemon: el
+        # proceso espera a que termine aunque el hilo principal ya haya salido.
+        threading.Thread(target=self._cerrar_por_senal, name="cierre-por-senal").start()
+
+    def _cerrar_por_senal(self):
+        try:
+            # Detención limpia (sin sys.exit)
+            self._stop_services_only()
+        finally:
+            logger.info("Terminando aplicación...")
+            os._exit(0)  # Terminar de forma inmediata y definitiva
 
     def is_service_running(self):
         """Verifica si el servicio ya está en ejecución."""
-        # Verifica si el hilo está activo
         if self.socketio_thread and self.socketio_thread.is_alive():
             return True
         return False
 
     def isSocketIORunning(self):
-        """
-        Verifica si el hilo de SIO está en ejecución.
-        """
-        return self.sio.isSioRunning()
-    
+        """True si Socket.IO está conectado."""
+        return self._estado_de_sio()["conectado"]
+
     def isRabbitRunning(self):
-        """
-        Verifica si el hilo de RabbitMQ está en ejecución.
-        """
-        return self.sio.isRabbitMQRunning()
-    
+        """True si MQTT está conectado y suscripto."""
+        return self._estado_de_mqtt()[1]
+
     def toggle_service(self):
         """Alterna el estado del servicio."""
         if self.is_service_running():
@@ -173,63 +253,117 @@ class ServiceController:
             logger.debug("Iniciando el servicio...")
             return self.start()
 
-    def _sio_looks_zombie(self, rabbit_down_since):
+    # --- estado -----------------------------------------------------------------
+
+    def agregar_al_estado(self, clave, proveedor):
         """
-        True solo si conviene forzar la reconexión de SocketIO.
-
-        Exige TRES condiciones, porque cortar una conexión sana es caro (por el
-        canal SIO también llegan comandos de impresión, y cada reconexión hace
-        que el backend reenvíe start_rabbit → reinicio del consumer):
-
-        1. MQTT lleva caído más de SIO_ZOMBIE_RABBIT_DOWN_SECONDS.
-        2. SocketIO se cree CONECTADO. Si SIO ya sabe que está caído, su propio
-           ciclo de reconexión se encarga; el caso zombie es justamente que el
-           flag diga conectado sobre un socket muerto. Sin este chequeo, un
-           broker MQTT caído (mantenimiento, firewall del local) hacía que todos
-           los dispositivos reciclaran SIO cada 3 minutos contra el backend.
-        3. Comercio adoptado: antes de la adopción MQTT no corre legítimamente.
-
-        Además se corta tras SIO_ZOMBIE_MAX_RECONNECTS intentos seguidos sin
-        que MQTT levante: si reciclar no ayuda, el problema no es el socket.
+        Suma un dato al estado que se publica para la pantalla. `proveedor()`
+        se llama en cada publicación, desde el hilo de start(), y devuelve algo
+        que se pueda escribir como JSON.
         """
-        if rabbit_down_since is None:
-            return False
-        if time.monotonic() - rabbit_down_since <= self.SIO_ZOMBIE_RABBIT_DOWN_SECONDS:
-            return False
-        if self._zombie_reconnects >= self.SIO_ZOMBIE_MAX_RECONNECTS:
-            return False
-        if not self.configberry.is_comercio_adoptado():
-            return False
-        if self.sio.isRabbitMQRunning():
-            return False
-        return self.sio.isSioConnected()
+        self._proveedores_de_estado[clave] = proveedor
 
-    def _run_sio_instance(self):
-        """Ejecuta una instancia/conexión de FiscalberrySio y ESPERA a que termine."""
-        sio_internal_thread = None # Para almacenar el hilo devuelto por sio.start()
+    def estado(self):
+        """
+        El estado de las conexiones, como va al archivo de estado:
+        `sio_connected`, `mqtt_connected`, `fase`, `sio`, `mqtt` y `red`.
+        Detalle en docs/conexion-y-estado-del-servicio.md.
+        """
+        sio = self._estado_de_sio()
+        mqtt, mqtt_conectado = self._estado_de_mqtt()
+        return {
+            "sio_connected": sio["conectado"],
+            "mqtt_connected": mqtt_conectado,
+            "fase": self._fase_actual(sio),
+            "sio": sio,
+            "mqtt": mqtt,
+            "red": self._monitor.hay_red(),
+        }
+
+    def _estado_de_sio(self):
+        sio = dict(self.sio.estado())
+        restante = self._reintentos.segundos_restantes()
+        sio["proximo_intento_en"] = None if restante is None else round(restante, 1)
+        return sio
+
+    def _estado_de_mqtt(self):
         try:
-            # sio.start() crea y arranca el hilo interno (_run) y lo devuelve
-            sio_internal_thread = self.sio.start()
-
-            # ¡IMPORTANTE! Esperar a que el hilo interno de SIO termine.
-            if sio_internal_thread and isinstance(sio_internal_thread, threading.Thread):
-                # Usar join con timeout para poder verificar periódicamente si hay una solicitud de stop
-                while sio_internal_thread.is_alive() and not self._stop_event.is_set():
-                    sio_internal_thread.join(timeout=1.0)
-                
-                if self._stop_event.is_set() and sio_internal_thread.is_alive():
-                    logger.debug("Stop event detected during SIO internal thread join")
-                else:
-                    logger.debug("FiscalberrySio internal thread finished.")
-            else:
-                logger.warning("self.start() did not return a running thread to wait for.")
-
-        except socketio.exceptions.ConnectionError as e:
-            logger.error(f"SIO Connection Error in instance thread: {e}", exc_info=False)
+            mqtt = self.sio.rabbit_handler
+            return mqtt.estado(), bool(mqtt.esta_conectado())
         except Exception as e:
-            logger.error(f"Unhandled Exception in SIO instance thread: {e}", exc_info=True)
-        finally:
-            logger.debug("Exiting _run_sio_instance.")
+            logger.debug(f"No se pudo leer el estado de MQTT: {e}")
+            return None, False
+
+    def _fase_actual(self, sio):
+        if sio["conectado"]:
+            return "conectado"
+        if sio["proximo_intento_en"] is not None:
+            return "reintentando"
+        return self._fase
+
+    def _publicar_estado(self, estado=None):
+        """Escribe el estado si cambió algo o si ya pasó el intervalo."""
+        estado = estado or self.estado()
+        ahora = time.monotonic()
+        resumen = (estado["fase"], estado["sio_connected"], estado["mqtt_connected"])
+        al_dia = (self._ultima_publicacion is not None
+                  and ahora - self._ultima_publicacion < self.STATUS_WRITE_INTERVAL_SECONDS)
+        if al_dia and resumen == self._ultimo_resumen:
+            return
+
+        extra = self._datos_agregados()
+        extra.update(estado)
+        with self._estado_lock:
+            if self._stop_event.is_set():
+                return
+            write_status(
+                sio_connected=estado["sio_connected"],
+                mqtt_connected=estado["mqtt_connected"],
+                extra=extra,
+            )
+        self._ultima_publicacion = ahora
+        self._ultimo_resumen = resumen
+
+    def _datos_agregados(self):
+        datos = {}
+        try:
+            from fiscalberry.common.ComandosHandler import print_status_snapshot
+            datos.update(print_status_snapshot())
+        except Exception as e:
+            logger.debug(f"No se pudo leer el estado de impresión: {e}")
+        for clave, proveedor in list(self._proveedores_de_estado.items()):
+            try:
+                valor = proveedor()
+                # Un valor que no se puede escribir dejaría a la pantalla sin
+                # NINGÚN estado: se descarta ese dato y se publica el resto.
+                json.dumps(valor)
+                datos[clave] = valor
+            except Exception as e:
+                logger.debug(f"No se pudo agregar '{clave}' al estado: {e}")
+        return datos
+
+    # --- reinicio pedido ----------------------------------------------------------
+
+    def solicitar_reinicio(self, motivo):
+        """
+        Detiene los servicios y deja anotado que fue a pedido: quien corre
+        start() en un bucle (el servicio de Android) lo consulta con
+        `consumir_reinicio_solicitado()` para volver a arrancar enseguida, sin
+        la espera que aplica cuando start() termina por un error.
+        """
+        logger.warning(f"Reinicio de los servicios pedido: {motivo}")
+        with ServiceController._reinicio_lock:
+            ServiceController._reinicio_solicitado = True
+        self._stop_services_only()
+
+    def consumir_reinicio_solicitado(self):
+        """True (una sola vez) si hubo un `solicitar_reinicio` sin atender."""
+        with ServiceController._reinicio_lock:
+            solicitado = ServiceController._reinicio_solicitado
+            ServiceController._reinicio_solicitado = False
+        return solicitado
+
+    # --- arranque y bucles -----------------------------------------------------------
 
     # Un poco más que el timeout HTTP del discover (30s): no bloquear para
     # siempre si la red cuelga, pero sí darle al POST la chance de terminar.
@@ -240,14 +374,19 @@ class ServiceController:
         hilo = self.discover_thread
         if not hilo:
             return
-        hilo.join(timeout=self.DISCOVER_WAIT_TIMEOUT)
-        if hilo.is_alive():
-            logger.warning(
-                "El discover sigue en curso tras %ss; se conecta SocketIO igual.",
-                self.DISCOVER_WAIT_TIMEOUT)
+        limite = time.monotonic() + self.DISCOVER_WAIT_TIMEOUT
+        while hilo.is_alive() and not self._stop_event.is_set():
+            restante = limite - time.monotonic()
+            if restante <= 0:
+                logger.warning(
+                    "El discover sigue en curso tras %ss; se conecta SocketIO igual.",
+                    self.DISCOVER_WAIT_TIMEOUT)
+                return
+            hilo.join(timeout=min(self.PASO_SECONDS, restante))
+            self._dar_paso(self._publicar_estado)
 
     def start(self):
-        """Inicia y mantiene vivo el proceso de conexión SIO."""
+        """Inicia el servicio y lo mantiene vivo hasta que pidan detenerlo."""
         logger.debug("Iniciando Fiscalberry SIO Service Loop")
 
         # Instancia única por máquina: dos fiscalberry con el mismo config.ini
@@ -260,13 +399,18 @@ class ServiceController:
                 "detene el otro proceso antes de iniciar este."
             )
 
-        self._stop_event.clear()
-        self.initial_retries = 0
-        self._zombie_reconnects = 0
-
-        if self._stop_event.is_set():
-            logger.debug("Stop requested during initial check.")
-            return
+        # Un Event nuevo por corrida, que el hilo de reintentos recibe como
+        # argumento: si uno de una corrida anterior siguiera vivo, se queda con
+        # el suyo (ya activado) y no revive.
+        parar = self._stop_event = threading.Event()
+        self._inicio = time.monotonic()
+        self._ultimo_latido = None
+        self._ultima_publicacion = None
+        self._fase = "iniciando"
+        # Desde el primer momento: sin esto la pantalla no distingue "está
+        # arrancando" de "no hay servicio".
+        self._dar_paso(self._publicar_estado)
+        logger.info(f"Certificados raíz para TLS: {certificados.en_uso()}")
 
         # Enviar el discover al servidor
         self.discover_thread = send_discover_in_thread()
@@ -276,114 +420,184 @@ class ServiceController:
         self._start_print_spooler()
         self._start_heartbeat()
 
-        # SocketIO NO puede conectar mientras el discover está en vuelo.
+        # En un equipo que todavía no está vinculado, SocketIO NO puede
+        # conectar mientras el discover está en vuelo.
         #
         # Los dos crean la Paxaprinter si no existe: el discover en el backend
         # PHP y el connect de SocketIO en el gateway de Nest (getOrCreate), y
         # `machine_uuid` no es único en la base. Lanzados a la vez, con un uuid
         # nuevo ambos ven "no existe" y crean DOS filas. Después la vinculación
         # adopta una (PHP toma la primera) y el gateway sigue mirando la otra,
-        # sin comercio: nunca manda start_rabbit, la app se queda en "Vincular
-        # comercio", y al volver a apretar el botón el servidor responde 404
-        # "Paxaprinter ya adoptada".
-        self._esperar_discover()
+        # sin tenant: nunca manda start_rabbit, la app se queda en "Vincular"
+        # y al volver a apretar el botón el servidor responde 404 "Paxaprinter
+        # ya adoptada".
+        #
+        # Un equipo vinculado ya tiene su fila: no espera. Si no, cada reinicio
+        # del servicio con el backend lento demoraba la impresión hasta 35 s.
+        if not self.configberry.is_comercio_adoptado():
+            self._fase = "registrando"
+            self._esperar_discover()
 
-        # Bucle principal de reconexión
-        while not self._stop_event.is_set():
-            self.socketio_thread = threading.Thread(
-                target=self._run_sio_instance,
-                daemon=True
-            )
-            logger.info("* * * * * SocketIO thread start.")
-            self.socketio_thread.start()
-
-            # Watchdog anti-zombie: si SocketIO se cree conectado pero MQTT
-            # lleva demasiado tiempo caído, lo más probable es un socket
-            # half-open tras una suspensión (Doze en Android): el backend ve a
-            # este cliente desconectado y nunca reenvía start_rabbit, así que
-            # MQTT no se reconfigura jamás. Forzamos el cierre de SocketIO para
-            # reciclar el ciclo completo (cliente nuevo + start_rabbit fresco).
-            rabbit_down_since = None
-            last_status_write = 0.0
-            started_at = time.monotonic()
-            # 0.0 fuerza un latido inmediato: deja constancia de que el
-            # ciclo arrancó, sin esperar los primeros 5 minutos.
-            last_heartbeat = 0.0
-            while self.socketio_thread.is_alive() and not self._stop_event.is_set():
-                self.socketio_thread.join(timeout=1.0)
-
-                # Publicar estado para la UI: en Android corre en otro proceso y
-                # no puede ver estos objetos.
-                now = time.monotonic()
-                if now - last_status_write >= self.STATUS_WRITE_INTERVAL_SECONDS:
-                    last_status_write = now
-                    try:
-                        from fiscalberry.common.ComandosHandler import print_status_snapshot
-                        write_status(
-                            sio_connected=self.sio.isSioConnected(),
-                            mqtt_connected=self.sio.isRabbitMQRunning(),
-                            extra=print_status_snapshot(),
-                        )
-                    except Exception as e:
-                        logger.debug(f"No se pudo publicar el estado: {e}")
-
-                # Primera conexión efectiva: el servicio anda de verdad, así que
-                # si veníamos de actualizar, la damos por buena y se borra el
-                # respaldo. Si nunca llegamos acá, al tercer arranque fallido el
-                # binario anterior vuelve solo.
-                if not self._update_confirmed and self.sio.isSioConnected():
-                    self._update_confirmed = True
-                    try:
-                        from fiscalberry.common.updater.service import on_services_ready
-                        on_services_ready()
-                    except Exception as e:
-                        logger.debug(f"No se pudo confirmar la actualización: {e}")
-
-                # Latido periódico al log. Un servicio sano e inactivo no escribe
-                # NADA, así que un log sin líneas no distingue "anduvo toda la
-                # noche" de "Android lo mató a los 10 minutos". Con esto, la
-                # última marca de tiempo dice hasta cuándo estuvo vivo, y en qué
-                # estado — que es justo lo que hace falta para diagnosticar el
-                # comportamiento con la pantalla apagada.
-                if now - last_heartbeat >= self.HEARTBEAT_LOG_SECONDS:
-                    last_heartbeat = now
-                    minutos = int((now - started_at) / 60)
-                    logger.info(
-                        f"Servicio vivo (hace {minutos} min) | SocketIO: "
-                        f"{'conectado' if self.sio.isSioConnected() else 'DESCONECTADO'} | "
-                        f"MQTT: {'conectado' if self.sio.isRabbitMQRunning() else 'DESCONECTADO'}"
-                    )
-
-                try:
-                    if self._sio_looks_zombie(rabbit_down_since):
-                        rabbit_down_since = None
-                        self._zombie_reconnects += 1
-                        logger.warning(
-                            f"MQTT caído hace más de {self.SIO_ZOMBIE_RABBIT_DOWN_SECONDS}s con "
-                            "SocketIO conectado: posible conexión zombie. Forzando reconexión "
-                            f"completa de SocketIO (intento {self._zombie_reconnects}/"
-                            f"{self.SIO_ZOMBIE_MAX_RECONNECTS})..."
-                        )
-                        self.sio.force_reconnect()
-                    elif self.sio.isRabbitMQRunning():
-                        rabbit_down_since = None
-                        self._zombie_reconnects = 0
-                    elif rabbit_down_since is None:
-                        rabbit_down_since = time.monotonic()
-                except Exception as e:
-                    logger.error(f"Error en watchdog SIO/MQTT: {e}")
-
-            logger.debug("SocketIO thread finished or stop requested.")
-
-            if self._stop_event.is_set():
-                logger.debug("Stop event received. Exiting SIO loop.")
-                break
-
-            logger.warning("SIO thread terminated. Reconnecting in 5 seconds...")
-            # Interrumpible: un stop() durante la espera corta al instante.
-            self._stop_event.wait(5.0)
+        self._fase = "conectando"
+        self._lanzar_reintentos(parar)
+        while not parar.wait(self.PASO_SECONDS):
+            self._dar_una_vuelta()
+            if not self.socketio_thread.is_alive() and not parar.is_set():
+                logger.error("El hilo de reconexión de Socket.IO terminó solo; se relanza.")
+                self._lanzar_reintentos(parar)
 
         logger.debug("Fiscalberry SIO Service Loop finished.")
+
+    def _lanzar_reintentos(self, parar):
+        self.socketio_thread = threading.Thread(
+            target=self._mantener_socketio, args=(parar,),
+            daemon=True, name="socketio-reintentos")
+        self.socketio_thread.start()
+
+    def _mantener_socketio(self, parar):
+        """Conecta Socket.IO una y otra vez hasta que pidan parar."""
+        while not parar.is_set():
+            try:
+                with self._conexion_lock:
+                    if parar.is_set():
+                        break
+                    hilo = self.sio.start()
+                while hilo.is_alive() and not parar.is_set():
+                    hilo.join(timeout=1.0)
+                if parar.is_set():
+                    break
+                if self.sio.duracion_de_la_ultima_conexion() >= self.CONEXION_ESTABLE_SECONDS:
+                    self._reintentos.reiniciar()
+            except Exception as e:
+                logger.error(f"Error en el intento de conexión de Socket.IO: {e}", exc_info=True)
+            if self._reintentos.esperar(parar):
+                break
+        logger.debug("Hilo de reconexión de Socket.IO terminado.")
+
+    def _dar_una_vuelta(self):
+        estado = None
+        try:
+            estado = self.estado()
+        except Exception as e:
+            self._avisar_fallo("estado", e)
+        if estado is not None:
+            self._dar_paso(self._confirmar_actualizacion, estado)
+            self._dar_paso(self._dejar_latido_en_el_log, estado)
+            self._dar_paso(self._publicar_estado, estado)
+        self._dar_paso(self._atender_la_red)
+        self._dar_paso(self._vigilar_la_config_del_broker)
+
+    def _dar_paso(self, paso, *args):
+        """Un paso que falla no puede frenar a los demás ni al servicio."""
+        try:
+            paso(*args)
+        except Exception as e:
+            self._avisar_fallo(paso.__name__, e)
+
+    def _avisar_fallo(self, nombre, error):
+        # Como mucho una vez por minuto por paso: el bucle da una vuelta por
+        # segundo y un fallo que se repite llenaría el log.
+        ahora = time.monotonic()
+        ultimo = self._fallos_avisados.get(nombre)
+        if ultimo is not None and ahora - ultimo < 60:
+            return
+        self._fallos_avisados[nombre] = ahora
+        logger.error(f"Error en el bucle del servicio ({nombre}): {error}", exc_info=True)
+
+    def _atender_la_red(self):
+        """Reacciona cuando el sistema avisa que volvió o cambió la red."""
+        novedad = self._monitor.novedad()
+        hay_red = self._monitor.hay_red()
+        if hay_red is False and self._habia_red is not False:
+            logger.warning("Red: el equipo se quedó sin red")
+        self._habia_red = hay_red
+        if novedad is None:
+            return
+
+        logger.info(f"Red: {novedad}")
+        mqtt = self.sio.rabbit_handler
+        # En los dos casos vale la pena probar ya, sin cumplir la espera.
+        self._reintentos.adelantar()
+        if novedad == VOLVIO_LA_RED:
+            mqtt.adelantar_reintento(novedad)
+        elif novedad == CAMBIO_DE_RED:
+            # Los sockets de la red anterior quedaron muertos aunque parezcan
+            # abiertos: no se espera a que venza su ping.
+            self.sio.reconectar(novedad)
+            mqtt.reconectar(novedad)
+
+    def _vigilar_la_config_del_broker(self):
+        """
+        Recicla Socket.IO cuando hace falta que el servidor vuelva a mandar
+        `start_rabbit`, que es la única forma de recibir la configuración del
+        broker MQTT:
+
+        - El broker rechazó las credenciales: hacen falta unas nuevas.
+        - Socket.IO lleva un rato conectado y el servidor nunca mandó
+          `start_rabbit` por esta conexión.
+
+        Cada motivo con su dosificador: reciclar corta un canal sano, así que
+        se hace espaciado, y sin tope de intentos (el servidor puede tardar
+        horas en arreglarse y el equipo tiene que seguir probando).
+        """
+        if not self.sio.estado()["conectado"]:
+            # Sin conexión no hay nada que reciclar: el próximo intento ya trae
+            # su `start_rabbit`.
+            return
+
+        mqtt = self.sio.rabbit_handler
+        if mqtt.esta_conectado():
+            self._reciclado_por_credenciales.reiniciar()
+        elif mqtt.necesita_credenciales():
+            if self._reciclado_por_credenciales.permite():
+                self.sio.reconectar("el broker rechazó las credenciales")
+            return
+
+        esperando = self.sio.segundos_esperando_start_rabbit()
+        if esperando is None:
+            self._reciclado_sin_start_rabbit.reiniciar()
+        elif (esperando >= self.SEGUNDOS_SIN_START_RABBIT
+              and self._reciclado_sin_start_rabbit.permite()
+              # Sin vincular el servidor no lo manda, y está bien.
+              and self.configberry.is_comercio_adoptado()):
+            self.sio.reconectar(
+                f"el servidor no mandó la configuración del broker en {esperando:.0f}s")
+
+    def _confirmar_actualizacion(self, estado):
+        # Primera conexión efectiva: el servicio anda de verdad, así que si
+        # veníamos de actualizar, la damos por buena y se borra el respaldo. Si
+        # nunca llegamos acá, al tercer arranque fallido el binario anterior
+        # vuelve solo.
+        if self._update_confirmed or not estado["sio_connected"]:
+            return
+        self._update_confirmed = True
+        try:
+            from fiscalberry.common.updater.service import on_services_ready
+            on_services_ready()
+        except Exception as e:
+            logger.debug(f"No se pudo confirmar la actualización: {e}")
+
+    def _dejar_latido_en_el_log(self, estado):
+        # Un servicio sano e inactivo no escribe NADA, así que un log sin
+        # líneas no distingue "anduvo toda la noche" de "Android lo mató a los
+        # 10 minutos". Con esto, la última marca de tiempo dice hasta cuándo
+        # estuvo vivo, y en qué estado — que es justo lo que hace falta para
+        # diagnosticar el comportamiento con la pantalla apagada. El primero
+        # sale enseguida: deja constancia de que el ciclo arrancó.
+        ahora = time.monotonic()
+        if (self._ultimo_latido is not None
+                and ahora - self._ultimo_latido < self.HEARTBEAT_LOG_SECONDS):
+            return
+        self._ultimo_latido = ahora
+        minutos = int((ahora - self._inicio) / 60)
+        sio = estado["sio"]
+        socketio = f"conectado por {sio['transporte']}" if sio["conectado"] else "DESCONECTADO"
+        mqtt = "conectado" if estado["mqtt_connected"] else "DESCONECTADO"
+        red = {True: "sí", False: "NO"}.get(estado["red"], "sin datos")
+        logger.info(
+            f"Servicio vivo (hace {minutos} min) | SocketIO: {socketio} | "
+            f"MQTT: {mqtt} | red: {red}"
+        )
 
     def _start_updater(self):
         """
@@ -521,36 +735,11 @@ class ServiceController:
         self._stop_updater()
         self._stop_heartbeat()
         self._stop_print_spooler()
-
-        self.sio.stop()
-        
-        if self.socketio_thread and self.socketio_thread.is_alive():
-            # Dar tiempo para que termine limpiamente
-            for _ in range(5):  # Esperar hasta 5 segundos en incrementos de 1 segundo
-                if not self.socketio_thread.is_alive():
-                    break
-                time.sleep(1)
-                    
-            if self.socketio_thread.is_alive():
-                logger.warning("SIO thread did not stop within the timeout period.")
-        else:
-            logger.debug("SIO thread already stopped or not started.")
-                
-        # Detener el hilo de discover si está activo
-        if self.discover_thread and self.discover_thread.is_alive():
-            logger.debug("Stopping discover thread...")
-            self.discover_thread.join(timeout=2)
-            if self.discover_thread.is_alive():
-                logger.warning("Discover thread did not stop within the timeout period.")
-        else:
-            logger.debug("Discover thread already stopped or not started.")
-                
+        self._cerrar_conexiones()
         logger.info("SIO services stopped (CLI mode).")
-        
+
         # Para CLI usamos sys.exit(0)
         sys.exit(0)
-        
-        return True  # Esta línea ya no se ejecutará, pero la dejamos por compatibilidad
 
     def stop_for_gui(self):
         """Detiene el bucle de servicios específicamente para modo GUI."""
@@ -559,32 +748,9 @@ class ServiceController:
         self._stop_updater()
         self._stop_heartbeat()
         self._stop_print_spooler()
-
-        self.sio.stop()
-        
-        if self.socketio_thread and self.socketio_thread.is_alive():
-            # Dar tiempo para que termine limpiamente
-            for _ in range(5):  # Esperar hasta 5 segundos en incrementos de 1 segundo
-                if not self.socketio_thread.is_alive():
-                    break
-                time.sleep(1)
-                    
-            if self.socketio_thread.is_alive():
-                logger.warning("SIO thread did not stop within the timeout period.")
-        else:
-            logger.debug("SIO thread already stopped or not started.")
-                
-        # Detener el hilo de discover si está activo
-        if self.discover_thread and self.discover_thread.is_alive():
-            logger.debug("Stopping discover thread...")
-            self.discover_thread.join(timeout=2)
-            if self.discover_thread.is_alive():
-                logger.warning("Discover thread did not stop within the timeout period.")
-        else:
-            logger.debug("Discover thread already stopped or not started.")
-                
+        self._cerrar_conexiones()
         logger.info("SIO services stopped (GUI mode).")
-        
+
         # Para GUI NO intentar cerrar Kivy desde aquí - evitar recursión
         # La aplicación GUI debe manejar su propio cierre desde on_stop()
         return True
@@ -598,36 +764,28 @@ class ServiceController:
         # CLI, el proceso, aunque el spooler siga esperando al trabajo en vuelo.
         self._stop_print_spooler()
         self._stop_event.set()
+        self._cerrar_conexiones()
+        logger.debug("SIO services stopped.")
 
-        self.sio.stop()
-        
-        if self.socketio_thread and self.socketio_thread.is_alive():
-            # Dar tiempo para que termine limpiamente
-            for _ in range(5):  # Esperar hasta 5 segundos en incrementos de 1 segundo
-                if not self.socketio_thread.is_alive():
-                    break
-                time.sleep(1)
-                    
-            if self.socketio_thread.is_alive():
+        return True
+
+    def _cerrar_conexiones(self):
+        """Lo que sigue a activar `_stop_event`, igual para todas las formas de detener."""
+        with self._conexion_lock:
+            self.sio.stop()
+
+        hilo = self.socketio_thread
+        if hilo and hilo.is_alive() and hilo is not threading.current_thread():
+            hilo.join(timeout=5)
+            if hilo.is_alive():
                 logger.warning("SIO thread did not stop within the timeout period.")
-        else:
-            logger.debug("SIO thread already stopped or not started.")
-                
-        # Detener el hilo de discover si está activo
+
         if self.discover_thread and self.discover_thread.is_alive():
             logger.debug("Stopping discover thread...")
             self.discover_thread.join(timeout=2)
             if self.discover_thread.is_alive():
                 logger.warning("Discover thread did not stop within the timeout period.")
-        else:
-            logger.debug("Discover thread already stopped or not started.")
-                
+
         # No dejar un estado que diga "conectado" con el servicio ya detenido.
-        clear_status()
-
-        logger.debug("SIO services stopped.")
-
-        return True
-
-
-
+        with self._estado_lock:
+            clear_status()
