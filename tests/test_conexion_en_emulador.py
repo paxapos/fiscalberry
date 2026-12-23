@@ -11,6 +11,8 @@ Fiscalberry de escritorio en tests/integracion/test_etapa_de_conexion.py.
 import configparser
 import json
 import os
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -676,3 +678,124 @@ def test_si_la_red_no_vuelve_queda_a_la_vista_como_estaba(adb, tmp_path, monkeyp
     assert "wlan0 inet 10.0.2.16/24" in salida
     assert "modo avión: 1" in salida
     assert "últimos eventos de sonda" in salida
+
+
+# --- probar_en_emulador.sh: la app no llega nunca al servidor de verdad -------------
+
+# Un equipo recién creado, con su red prendida. Al reiniciarlo deja de
+# responder (124, como un `adb` que pasó su límite) y el script termina ahí.
+ADB_DEL_SCRIPT = r"""
+import json, os, re, socket, sys
+AQUI = os.path.dirname(os.path.abspath(__file__))
+CONFIG = "/data/data/com.paxapos.fiscalberry/files/Fiscalberry/config.ini"
+EN_DISCO = os.path.join(AQUI, "config.ini")
+argumentos = sys.argv[1:]
+existe = lambda nombre: os.path.exists(os.path.join(AQUI, nombre))
+anotar = lambda nombre, texto="": open(os.path.join(AQUI, nombre), "a").write(texto)
+anotar("comandos", " ".join(argumentos) + "\n")
+if existe("reiniciado"):
+    sys.exit(124)
+if argumentos[0] == "reboot":
+    anotar("reiniciado")
+elif argumentos[0] == "install":
+    print("Success")
+elif argumentos[0] == "logcat":
+    print("I python: Start application main loop\nI python: Equipo sin vincular")
+elif argumentos[0] == "shell":
+    comando = " ".join(argumentos[1:])
+    if "ro.build.version.sdk" in comando:
+        print("30")
+    elif "sys.boot_completed" in comando:
+        print("1")
+    elif comando.startswith("ps -A"):
+        print("system 500 1 0 0 x 0 S system_server\nu0 900 1 0 0 x 0 S com.paxapos.fiscalberry")
+    elif comando.startswith("find "):
+        print(CONFIG)
+    elif comando.startswith("ping "):
+        print(os.environ["LO_QUE_DICE_PING"])
+    elif comando.startswith("svc wifi disable"):
+        anotar("sin-red")
+    elif comando.startswith("echo sonda-") and not existe("sin-red"):
+        marca, puerto = re.match(r"echo (\S+) \| nc -w 3 10.0.2.2 (\d+)", comando).groups()
+        with socket.create_connection(("127.0.0.1", int(puerto)), 3) as conexion:
+            conexion.sendall(marca.encode())
+    elif comando == f"cat '{CONFIG}'":
+        print(open(EN_DISCO).read(), end="")
+    elif comando == f"cat > '{CONFIG}'":
+        nuevo = sys.stdin.read()
+        if "NO_SE_ESCRIBE" not in os.environ:
+            open(EN_DISCO, "w").write(nuevo)
+    elif comando.startswith("printf ") and f">> '{CONFIG}'" in comando:
+        open(EN_DISCO, "a").write("\n[Paxaprinter]\ntenant = emulador-ci\n")
+"""
+NO_RESUELVE = "ping: unknown host example.com"
+
+
+@pytest.fixture
+def correr_el_script(tmp_path):
+    carpeta = tmp_path / "bin"
+    carpeta.mkdir()
+    (carpeta / "adb.py").write_text(ADB_DEL_SCRIPT, encoding="utf-8")
+    (carpeta / "config.ini").write_text(CONFIG_DE_LA_APP.split("[Paxaprinter]")[0],
+                                        encoding="utf-8")
+    for nombre, cuerpo in (
+            ("adb", f"exec '{sys.executable}' '{carpeta}/adb.py' \"$@\""),
+            ("sleep", f"exec {shutil.which('sleep')} 0.2")):
+        guion = carpeta / nombre
+        guion.write_text(f"#!/bin/sh\n{cuerpo}\n", encoding="utf-8")
+        guion.chmod(0o755)
+
+    def correr(ping=NO_RESUELVE, **entorno):
+        resultado = subprocess.run(
+            ["bash", os.path.join(_RAIZ, "build_tools", "probar_en_emulador.sh"), "app.apk",
+             str(tmp_path / "salida")],
+            env={**os.environ, "PATH": f"{carpeta}{os.pathsep}{os.environ['PATH']}",
+                 "PYTHON": sys.executable, "LO_QUE_DICE_PING": ping, **entorno},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        comandos = (carpeta / "comandos").read_text(encoding="utf-8").splitlines()
+        config = (carpeta / "config.ini").read_text(encoding="utf-8")
+        return resultado, comandos, config
+
+    return correr
+
+
+def _instalo(comandos):
+    return any(comando.startswith("install") for comando in comandos)
+
+
+def test_al_vincularlo_el_equipo_deja_de_apuntar_al_servidor_de_verdad(correr_el_script):
+    """Después de vincularlo se lo reinicia, y al arrancar puede volver con red."""
+    resultado, comandos, config = correr_el_script()
+
+    assert "reboot" in comandos, resultado.stdout
+    assert _leer(config)["SERVIDOR"]["sio_host"] == "http://192.0.2.1"
+    assert _leer(config)["Paxaprinter"]["tenant"] == "emulador-ci"
+    assert "beta.paxapos.com" not in config
+    assert ("el emulador quedó sin red (no resuelve nombres y sus conexiones TCP no llegan "
+            "a esta máquina)") in resultado.stdout
+
+
+def test_si_no_se_lo_pudo_apuntar_a_otro_lado_no_se_lo_reinicia(correr_el_script):
+    resultado, comandos, _config = correr_el_script(NO_SE_ESCRIBE="1")
+
+    assert resultado.returncode == 1
+    assert "reboot" not in comandos
+    assert "FALLA no se pudo escribir la vinculación de prueba" in resultado.stdout
+
+
+@pytest.mark.parametrize("ping", ["PING example.com (93.184.216.34) 56(84) bytes of data.", ""])
+def test_sin_saber_que_el_emulador_no_resuelve_nombres_no_se_instala_la_app(
+        correr_el_script, ping):
+    resultado, comandos, _config = correr_el_script(ping)
+
+    assert resultado.returncode == 1
+    assert not _instalo(comandos)
+    assert "-dns-server 192.0.2.1" in resultado.stdout
+
+
+def test_sin_la_sonda_no_se_afirma_nada_de_las_conexiones_tcp(correr_el_script):
+    resultado, comandos, _config = correr_el_script(PYTHON=shutil.which("false"))
+
+    assert _instalo(comandos), resultado.stdout
+    assert "conexiones TCP no llegan" not in resultado.stdout
+    assert "no se sabe si sus conexiones TCP salen" in resultado.stdout

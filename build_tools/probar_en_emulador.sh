@@ -4,8 +4,12 @@
 #   build_tools/probar_en_emulador.sh <app.apk> [carpeta_de_salida]
 #
 # La usa .github/workflows/android-play.yml, pero sirve igual con cualquier
-# emulador o equipo conectado por adb (necesita `adb root`, o sea una imagen
-# que no sea "Google Play").
+# emulador conectado por adb que cumpla dos cosas:
+#
+#   - `adb root`, o sea una imagen que no sea "Google Play";
+#   - arrancado con `-dns-server 192.0.2.1`, una dirección que no contesta. Sin
+#     eso la app podría registrar equipos de prueba en el servidor de PaxaPos,
+#     y el script no la instala.
 #
 # Comprueba lo que ningún test de escritorio puede comprobar:
 #
@@ -36,10 +40,10 @@
 # El emulador queda SIN red a propósito hasta la última etapa: la app no
 # vinculada intentaría registrarse contra el servidor de PaxaPos en cada
 # corrida. De paso se prueba que arranca sin conexión. La vinculación se simula
-# escribiendo un tenant de mentira en el config.ini de la app (por eso hace
-# falta `adb root`). En la última etapa la red vuelve, pero el emulador sigue
-# sin poder resolver nombres de Internet (el workflow lo arranca con un DNS que
-# no contesta) y la app se apunta a esta máquina por su dirección.
+# escribiendo en el config.ini de la app (por eso hace falta `adb root`) un
+# tenant de mentira y, como servidor, una dirección que no contesta. En la
+# última etapa la red vuelve, pero el emulador sigue sin poder resolver nombres
+# de Internet y la app se apunta a esta máquina por su dirección.
 #
 # Deja en la carpeta de salida capturas de pantalla y el logcat de cada etapa, y
 # a la salida un resumen de lo que hace falta para entender una falla.
@@ -163,18 +167,36 @@ resumen_de() {
 }
 captura() { adb exec-out screencap -p > "$SALIDA/$1.png" 2>/dev/null || true; }
 
-# resuelve_nombres: ¿el equipo resuelve un nombre de Internet? (`ping` muestra
-# la dirección en su primera línea aunque después nadie le conteste). Es lo que
-# no puede pasar nunca en esta prueba: sin nombres, la app no llega a PaxaPos.
-resuelve_nombres() { adb shell "ping -c 1 -W 3 example.com 2>&1" 2>/dev/null | con "^PING "; }
+# Reservada para documentación: ahí no hay nadie.
+DIRECCION_QUE_NO_CONTESTA="192.0.2.1"
+
+# no_resuelve_nombres: ¿`ping` dijo que no pudo con un nombre de Internet? Sin
+# nombres, la app no llega a PaxaPos. Que no diga nada no prueba que no
+# resuelva. Lo que dijo queda en PING.
+PING=""
+no_resuelve_nombres() {
+    PING="$(adb shell "ping -c 1 -W 3 example.com 2>&1" 2>/dev/null | tr -d '\r')"
+    con -E '^([^ ]*/)?ping: .*example\.com' <<< "$PING"
+}
+# seguro_que_no_resuelve: lo mismo, con otra oportunidad si adb no contestó bien.
+seguro_que_no_resuelve() {
+    local intento
+    for intento in 1 2 3; do
+        no_resuelve_nombres && return 0
+        sleep 5
+    done
+    return 1
+}
 
 # llega_al_anfitrion: ¿una conexión TCP abierta desde el equipo llega a esta
 # máquina (10.0.2.2 para el emulador)? Lo dice quien la recibe, no el equipo:
 # que no resuelva nombres no prueba que la red esté cortada. La "sonda" es una
-# impresora de mentira que anota lo que le mandan.
+# impresora de mentira que anota lo que le mandan. Que no llegue nada solo dice
+# algo si antes, con la red prendida, llegó (SONDA_SIRVE).
 SONDA_EVENTOS="$SALIDA/sonda.jsonl"
 PUERTO_SONDA=""
 PID_SONDA=""
+SONDA_SIRVE=0
 levantar_sonda() {
     PUERTO_SONDA="$("$PYTHON" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' 2>/dev/null)"
     [ -n "$PUERTO_SONDA" ] || return 1
@@ -183,7 +205,9 @@ levantar_sonda() {
     PID_SONDA=$!
     trap 'kill "$PID_SONDA" 2>/dev/null' EXIT
     sleep 1
-    kill -0 "$PID_SONDA" 2>/dev/null
+    kill -0 "$PID_SONDA" 2>/dev/null && return 0
+    PID_SONDA=""
+    return 1
 }
 llega_al_anfitrion() {
     [ -n "$PID_SONDA" ] || return 1
@@ -209,7 +233,7 @@ cortar_la_red() {
         adb shell settings put global airplane_mode_on 1 >/dev/null 2>&1 || true
         adb shell am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true >/dev/null 2>&1 || true
         sleep 5
-        resuelve_nombres && continue
+        no_resuelve_nombres || continue
         llega_al_anfitrion || return 0
     done
     return 1
@@ -347,10 +371,32 @@ desbloquear
 anotar_sistema
 
 # Sin red: ver el comentario de arriba. Si no se puede cortar, no se instala la
-# app: registraría equipos de prueba en el servidor.
-levantar_sonda || echo "  aviso: no se pudo levantar la sonda de red (¿falta $PYTHON?)"
+# app: registraría equipos de prueba en el servidor. Y cortarla no alcanza,
+# porque puede volver sola al reiniciar el equipo: tampoco se instala si, con la
+# red todavía prendida, el emulador resuelve nombres de Internet.
+if levantar_sonda; then
+    if esperar 60 llega_al_anfitrion; then
+        SONDA_SIRVE=1
+    else
+        echo "  aviso: con la red prendida, las conexiones TCP del emulador no llegan a esta máquina"
+    fi
+else
+    echo "  aviso: no se pudo levantar la sonda de red (¿falta $PYTHON?)"
+fi
+if ! seguro_que_no_resuelve; then
+    echo "  \`ping example.com\` dijo: ${PING:-(nada)}"
+    falla "no es seguro que el emulador no llegue a Internet: no se instala la app. Hay que arrancarlo con -dns-server $DIRECCION_QUE_NO_CONTESTA"
+    echo
+    echo "RESULTADO: $FALLAS falla/s en Android API $API"
+    exit 1
+fi
 if cortar_la_red; then
-    bien "el emulador quedó sin red (no resuelve nombres y sus conexiones TCP no llegan a esta máquina)"
+    if [ "$SONDA_SIRVE" -eq 1 ]; then
+        bien "el emulador quedó sin red (no resuelve nombres y sus conexiones TCP no llegan a esta máquina)"
+    else
+        bien "el emulador no resuelve nombres de Internet"
+        echo "  aviso: sin una sonda que ande, no se sabe si sus conexiones TCP salen"
+    fi
 else
     adb shell 'dumpsys connectivity 2>/dev/null | grep -m1 -i "Active default network"; ip -o -4 addr show 2>/dev/null | grep -v " lo "' 2>/dev/null | sed 's/^/    /'
     falla "no se pudo dejar el emulador sin red: no se instala la app"
@@ -441,20 +487,30 @@ sistema_estable sin-vincular
 
 # ---------------------------------------------------------------------------
 etapa "Vinculación simulada"
-if [ -n "$CONFIG" ]; then
-    # Un comercio de mentira: alcanza para que la app se considere vinculada.
-    # Sin red no llega a ningún servidor; el servicio queda reintentando.
-    if adb shell "cat '$CONFIG'" | con -F "[Paxaprinter]"; then
-        falla "el equipo recién instalado ya tiene una sección [Paxaprinter] en $CONFIG"
-    fi
-    adb shell "printf '\n[Paxaprinter]\ntenant = emulador-ci\n' >> '$CONFIG'"
-    if adb shell "cat '$CONFIG'" | con "emulador-ci"; then
-        bien "equipo vinculado a un comercio de prueba"
-    else
-        falla "no se pudo escribir la vinculación de prueba en $CONFIG"
-    fi
-else
+# Un tenant de mentira: alcanza para que la app se considere vinculada. Y otro
+# servidor: vinculada, la app se registra apenas arranca, y con el reinicio que
+# viene la red puede volver. El servicio queda reintentando. Se escribe sobre el
+# mismo archivo, que así conserva dueño, permisos y etiqueta.
+SERVIDOR_DE_MENTIRA="http://$DIRECCION_QUE_NO_CONTESTA"
+leer_config() { adb shell "cat '$CONFIG'" 2>/dev/null | tr -d '\r'; }
+if [ -z "$CONFIG" ]; then
     falla "sin config.ini no se puede simular la vinculación"
+    terminar
+fi
+original="$(leer_config)"
+if con -F "[Paxaprinter]" <<< "$original"; then
+    falla "el equipo recién instalado ya tiene una sección [Paxaprinter] en $CONFIG"
+fi
+{
+    sed -E "s|^[[:space:]]*sio_host[[:space:]]*[=:].*|sio_host = $SERVIDOR_DE_MENTIRA|" <<< "$original"
+    printf '\n[Paxaprinter]\ntenant = emulador-ci\n'
+} | adb shell "cat > '$CONFIG'"
+escrito="$(leer_config)"
+if con -xF "tenant = emulador-ci" <<< "$escrito" && con -xF "sio_host = $SERVIDOR_DE_MENTIRA" <<< "$escrito"; then
+    bien "equipo vinculado a un tenant de prueba y apuntado a una dirección que no contesta"
+else
+    falla "no se pudo escribir la vinculación de prueba en $CONFIG"
+    terminar
 fi
 
 ARRANQUE="Comercio adoptado. Iniciando servicios"
@@ -477,8 +533,8 @@ else
     agrandar_logcat
     desbloquear
     anotar_sistema
-    if resuelve_nombres; then
-        falla "después del reinicio el emulador volvió a tener red: no se sigue"
+    if ! seguro_que_no_resuelve; then
+        falla "después del reinicio no es seguro que el emulador no llegue a Internet (\`ping example.com\` dijo: ${PING:-nada}): no se sigue"
         terminar
     fi
     if llega_al_anfitrion; then
