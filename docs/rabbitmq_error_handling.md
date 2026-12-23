@@ -18,6 +18,16 @@
 >   tickets que esperan. Cuando la impresora vuelve, sale todo sin más espera.
 >   Las esperas usan el reloj monotónico: un cambio de hora del equipo no las
 >   altera. Reemplaza al circuit breaker por impresora, que ya no existe.
+> - **Envío colgado: la impresora no queda muda** (`common/print_spooler.py`,
+>   `_soltar_colgados`). Si el envío de un ticket lleva más de 5 minutos sin
+>   volver (driver sin plazo de escritura, llamada nativa trabada), la pantalla
+>   muestra "La impresora no responde", el servidor recibe un fallo no final y
+>   la impresora sigue con los demás tickets. Ese ticket **no se manda otra
+>   vez** mientras su envío siga vivo: si la impresora reacciona sale una sola
+>   vez, y si el envío termina con error se reintenta como cualquier otro. Con
+>   3 envíos colgados a la vez, a esa impresora no se le manda nada más hasta
+>   que alguno vuelva. Reiniciar los servicios no cambia nada de esto: el
+>   spooler queda en pausa y se reanuda el mismo.
 > - **ErrorPublisher no bloqueante** (`common/rabbitmq/error_publisher.py`):
 >   `publish_error()` encola y retorna de inmediato; un worker de fondo publica a
 >   `fiscalberry/errors/{tenant}`. Nunca bloquea impresión, **sanea** datos

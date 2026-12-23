@@ -8,13 +8,13 @@ import time
 import queue
 from fiscalberry.common.FiscalberryComandos import FiscalberryComandos
 from fiscalberry.common.Configberry import Configberry
-from fiscalberry.common.print_spooler import PermanentJobError, compute_job_id
+from fiscalberry.common.print_spooler import PermanentJobError, TrabajoColgado, compute_job_id
 from fiscalberry.common.confirmacion_impresion import errores_en_resultado
 from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.EscPComandos import EscPComandos
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.printer_error_detector import PrinterErrorDetector, analyze_printer_response
-from fiscalberry.common.printer_health import get_printer_health
+from fiscalberry.common.printer_health import NO_RESPONDE, PrinterProblem, get_printer_health
 from escpos import printer
 from queue import Queue
 import traceback
@@ -865,6 +865,21 @@ def _carril_de_impresora(printer_name):
     return (driver,) + destino
 
 
+def _avisar_fallo(confirmador):
+    """Callback `on_failure` del spooler: le avisa al servidor y, si el envío
+    quedó colgado, también a la pantalla.
+
+    Las demás fallas ya las anota _spooler_print_fn al salir con la excepción;
+    de un envío colgado no sale nada, y sin esto la impresora se vería sana.
+    """
+    def avisar(job_id, ticket, exc, intentos, final):
+        if isinstance(exc, TrabajoColgado) and isinstance(ticket, dict):
+            get_printer_health().reportar_falla(
+                ticket.get("printerName"), PrinterProblem(NO_RESPONDE, str(exc)))
+        confirmador.reportar_fallo(job_id, ticket, exc, intentos, final)
+    return avisar
+
+
 def print_status_snapshot():
     """
     Estado de impresión para la pantalla: problemas activos por impresora (con
@@ -907,7 +922,7 @@ def get_print_spooler():
         _print_spooler = DurablePrintSpooler(
             _spooler_print_fn,
             on_success=confirmador.reportar_exito,
-            on_failure=confirmador.reportar_fallo,
+            on_failure=_avisar_fallo(confirmador),
             on_discard=confirmador.reportar_descartado,
             lane_fn=_carril_de_impresora)
         return _print_spooler

@@ -21,6 +21,8 @@ Qué hace este spooler:
      caída se prueba con UN trabajo por espera, haya los que haya en la cola
      (ver _elegir y _registrar_fallo). Se mide con el reloj monotónico y vive
      en memoria: un cambio de hora del equipo no adelanta ni atrasa nada.
+     Un envío que no vuelve nunca tampoco deja muda a su impresora: pasado un
+     plazo el carril sigue con los demás trabajos (ver _soltar_colgados).
   3. Dedup por job_id: MQTT QoS1 es "al menos una vez" y puede reentregar el mismo
      mensaje -> INSERT OR IGNORE evita imprimir dos veces el mismo ticket. Mientras
      el trabajo está en la cola protege la fila; una vez impreso (y borrado) lo
@@ -82,6 +84,22 @@ IDLE_WAIT = 60.0
 _INTERVALO_AVISOS = 300.0
 
 
+# Un envío que lleva más que esto en la impresora se da por colgado (ver
+# DurablePrintSpooler._soltar_colgados). Supera con margen al envío legítimo
+# más lento: un ticket de 2 MB por Bluetooth, o los 90 s que se le dan a la
+# cola de Windows.
+EN_VUELO_MAX = 300.0
+
+# Envíos colgados que se toleran a la vez en un carril. El hilo de un envío
+# colgado no se puede cortar, y cada trabajo que se le manda a un driver que se
+# cuelga siempre deja uno más: con este tope el carril deja de mandarle.
+MAX_HILOS_COLGADOS = 3
+
+
+class TrabajoColgado(Exception):
+    """El envío de un trabajo lleva más de EN_VUELO_MAX sin volver."""
+
+
 class _AvisoEspaciado:
     """Deja pasar un aviso y calla los siguientes durante `intervalo` segundos."""
 
@@ -107,6 +125,23 @@ class _Carril:
         self.libre_en = 0.0        # time.monotonic() desde el que se vuelve a probar
         self.rowid_fallido = 0     # el último trabajo que falló
         self.aviso = _AvisoEspaciado()
+
+
+class _EnVuelo:
+    """Un trabajo que se está imprimiendo, con el hilo que lo imprime."""
+
+    __slots__ = ("rowid", "job_id", "payload", "attempts", "printer_name", "carril",
+                 "hilo", "desde")
+
+    def __init__(self, rowid, job_id, payload, attempts, printer_name, carril):
+        self.rowid = rowid
+        self.job_id = job_id
+        self.payload = payload
+        self.attempts = attempts
+        self.printer_name = printer_name
+        self.carril = carril
+        self.hilo = None           # None: reservado, el hilo todavía no arrancó
+        self.desde = time.monotonic()
 
 
 def _filtro_impresoras(nombres):
@@ -139,7 +174,7 @@ class DurablePrintSpooler:
                  base_delay=5.0, max_delay=MAX_RETRY_DELAY, idle_wait=IDLE_WAIT,
                  on_success=None, on_failure=None, on_discard=None,
                  done_retention=DONE_RETENTION, done_max_rows=DONE_MAX_ROWS,
-                 done_min_rows=DONE_MIN_ROWS, lane_fn=None):
+                 done_min_rows=DONE_MIN_ROWS, lane_fn=None, en_vuelo_max=EN_VUELO_MAX):
         """
         print_fn: callable(ticket_dict) -> imprime; lanza excepción si falla.
             Se llama desde el hilo del carril de la impresora: puede correr a la
@@ -181,6 +216,8 @@ class DurablePrintSpooler:
             re-encolan al reiniciar el proceso (ver _recover_on_start), así que un
             "apagar y prender" siempre recupera todo lo pendiente.
         idle_wait: cada cuánto se asoma el despachador sin que nadie lo despierte.
+        en_vuelo_max: segundos tras los que un envío que no vuelve se da por
+            colgado (ver _soltar_colgados).
         """
         self._print_fn = print_fn
         self._on_success = on_success
@@ -196,16 +233,21 @@ class DurablePrintSpooler:
         self._last_done_purge = 0.0
         self._idle_wait = idle_wait
         self._lane_fn = lane_fn
+        self._en_vuelo_max = en_vuelo_max
         self._lock = threading.Lock()
         self._wake = threading.Event()
-        # carril -> hilo que está imprimiendo en él (None: reservado, el hilo
-        # todavía no arrancó). Se lee y se escribe con self._lock tomado.
+        # Los tres que siguen se leen y se escriben con self._lock tomado.
+        # carril -> _EnVuelo, el trabajo que ocupa el carril.
         self._en_vuelo = {}
-        # carril -> _Carril, solo los que vienen fallando. Con self._lock tomado.
+        # carril -> [_EnVuelo], los envíos colgados: el carril siguió sin ellos,
+        # pero cada trabajo sigue siendo de su hilo hasta que vuelva.
+        self._colgados = {}
+        # carril -> _Carril, solo los que vienen fallando.
         self._carriles = {}
-        # time.monotonic() del próximo carril que termina su espera (None: ninguno
-        # espera). Lo deja _claim_next para que el despachador duerma hasta ahí.
-        self._proximo_reintento = None
+        # time.monotonic() en que el despachador tiene algo que hacer aunque
+        # nadie lo despierte: un carril termina su espera o un envío pasa a
+        # estar colgado (None: nada). Lo deja _claim_next.
+        self._proximo_despertar = None
         self._aviso_despachador = _AvisoEspaciado()
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         try:
@@ -450,9 +492,11 @@ class DurablePrintSpooler:
             carriles.setdefault(self._carril(printer_name), []).append(printer_name)
         return carriles
 
-    def _elegir(self, nombres, estado, ahora):
+    def _elegir(self, nombres, colgados, estado, ahora):
         """El trabajo que le toca a un carril libre, o None si el carril está
         esperando para volver a probar. Llamar con self._lock tomado.
+
+        Los trabajos de `colgados` no cuentan: son de su hilo hasta que vuelva.
 
         Carril sano: el más viejo. Carril que viene fallando: se prueba con el
         que sigue al último que falló (dando la vuelta), así un trabajo que
@@ -462,6 +506,9 @@ class DurablePrintSpooler:
         fallo seguido es de la impresora, y se respeta la espera.
         """
         filtro, params = _filtro_impresoras(nombres)
+        if colgados:
+            filtro += " AND rowid NOT IN (%s)" % ",".join("?" * len(colgados))
+            params += tuple(vuelo.rowid for vuelo in colgados)
         consulta = ("SELECT rowid, job_id, payload, attempts, printer_name FROM jobs "
                     "WHERE status='pending' AND " + filtro)
         if estado is None:
@@ -481,33 +528,71 @@ class DurablePrintSpooler:
     def _claim_next(self):
         """Toma el trabajo que sigue de un carril LIBRE y ocupa ese carril.
 
-        Devuelve (rowid, job_id, payload, attempts, printer_name, carril), o None
-        si no hay nada para imprimir ahora: la cola está vacía, las impresoras
-        con trabajos ya están imprimiendo, o vienen fallando y esperan.
+        Devuelve el _EnVuelo del trabajo tomado, o None si no hay nada para
+        imprimir ahora: la cola está vacía, las impresoras con trabajos ya
+        están imprimiendo, o vienen fallando y esperan.
         """
         ahora = time.monotonic()
-        proximo = None
         with self._lock:
+            # Cuándo vence el plazo del envío más viejo de los que están en vuelo.
+            proximo = min((vuelo.desde + self._en_vuelo_max
+                           for vuelo in self._en_vuelo.values()), default=None)
             carriles = self._nombres_por_carril()
             for carril in [c for c in self._carriles
                            if c not in carriles and c not in self._en_vuelo]:
                 del self._carriles[carril]      # ya no le queda nada: se olvida
             for carril, nombres in carriles.items():
-                if carril in self._en_vuelo:
+                colgados = self._colgados.get(carril, ())
+                if carril in self._en_vuelo or len(colgados) >= MAX_HILOS_COLGADOS:
                     continue
                 estado = self._carriles.get(carril)
-                fila = self._elegir(nombres, estado, ahora)
+                fila = self._elegir(nombres, colgados, estado, ahora)
                 if fila is not None:
-                    self._en_vuelo[carril] = None
-                    return tuple(fila) + (carril,)
+                    vuelo = self._en_vuelo[carril] = _EnVuelo(*fila, carril)
+                    return vuelo
                 if estado is not None and estado.libre_en > ahora:
                     proximo = estado.libre_en if proximo is None else min(proximo, estado.libre_en)
-            self._proximo_reintento = proximo
+            self._proximo_despertar = proximo
         return None
+
+    def _soltar_colgados(self):
+        """Da por colgados los envíos que llevan más de en_vuelo_max sin volver.
+
+        Hay drivers sin plazo de escritura, y cualquier llamada nativa se puede
+        colgar. El hilo no se puede cortar desde afuera, pero su impresora no
+        puede quedar muda por eso: el carril sigue con los demás trabajos.
+
+        El trabajo colgado NO se reintenta mientras su hilo siga vivo: un envío
+        trabado (sin papel, cable flojo) suele terminar cuando la impresora
+        reacciona, y un reintento sería el ticket dos veces. Si el hilo vuelve,
+        su resultado vale como el de cualquier otro (impreso o fallo).
+
+        Se avisa con on_failure, no final: es lo que hace que el problema se
+        vea, porque del hilo colgado no va a salir ninguna excepción.
+        """
+        limite = time.monotonic() - self._en_vuelo_max
+        colgados = []
+        with self._lock:
+            for carril, vuelo in list(self._en_vuelo.items()):
+                if vuelo.hilo is not None and vuelo.desde <= limite:
+                    del self._en_vuelo[carril]
+                    del_carril = self._colgados.setdefault(carril, [])
+                    del_carril.append(vuelo)
+                    colgados.append((vuelo, len(del_carril)))
+        for vuelo, cuantos in colgados:
+            logger.error(
+                "Spooler: el job %s lleva más de %.0f s en la impresora '%s' y no vuelve "
+                "(%d envío/s colgado/s); %s", vuelo.job_id, self._en_vuelo_max,
+                vuelo.printer_name, cuantos,
+                "se sigue con los demás trabajos" if cuantos < MAX_HILOS_COLGADOS
+                else "no se le manda nada más hasta que alguno vuelva")
+            exc = TrabajoColgado("el envío lleva más de %.0f s sin volver" % self._en_vuelo_max)
+            self._notify(self._on_failure, "on_failure", vuelo.job_id,
+                         self._leer_ticket(vuelo.payload), exc, vuelo.attempts + 1, False)
 
     def _espera_ociosa(self):
         """Cuánto duerme el despachador si nadie lo despierta antes."""
-        proximo = self._proximo_reintento
+        proximo = self._proximo_despertar
         if proximo is None:
             return self._idle_wait
         return min(self._idle_wait, max(0.0, proximo - time.monotonic()))
@@ -549,6 +634,7 @@ class DurablePrintSpooler:
             if parar.is_set():
                 break
             try:
+                self._soltar_colgados()
                 tomado = self._claim_next()
                 if tomado is None:
                     self._maybe_log_pending()
@@ -567,39 +653,52 @@ class DurablePrintSpooler:
             if tomado is None:
                 self._wake.wait(timeout=espera)
                 continue
-            self._despachar(*tomado)
+            self._despachar(tomado)
 
-    def _despachar(self, rowid, job_id, payload, attempts, printer_name, carril):
-        args = (rowid, job_id, payload, attempts, printer_name, carril)
-        hilo = threading.Thread(target=self._atender, args=args,
+    def _despachar(self, vuelo):
+        hilo = threading.Thread(target=self._atender, args=(vuelo,),
                                 name="print-spooler-carril", daemon=True)
-        with self._lock:
-            self._en_vuelo[carril] = hilo
         try:
             hilo.start()
         except Exception as e:
-            # Sin hilos disponibles: se imprime acá mismo. Más lento (vuelve el
-            # de a uno), pero el ticket sale.
-            logger.warning("Spooler: no se pudo abrir el carril (%s); se imprime "
-                           "en el despachador", e)
-            self._atender(*args)
+            # Sin hilos disponibles. No se imprime acá: un envío que se cuelga
+            # dejaría sin despachador a todas las impresoras. El trabajo sigue
+            # pendiente y el carril espera antes de volver a probar.
+            with self._lock:
+                del self._en_vuelo[vuelo.carril]
+                estado, espera = self._frenar_carril(vuelo.carril, vuelo.rowid)
+            log = logger.error if estado.aviso.toca() else logger.debug
+            log("Spooler: no se pudo abrir el carril de '%s' (%s); se vuelve a probar "
+                "en %.0fs", vuelo.printer_name, e, espera)
+            return
+        with self._lock:
+            vuelo.hilo = hilo
 
-    def _atender(self, rowid, job_id, payload, attempts, printer_name, carril):
+    def _atender(self, vuelo):
         """Hilo del carril: imprime UN trabajo y libera el carril."""
         try:
-            self._imprimir_trabajo(rowid, job_id, payload, attempts, printer_name, carril)
+            self._imprimir_trabajo(vuelo.rowid, vuelo.job_id, vuelo.payload, vuelo.attempts,
+                                   vuelo.printer_name, vuelo.carril)
         except Exception as e:
             # _imprimir_trabajo ataja los errores de impresión; acá solo llega
             # una falla de la propia cola (la base). El trabajo sigue pendiente:
             # el carril espera antes de volver a probar, para no girar en bucle.
             with self._lock:
-                estado, espera = self._frenar_carril(carril, rowid)
+                estado, espera = self._frenar_carril(vuelo.carril, vuelo.rowid)
             log = logger.error if estado.aviso.toca() else logger.debug
             log("Spooler: error inesperado atendiendo el job %s (%s: %s); el carril "
-                "espera %.0fs", job_id, type(e).__name__, e, espera)
+                "espera %.0fs", vuelo.job_id, type(e).__name__, e, espera)
         finally:
             with self._lock:
-                self._en_vuelo.pop(carril, None)
+                if self._en_vuelo.get(vuelo.carril) is vuelo:
+                    del self._en_vuelo[vuelo.carril]
+                else:
+                    # Lo habían dado por colgado y el carril siguió sin él.
+                    colgados = self._colgados.get(vuelo.carril, [])
+                    if vuelo in colgados:
+                        colgados.remove(vuelo)
+                    if not colgados:
+                        self._colgados.pop(vuelo.carril, None)
             self._wake.set()
 
     def _frenar_carril(self, carril, rowid):
@@ -775,7 +874,10 @@ class DurablePrintSpooler:
                 "SELECT COUNT(*) FROM jobs WHERE status='failed'").fetchone()[0]
 
     def printing_count(self):
-        """Cuántas impresoras están imprimiendo un trabajo en este momento."""
+        """Cuántas impresoras están imprimiendo un trabajo en este momento.
+
+        No cuenta los envíos colgados: su carril ya siguió con otra cosa.
+        """
         with self._lock:
             return len(self._en_vuelo)
 
@@ -794,7 +896,8 @@ class DurablePrintSpooler:
         propuesta 3).
 
         No toma trabajos nuevos y espera hasta `timeout` segundos (en total) a
-        los que se están imprimiendo, uno por impresora como mucho (#224).
+        los que se están imprimiendo, uno por impresora como mucho (#224). A un
+        envío colgado no lo espera: ya se le dio mucho más que eso.
 
         Devuelve True si quedó cerrado. Si algo no terminó de imprimirse avisa,
         devuelve False y el spooler queda EN PAUSA, con la base abierta: lo que
@@ -814,11 +917,12 @@ class DurablePrintSpooler:
         if worker.is_alive():
             worker.join(timeout=timeout)
         with self._lock:
-            en_vuelo = [h for h in self._en_vuelo.values() if h is not None]
+            en_vuelo = [v.hilo for v in self._en_vuelo.values() if v.hilo is not None]
+            colgados = [v.hilo for vuelos in self._colgados.values() for v in vuelos]
         for hilo in en_vuelo:
             if hilo is not threading.current_thread():
                 hilo.join(timeout=max(0.0, limite - time.monotonic()))
-        sin_terminar = sum(1 for h in en_vuelo if h.is_alive())
+        sin_terminar = sum(1 for h in en_vuelo + colgados if h.is_alive())
         if worker.is_alive() or sin_terminar:
             logger.warning("Spooler: lo que se estaba imprimiendo (%d trabajo/s) no terminó en "
                            "%.0f s; queda en pausa, sin cerrar la base", max(sin_terminar, 1),
