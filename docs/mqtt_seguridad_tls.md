@@ -25,8 +25,10 @@
 > que manda el servidor y, si no manda, `8883` si `use_tls=true` o `1883` si no.
 > El `port` de `config.ini` ya no se usa para conectar (para forzar uno, exportar
 > `FISCALBERRY_MQTT_PORT`).
-> Verificar con: `python -m fiscalberry.diagnostics.rabbitmq_check --from-config`
-> (o `--tls --ca-cert /ruta/ca.pem`).
+> Verificar con: `python -m fiscalberry.diagnostics.rabbitmq_check --host
+> broker.midominio.com --tls --ca-cert /ruta/ca.pem --user usuario --password clave`
+> (puerto 8883). `--from-config` no sirve: las credenciales las manda el servidor
+> y no se guardan en `config.ini`.
 >
 > **TLS informado por el servidor** (evento `start_rabbit`, objeto `RabbitMq`):
 > `use_tls` (`true`/`false`), `mqtt_port` y, opcional, `ca_cert` con la CA en

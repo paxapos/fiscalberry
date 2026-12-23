@@ -113,7 +113,9 @@ salvo que falte el binding AMQP (ver más abajo).
 
 - Keepalive MQTT de 30 s. Al socket se le prende keepalive de TCP (15 s quieto,
   sondas cada 5 s) y `TCP_USER_TIMEOUT` de 20 s donde existe, así un enlace que
-  murió sin avisar se nota en más o menos 30 s.
+  murió sin avisar se nota antes de que venzan los dos keepalive. Cuánto tarda
+  en cada caso está en
+  [«Lo que el sistema no avisa»](conexion-y-estado-del-servicio.md#lo-que-el-sistema-no-avisa).
 - Abrir la conexión (resolver el nombre, conectar y negociar TLS): 30 s en
   total. La resolución de DNS no tiene plazo propio ni forma de cortarla, así
   que la apertura corre en un hilo aparte (`mqtt-apertura`) y quien la espera
@@ -185,16 +187,22 @@ diez. Nunca se escriben credenciales ni el contenido de los tickets.
 
 ## Herramienta de diagnóstico
 
+Prueba el nombre, el puerto y el usuario **MQTT** (1883, u 8883 con TLS; el 5672
+es AMQP y con esta herramienta siempre falla). Los datos se pasan a mano: el
+servidor los manda por `start_rabbit` y el equipo no los guarda en `config.ini`.
+
 ```bash
-# Diagnóstico básico
-python src/fiscalberry/diagnostics/rabbitmq_check.py
+# Sin TLS
+python -m fiscalberry.diagnostics.rabbitmq_check --host broker.ejemplo.com --port 1883 --user usuario --password clave
 
-# Usar configuración específica
-python src/fiscalberry/diagnostics/rabbitmq_check.py --host localhost --port 5672
-
-# Usar configuración de Fiscalberry
-python src/fiscalberry/diagnostics/rabbitmq_check.py --from-config
+# Con TLS (puerto 8883; --ca-cert solo si la CA es propia)
+python -m fiscalberry.diagnostics.rabbitmq_check --host broker.ejemplo.com --tls --ca-cert /ruta/ca.pem --user usuario --password clave
 ```
+
+`--from-config` no sirve para un equipo que recibe el broker del servidor (todos
+los actuales): busca host, usuario y contraseña en `config.ini`, no los
+encuentra y prueba contra nada. Que falle así no dice nada del broker. A qué
+broker se conectó el equipo de verdad está en su log (ver "Qué queda en el log").
 
 ## Soluciones comunes
 
