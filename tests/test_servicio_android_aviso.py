@@ -50,6 +50,13 @@ def test_con_mqtt_conectado_esta_listo_para_imprimir():
     assert service.aviso_para(_estado(), [], 0) == ("Listo para imprimir", "")
 
 
+def test_si_quedaron_tickets_que_no_salieron_lo_dice():
+    estado = _estado(pending_jobs=2, failed_jobs=2)
+
+    assert service.aviso_para(estado, [], 0) == (
+        "Hay tickets sin imprimir", "Quedaron 2 tickets que no salieron.")
+
+
 def test_listo_aunque_socketio_este_reconectando():
     """Los tickets llegan por MQTT."""
     estado = _estado(sio_connected=False, fase="reintentando",

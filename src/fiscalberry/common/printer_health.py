@@ -226,14 +226,18 @@ class PrinterHealth:
             self._problemas.clear()
 
 
-def resumen_para_pantalla(problemas, pendientes=0):
+def resumen_para_pantalla(problemas, pendientes=0, fallidos=0):
     """
     (titulo, mensaje, aviso) para mostrar en grande, o None si todo anda.
     Si hay varias impresoras con problemas se muestra la más vieja y se avisa
     que hay más.
     """
     if not problemas:
-        return None
+        if not fallidos:
+            return None
+        mensaje = ("Quedó 1 ticket que no salió." if fallidos == 1
+                   else f"Quedaron {fallidos} tickets que no salieron.")
+        return "Hay tickets sin imprimir", mensaje, ""
     p = problemas[0]
     titulo = f"{p['titulo']} «{p['impresora']}»"
     mensaje = p["mensaje"]

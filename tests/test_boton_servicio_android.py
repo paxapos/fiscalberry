@@ -63,6 +63,8 @@ def pantalla_principal(monkeypatch):
     from fiscalberry.ui import main_screen
 
     class AppMinima(App):
+        queued_jobs = NumericProperty(0)
+        queue_busy = BooleanProperty(False)
         inset_top = NumericProperty(0)
         inset_bottom = NumericProperty(0)
         siteName = StringProperty("Pizzeria")

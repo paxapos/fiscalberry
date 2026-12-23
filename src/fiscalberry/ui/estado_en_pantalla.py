@@ -17,6 +17,8 @@ Reglas:
   - Sin internet y "el servicio no está corriendo" tienen su propio mensaje.
   - Un problema de impresora tapa todo lo demás: si el ticket no sale, eso es
     lo único que importa en la caja.
+  - Si quedaron tickets que no salieron y no hay ningún problema activo, no es
+    verde: se avisa, con los botones para imprimirlos o descartarlos.
 """
 
 import math
@@ -39,17 +41,22 @@ Canal = namedtuple("Canal", "texto nivel")
 Resumen = namedtuple(
     "Resumen",
     "nivel mensaje detalle servidor impresion "
-    "problema_titulo problema_mensaje problema_aviso")
+    "problema_titulo problema_mensaje problema_aviso pendientes",
+    defaults=(0,))
 
 LISTO = "Listo para imprimir"
 NO_IMPRIME = "No está imprimiendo"
 
 
-def _resumen(nivel, mensaje, detalle, servidor, impresion, problema=None):
+def _resumen(nivel, mensaje, detalle, servidor, impresion, problema=None,
+             no_imprime=False, pendientes=0):
     titulo, texto, aviso = problema or ("", "", "")
-    if titulo:
+    if no_imprime:
         nivel, mensaje, detalle = PROBLEMA, NO_IMPRIME, ""
-    return Resumen(nivel, mensaje, detalle, servidor, impresion, titulo, texto, aviso)
+    elif titulo and nivel == OK:
+        nivel, mensaje = ATENCION, titulo
+    return Resumen(nivel, mensaje, detalle, servidor, impresion, titulo, texto, aviso,
+                   pendientes)
 
 
 def _segundos(proximo_intento_en, atraso):
@@ -111,9 +118,10 @@ def resumir(estado, ahora=None):
     else:
         impresion = Canal("sin conexión", ATENCION if not sio_fallo else PROBLEMA)
 
+    pendientes = estado.get("pending_jobs") or 0
     try:
-        problema = resumen_para_pantalla(estado.get("printer_problems") or [],
-                                         estado.get("pending_jobs") or 0)
+        problema = resumen_para_pantalla(estado.get("printer_problems") or [], pendientes,
+                                         estado.get("failed_jobs") or 0)
     except Exception:
         problema = None
 
@@ -141,7 +149,9 @@ def resumir(estado, ahora=None):
     else:
         nivel, mensaje, detalle = ATENCION, "Conectando…", ""
 
-    return _resumen(nivel, mensaje, detalle, servidor, impresion, problema)
+    return _resumen(nivel, mensaje, detalle, servidor, impresion, problema,
+                    no_imprime=bool(problema and estado.get("printer_problems")),
+                    pendientes=pendientes)
 
 
 def sin_servicio(motivo, reinicio_en=None):

@@ -237,7 +237,7 @@ siguiente") y se borra cuando termina el servicio.
 | `sio` | `conectado`, `desde`, `transporte`, `reconexiones`, `ultimo_error`, `proximo_intento_en`. |
 | `mqtt` | El `estado()` de MQTT: `estado`, `desde`, `ultimo_error`, `proximo_intento_en`, `reconexiones`, `ultimo_mensaje`. `null` si no se pudo leer. |
 | `red` | `true`, `false` o `null` si el sistema no informa (siempre `null` en escritorio y en Android 5.1). |
-| `printer_problems`, `pending_jobs` | Estado de impresión. |
+| `printer_problems`, `pending_jobs`, `failed_jobs` | Estado de impresión: impresoras con problemas, tickets en la cola y, de esos, los que no salieron y ya no se reintentan solos. |
 | otras | Lo que se registre con `agregar_al_estado(clave, proveedor)`. |
 
 `fase`:
@@ -334,6 +334,16 @@ con solo MQTT recibiendo, aunque Socket.IO esté caído (ver
 Debajo van las dos conexiones por separado ("Servidor" y "Cola de impresión"),
 cada una con su estado o con los segundos que faltan para el próximo intento.
 A `proximo_intento_en` se le resta lo que pasó desde el `ts` del estado.
+
+### Lo que la pantalla le pide al servicio
+
+«Imprimir todos» y «Descartar» actúan sobre la cola, que en Android es del
+proceso del servicio. La pantalla deja el pedido en `service_request.json`, al
+lado del estado; el bucle del servicio lo toma en la vuelta siguiente (cada
+segundo), lo ejecuta una sola vez, contesta en `service_response.json` y publica
+el estado enseguida. Un pedido de más de 30 s no se ejecuta, y si el servicio no
+contesta en 20 s la pantalla lo retira y lo dice. En escritorio no hay archivos:
+la cola es del mismo proceso.
 
 ### Cuando el servicio no publica
 

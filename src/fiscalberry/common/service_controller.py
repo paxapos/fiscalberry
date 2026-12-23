@@ -9,7 +9,7 @@ from fiscalberry.common.discover import send_discover_in_thread
 from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.monitor_de_red import CAMBIO_DE_RED, VOLVIO_LA_RED, crear_monitor
 from fiscalberry.common.reintentos import Reintentos
-from fiscalberry.common.service_status import write_status, clear_status
+from fiscalberry.common.service_status import write_status, clear_status, atender_pedido
 import time
 import threading
 
@@ -514,6 +514,7 @@ class ServiceController:
         logger.debug("Hilo de reconexión de Socket.IO terminado.")
 
     def _dar_una_vuelta(self):
+        self._dar_paso(self._atender_pedido_de_la_pantalla)
         estado = None
         try:
             estado = self.estado()
@@ -731,6 +732,13 @@ class ServiceController:
             get_print_spooler()
         except Exception as e:
             logger.warning(f"No se pudo iniciar el spooler durable: {e}")
+
+    def _atender_pedido_de_la_pantalla(self):
+        """«Imprimir todos» y «Descartar», pedidos desde la pantalla de Android."""
+        from fiscalberry.common.ComandosHandler import ejecutar_comando_de_cola
+        if atender_pedido(ejecutar_comando_de_cola):
+            # La cola cambió: que la pantalla lo vea ya.
+            self._ultima_publicacion = None
 
     def _stop_print_spooler(self):
         """

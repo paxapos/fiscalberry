@@ -415,6 +415,26 @@
                     halign: 'center'
                     text_size: self.width, None
 
+                BoxLayout:
+                    id: acciones_de_cola
+                    size_hint_y: None
+                    height: dp(44) if app.printer_problem_title and app.queued_jobs else 0
+                    opacity: 1 if app.printer_problem_title and app.queued_jobs else 0
+                    disabled: not (app.printer_problem_title and app.queued_jobs) or app.queue_busy
+                    spacing: dp(10)
+
+                    Button:
+                        id: boton_imprimir_todos
+                        text: "Imprimir todos"
+                        font_size: '16sp'
+                        on_release: app.imprimir_pendientes()
+
+                    Button:
+                        id: boton_descartar
+                        text: "Descartar"
+                        font_size: '16sp'
+                        on_release: app.confirmar_descarte()
+
             # Las dos conexiones por separado.
             BoxLayout:
                 orientation: 'horizontal'

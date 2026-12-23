@@ -21,6 +21,7 @@ import json
 import os
 import tempfile
 import time
+import uuid
 
 from fiscalberry.common.fiscalberry_logger import getLogger
 
@@ -33,6 +34,12 @@ STATUS_MAX_AGE_SECONDS = 20
 # Cuánto puede estar "en el futuro" la marca de tiempo sin darla por inválida:
 # alcanza para un ajuste fino del reloj entre que se escribe y se lee.
 STATUS_FUTURE_TOLERANCE_SECONDS = 2
+
+# Pedidos de la UI al servicio (cola de impresión). Uno más viejo que esto no se
+# ejecuta: nadie está esperando la respuesta.
+REQUEST_FILE_NAME = "service_request.json"
+RESPONSE_FILE_NAME = "service_response.json"
+REQUEST_MAX_AGE_SECONDS = 30
 
 
 def _status_file_path():
@@ -57,22 +64,25 @@ def write_status(sio_connected, mqtt_connected, extra=None):
     })
 
     try:
-        path = _status_file_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        # Escritura atómica: la UI lee en paralelo y no debe ver JSON a medias.
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".status-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh)
-            os.replace(tmp, path)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except Exception:
-                pass
-            raise
+        _escribir_json(_status_file_path(), payload)
     except Exception as e:
         logger.debug(f"No se pudo escribir el estado del servicio: {e}")
+
+
+def _escribir_json(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Escritura atómica: el otro proceso lee en paralelo y no debe ver JSON a medias.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".status-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
 
 
 def read_status(max_age_seconds=STATUS_MAX_AGE_SECONDS):
@@ -114,3 +124,66 @@ def clear_status():
         pass
     except Exception as e:
         logger.debug(f"No se pudo borrar el estado del servicio: {e}")
+
+
+def _ruta_junto_al_estado(nombre):
+    return os.path.join(os.path.dirname(_status_file_path()), nombre)
+
+
+def pedir_al_servicio(comando):
+    """Deja un pedido para el proceso del servicio y devuelve su id."""
+    pedido_id = uuid.uuid4().hex
+    _escribir_json(_ruta_junto_al_estado(REQUEST_FILE_NAME),
+                   {"id": pedido_id, "ts": time.time(), "comando": comando})
+    return pedido_id
+
+
+def cancelar_pedido():
+    """Retira el pedido que el servicio todavía no tomó."""
+    try:
+        os.unlink(_ruta_junto_al_estado(REQUEST_FILE_NAME))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.debug(f"No se pudo retirar el pedido al servicio: {e}")
+
+
+def atender_pedido(ejecutar):
+    """
+    Lado servicio: ejecuta una sola vez el pedido pendiente y publica la
+    respuesta. Devuelve True si ejecutó algo. Nunca lanza.
+    """
+    try:
+        path = _ruta_junto_al_estado(REQUEST_FILE_NAME)
+        if not os.path.exists(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                pedido = json.load(fh)
+        finally:
+            # Antes de ejecutar: un pedido no se repite aunque el proceso muera.
+            os.unlink(path)
+        if time.time() - pedido["ts"] > REQUEST_MAX_AGE_SECONDS:
+            logger.warning("Pedido de la pantalla vencido, no se ejecuta: %s", pedido["comando"])
+            return False
+        try:
+            respuesta = ejecutar(pedido["comando"])
+        except Exception as e:
+            logger.error(f"Error ejecutando el pedido de la pantalla: {e}", exc_info=True)
+            respuesta = {"err": str(e)}
+        _escribir_json(_ruta_junto_al_estado(RESPONSE_FILE_NAME),
+                       {"id": pedido["id"], "respuesta": respuesta})
+        return True
+    except Exception as e:
+        logger.warning(f"No se pudo atender el pedido de la pantalla: {e}")
+        return False
+
+
+def leer_respuesta(pedido_id):
+    """La respuesta del servicio a ese pedido, o None si todavía no está."""
+    try:
+        with open(_ruta_junto_al_estado(RESPONSE_FILE_NAME), "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return payload.get("respuesta") if payload.get("id") == pedido_id else None

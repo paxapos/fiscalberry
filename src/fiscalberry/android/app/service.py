@@ -582,12 +582,14 @@ def aviso_para(estado, problemas_de_salud, segundos_sin_recibir):
     if not estado:
         return SIN_CONEXION, texto
 
-    impresora = resumen_para_pantalla(estado.get("printer_problems") or [],
-                                      estado.get("pending_jobs") or 0)
-    if impresora:
-        return NO_IMPRIME, impresora[0]
+    problema = resumen_para_pantalla(estado.get("printer_problems") or [],
+                                     estado.get("pending_jobs") or 0,
+                                     estado.get("failed_jobs") or 0)
+    if problema and estado.get("printer_problems"):
+        return NO_IMPRIME, problema[0]
     if recibe_tickets(estado):
-        return LISTO, texto
+        # Tickets que no salieron, sin una impresora con problemas.
+        return problema[:2] if problema else (LISTO, texto)
 
     sio = estado.get("sio") or {}
     mqtt = estado.get("mqtt") or {}
