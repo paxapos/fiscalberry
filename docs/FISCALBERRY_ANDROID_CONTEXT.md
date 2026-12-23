@@ -389,10 +389,25 @@ Todo lo que sigue es de `android/app/service.py`, salvo donde dice otra cosa.
   - si pidieron reiniciarlo (el comando remoto `restart`), enseguida;
   - si terminó por un error, después de la espera de `Reintentos` (de 1 a
     30 s, la misma regla que usan las conexiones). La espera vuelve a empezar
-    de abajo cuando los servicios anduvieron más de un minuto. El mismo error
-    repetido deja la traza una sola vez y después una línea cada 10 intentos.
+    de abajo cuando los servicios anduvieron más de un minuto.
 - **Si lo desvinculan**, lo nota en alrededor de medio minuto, corta las
-  conexiones, suelta la CPU y el WiFi y se detiene.
+  conexiones, suelta la CPU y el WiFi, saca su notificación y se detiene.
+- **Si el config.ini no se puede leer** no se sabe si el equipo sigue
+  vinculado: queda en el log y vale la última respuesta que hubo (clase
+  `Vinculacion`). Al arrancar, cuando todavía no hay ninguna, el servicio
+  insiste hasta poder leerlo. En ningún caso termina por eso.
+
+Qué queda en el log cuando los servicios terminan por un error ("Los servicios
+se detuvieron después de 2 h 10 min (…); se vuelven a iniciar."):
+
+| Caso                                              | Qué queda                         |
+| ------------------------------------------------- | --------------------------------- |
+| la corrida duró un minuto o más                   | siempre una línea                 |
+| error distinto del anterior, o pasó una hora desde su última traza | la línea con la traza completa |
+| el mismo error en caídas seguidas (menos de un minuto cada una) | una línea cada 10 intentos |
+
+`build_tools/probar_en_emulador.sh` cuenta esas líneas por cómo empiezan
+(`SERVICIOS_DETENIDOS`); un test cuida que coincidan.
 
 ### CPU y WiFi retenidos
 
@@ -436,10 +451,20 @@ publica otra notificación con el mismo número.
 
 | Título                        | Cuándo                                                   |
 | ----------------------------- | -------------------------------------------------------- |
-| Listo para imprimir           | MQTT conectado (por ahí llegan los tickets)              |
-| Conectando…                   | primer intento, todavía no falló nada                    |
-| Sin conexión, reintentando…   | hubo un error de conexión, no hay red, o los servicios están entre un intento y el siguiente |
+| Listo para imprimir           | MQTT conectado y sin que le falte nada para recibir (por ahí llegan los tickets) |
+| Conectando…                   | todavía no falló nada, y hace menos de un minuto que el equipo no está recibiendo |
+| Sin conexión, reintentando…   | todo lo demás: hubo un error de conexión, no hay red, se está esperando el próximo intento, MQTT está suscripto pero le falta el binding de la cola, pasó el minuto de "Conectando…", o los servicios están entre un intento y el siguiente |
 | No está imprimiendo           | una impresora con problemas; abajo va cuál (lo mismo que la pantalla principal) |
+
+El minuto de "Conectando…" (`PLAZO_PARA_CONECTAR_SEGUNDOS`) se cuenta desde que
+arrancó el servicio o desde la última vez que estuvo recibiendo. Existe porque
+hay casos sin ningún error que mostrar: el servidor conectado que no manda los
+datos del broker, por ejemplo, donde el servicio recicla Socket.IO cada tanto
+y cada reconexión limpia el error anterior.
+
+El "Iniciando…" del Java queda hasta que los servicios publican su primer
+estado o terminan sin haberlo publicado (falta la dirección del servidor, hay
+otro Fiscalberry corriendo): ahí pasa a "Sin conexión, reintentando…".
 
 Si hay un problema de salud (ver abajo), el segundo renglón dice "Falta un
 permiso: tocá para abrir". Tocarla abre la app como lo hace su ícono.
@@ -448,6 +473,18 @@ El estado sale de `service_status.json`, que un hilo relee cada 5 segundos;
 solo se publica cuando el texto cambia. En Android 7 (sin canales) la
 notificación se arma sin canal y con prioridad baja. En el APK de GitHub, que
 no trae `FiscalberryService.java`, el canal lo crea Python si no existe.
+
+**Sin primer plano no se publica.** Con la batería de la app en "Restringido"
+Android ignora el paso a primer plano sin dar error, y si el usuario la
+restringe con el servicio corriendo le saca el primer plano y la notificación.
+Publicar con el número 1 en ese estado crea una notificación común, que queda
+en la bandeja cuando Android cierra el servicio. Por eso antes y después de
+publicar el servicio le pregunta a Android si está en primer plano
+(`en_primer_plano()`: `ActivityManager.getRunningServices`, como hace el
+Java); si no lo está, no publica y saca la que haya quedado. Al terminar, por
+lo que sea, pide sacar su notificación antes del `stopSelf`: con el servicio
+en primer plano Android no hace caso a ese pedido y la notificación se va sola
+con el servicio.
 
 ### Salud: lo que le deja a Android cortar el servicio
 
@@ -471,7 +508,9 @@ se arregla (solo desde la pantalla de la app).
   Android puede cortar el servicio: …".
 - La pantalla la lee al abrirse y al volver al frente, y muestra el aviso.
 - Cuando el servicio ya corre borra `arranque_rechazado.json`: el rechazo
-  queda en el log y deja de mostrarse como pendiente.
+  queda en el log y deja de mostrarse como pendiente. Salvo que Android no lo
+  tenga en primer plano: ese arranque no fue bueno (el Java dejó la marca a
+  propósito), la marca queda y la pantalla la sigue mostrando.
 
 ### Logs
 
@@ -481,13 +520,25 @@ Cada proceso escribe su archivo, en `shared_prefs/Fiscalberry/logs/`:
 | --------------------- | ---------------------------------------------- |
 | `fiscalberry.log`     | el servicio de impresión                       |
 | `fiscalberry-ui.log`  | la pantalla                                    |
-| `crash-servicio.log`  | errores nativos del servicio (ver abajo)       |
 
 Antes los dos procesos escribían el mismo archivo y, cuando uno lo rotaba, lo
 del otro se perdía. "Ver Logs", "Compartir" y el diagnóstico para soporte leen
 los dos y los muestran juntos, ordenados por hora
-(`fiscalberry_logger.readLogTail`). En el escritorio sigue habiendo un solo
-`fiscalberry.log`.
+(`fiscalberry_logger.readLogTail`). Un registro empieza donde está el formato
+entero (fecha, `[rol:pid]` y nivel); cualquier otra línea, aunque empiece con
+una fecha, es continuación del anterior y va pegada a él. En el escritorio
+sigue habiendo un solo `fiscalberry.log`.
+
+Aparte, en la carpeta privada de la app (`files/`, la que python-for-android
+deja en `ANDROID_PRIVATE`):
+
+| Archivo                       | Qué                                              |
+| ----------------------------- | ------------------------------------------------ |
+| `crash-servicio.log`          | lo que el servicio no pudo dejar en su log: errores nativos, y excepciones de antes de tener log |
+| `crash-servicio.anterior.log` | la copia entera del último rastro que se pasó al log |
+
+Van ahí y no con los logs porque esa carpeta se conoce sin importar nada del
+proyecto, que es justo lo que puede estar fallando.
 
 ### Por qué se cayó
 
@@ -495,9 +546,15 @@ los dos y los muestran juntos, ordenados por hora
   cualquier otro, incluido un import que falla después de una actualización):
   van a `fiscalberry.log` con su traza.
 - **Errores nativos** (una librería que revienta): `faulthandler` deja la pila
-  de cada hilo en `crash-servicio.log`. El arranque siguiente la copia al log
-  ("El proceso anterior del servicio se cayó y dejó este rastro") y vacía el
-  archivo.
+  de cada hilo en `crash-servicio.log`, empezando por la señal y el hilo que
+  se cayó. El arranque siguiente la copia al log ("El proceso anterior del
+  servicio se cayó y dejó este rastro"), guarda la copia entera y vacía el
+  archivo. Lo hace apenas tiene log, antes del resto de los imports: si el que
+  revienta es uno de esos, igual llega. Al log van hasta 30 mil caracteres; de
+  un rastro más largo se conserva el principio y el final.
+- **Excepciones de antes de tener log** (falla el import del que depende hasta
+  la carpeta de los logs): van al mismo archivo y llegan al log igual, en el
+  primer arranque que logre abrirlo.
 - **Cuando lo mata Android** (Android 11+): al arrancar, el servicio le
   pregunta al sistema por qué terminó la vez anterior
   (`ActivityManager.getHistoricalProcessExitReasons`) y lo deja en el log: "La
@@ -505,8 +562,15 @@ los dos y los muestran juntos, ordenados por hora
   memoria". En Android 7 a 10 ese dato no existe.
 
 Con eso, para un "dejó de imprimir a la noche" hay que buscar en "Ver Logs":
-la línea de la vez anterior, la de salud, y si la CPU y el WiFi quedaron
-retenidos.
+la línea de la vez anterior, la de salud, las de "Los servicios se
+detuvieron", y si la CPU y el WiFi quedaron retenidos.
+
+El **diagnóstico para soporte** (`common/support_report.py`) trae lo mismo sin
+tener que leer el log, también cuando el servicio ya no corre: qué le deja a
+Android cortarlo (si el servicio no publicó su salud, la lee del equipo), el
+último arranque que Android rechazó, la línea de la vez anterior y el comienzo
+del rastro de la última caída. No se manda nada de esto al servidor: llega a
+soporte solo si alguien copia el diagnóstico o comparte el log.
 
 ### Lo que el código no puede resolver
 

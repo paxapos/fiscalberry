@@ -160,15 +160,16 @@ def informar_caida_anterior(carpeta=None):
             return
         try:
             shutil.copyfile(ruta, os.path.join(carpeta, ARCHIVO_DE_CAIDAS_ANTERIOR))
+            entero = f" (entero en {ARCHIVO_DE_CAIDAS_ANTERIOR})"
         except Exception as e:
             registro.warning(f"No se pudo guardar la copia del archivo de caídas: {e}")
+            entero = ""
         # No se lo renombra ni se lo borra: este proceso ya lo tiene abierto
         # para sus propias caídas.
         with open(ruta, "r+", encoding="utf-8", errors="replace") as archivo:
             rastro = archivo.read()
             archivo.truncate(0)
-        registro.error(f"{CAIDA_ANTERIOR} (entero en {ARCHIVO_DE_CAIDAS_ANTERIOR}):\n"
-                       f"{_recortado(rastro)}")
+        registro.error(f"{CAIDA_ANTERIOR}{entero}:\n{_recortado(rastro)}")
     except Exception as e:
         registro.warning(f"No se pudo leer el archivo de caídas: {e}")
 
