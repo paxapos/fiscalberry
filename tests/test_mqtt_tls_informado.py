@@ -55,6 +55,7 @@ class ClienteMqttFalso:
         self.contexto = None
         self.inseguro = []
         self.conexiones = []
+        self.on_socket_open = None
 
     def username_pw_set(self, *a, **k):
         pass
@@ -68,13 +69,8 @@ class ClienteMqttFalso:
     def tls_insecure_set(self, valor):
         self.inseguro.append(valor)
 
-    def reconnect_delay_set(self, **k):
-        pass
-
     def connect(self, host, port, keepalive=60):
         self.conexiones.append((host, int(port)))
-
-    connect_async = connect
 
     def publish(self, *a, **k):
         pass

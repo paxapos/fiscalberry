@@ -87,6 +87,18 @@ class _Abandonada(Exception):
     """Dejaron de esperar esta apertura: no hay que mandar el CONNECT."""
 
 
+class AperturaVencida(TimeoutError):
+    """La conexión no abrió en el plazo y el intento quedó abandonado.
+
+    `apertura` es ese intento: se cierra solo, y con `trabada()` se puede saber
+    si el sistema ya lo soltó.
+    """
+
+    def __init__(self, plazo, apertura):
+        super().__init__(f"no se pudo abrir la conexión en {plazo:g} s")
+        self.apertura = apertura
+
+
 class Apertura:
     """`client.connect()` en un hilo aparte, para poder dejar de esperarlo.
 
@@ -161,8 +173,8 @@ def conectar_con_plazo(client, host, port, keepalive, plazo):
     """`client.connect()` que no espera más de `plazo` segundos.
 
     Lanza lo que lance `connect`; ahí cerrar el cliente es de quien llama. Si
-    vence el plazo lanza TimeoutError y el intento queda abandonado: se cierra
-    solo y quien llama no tiene que tocar más ese cliente.
+    vence el plazo lanza `AperturaVencida` y el intento queda abandonado: se
+    cierra solo y quien llama no tiene que tocar más ese cliente.
     """
     termino = threading.Event()
     resultado = []
@@ -173,7 +185,7 @@ def conectar_con_plazo(client, host, port, keepalive, plazo):
 
     apertura = Apertura(client, host, port, keepalive, al_terminar)
     if not termino.wait(plazo) and apertura.abandonar():
-        raise TimeoutError(f"no se pudo abrir la conexión en {plazo:g} s")
+        raise AperturaVencida(plazo, apertura)
     if resultado[0] is not None:
         raise resultado[0]
 

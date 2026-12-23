@@ -27,17 +27,22 @@ class ErrorPublisher:
     
     Funcionalidades:
     - Publica errores a topics con formato: fiscalberry/errors/{tenant}/{uuid}
-    - Mantiene UN cliente MQTT por proceso; paho se reconecta solo
+    - Mantiene UN cliente MQTT por proceso, que no reconecta por su cuenta: si
+      se cayó, el próximo error abre otro con la configuración vigente
     - Formatea los errores con metadata útil
     """
     
     MQTT_PORT_DEFAULT = 1883
-    CONNECT_TIMEOUT = 5  # segundos que se espera el primer CONNACK
+    # Segundos para abrir la conexión (resolver el nombre, conectar, TLS).
+    PLAZO_PARA_ABRIR = 10
+    CONNECT_TIMEOUT = 5  # segundos que se espera el CONNACK
     
     def __init__(self):
         self.config = Configberry()
         self.client = None
         self._client_config = None  # config del broker con la que se creó self.client
+        # Un intento de conexión abandonado que el sistema todavía no soltó.
+        self._intento_trabado = None
         self.tenant = None
         self.uuid = None
         self.error_topic = None
@@ -148,13 +153,14 @@ class ErrorPublisher:
     
     def connect(self) -> bool:
         """
-        Asegura que haya un cliente MQTT para publicar errores.
+        Asegura que haya un cliente MQTT conectado para publicar errores.
 
-        Hay UN solo cliente por proceso: una vez creado, paho se reconecta solo
-        (loop_start + reconnect_delay_set). Crear otro sin frenar el anterior
-        deja dos clientes con el mismo client id que el broker patea
-        mutuamente para siempre (core#473). Solo se recrea si cambió la config
-        del broker, y en ese caso se frena el viejo primero.
+        Hay UN solo cliente por proceso y no reconecta por su cuenta (el
+        reintento de paho insiste con las credenciales con las que se creó, y
+        nadie lo puede frenar). Si está conectado al broker vigente se usa ese;
+        si se cayó, no llegó a conectar o cambió la configuración del broker,
+        se lo frena y se abre otro con lo que haya ahora. Dos clientes vivos
+        con el mismo client id se patean en el broker para siempre (core#473).
 
         Returns:
             bool: True si el cliente está conectado, False en caso contrario
@@ -164,12 +170,14 @@ class ErrorPublisher:
                 return False
 
             config = self._get_mqtt_config()
-            if self.client is not None:
-                if config == self._client_config:
-                    # paho ya se está reconectando solo: no crear otro cliente.
-                    return self._connected
-                logger.info("ErrorPublisher: cambió la config del broker, se recrea el cliente MQTT")
-                self._teardown_client()
+            if self.client is not None and self._connected and config == self._client_config:
+                return True
+            self._teardown_client()
+            if self._intento_trabado is not None:
+                if self._intento_trabado.trabada():
+                    # El anterior sigue esperando al DNS: otro intento quedaría igual.
+                    return False
+                self._intento_trabado = None
 
             try:
                 logger.debug("ErrorPublisher: Connecting to MQTT - Host: %s:%s, User: %s",
@@ -183,8 +191,6 @@ class ErrorPublisher:
                     client_id=f"fiscalberry-errors-{self.tenant}-{self.uuid}",
                     clean_session=True,  # Para errores no necesitamos sesión persistente
                     protocol=mqtt.MQTTv311,
-                    # Acá sí reconecta paho: nadie necesita adelantar este reintento.
-                    reconnect_on_failure=True,
                 )
                 
                 # Configurar credenciales
@@ -194,9 +200,6 @@ class ErrorPublisher:
                 # Sin try propio: si no se puede aplicar, no se conecta en claro.
                 mqtt_compat.apply_tls(
                     client, mqtt_compat.read_mqtt_tls_config(self.config, servidor=config))
-
-                # Reconexión automática con backoff (la hace el loop de paho).
-                client.reconnect_delay_set(min_delay=1, max_delay=120)
                 
                 # Configurar callbacks
                 client.on_connect = self._on_connect
@@ -207,19 +210,26 @@ class ErrorPublisher:
                 # eventos de cualquier cliente que no sea self.client.
                 self.client = client
                 self._client_config = config
-                
-                # Conectar en segundo plano: si el broker no está, el loop
-                # reintenta solo (también el primer intento).
-                client.connect_async(config['host'], config['port'], keepalive=60)
+
+                mqtt_compat.conectar_con_plazo(
+                    client, config['host'], config['port'], keepalive=60,
+                    plazo=self.PLAZO_PARA_ABRIR)
                 client.loop_start()
-                
+
+            except mqtt_compat.AperturaVencida as e:
+                # El intento quedó abandonado y se cierra solo: no se lo toca.
+                logger.error("ErrorPublisher: Connection failed - %s", e)
+                self._intento_trabado = e.apertura
+                self.client = None
+                self._client_config = None
+                return False
             except Exception as e:
                 logger.error("ErrorPublisher: Connection failed - %s", e)
                 logger.debug(traceback.format_exc())
                 self._teardown_client()
                 return False
 
-            # Esperar el primer CONNACK con timeout
+            # Esperar el CONNACK con timeout
             deadline = time.time() + self.CONNECT_TIMEOUT
             while not self._connected and time.time() < deadline:
                 time.sleep(0.1)
@@ -228,9 +238,9 @@ class ErrorPublisher:
                 logger.debug("ErrorPublisher connected - Tenant: %s, Topic: %s",
                            self.tenant, self.error_topic)
                 return True
-            # El cliente NO se descarta: paho sigue intentando y el próximo
-            # error lo reusa en vez de crear otro con el mismo client id.
+            # No reconecta solo: un cliente que no conectó no sirve para nada.
             logger.error("ErrorPublisher: Connection timeout")
+            self._teardown_client()
             return False
 
     def _teardown_client(self):
@@ -240,14 +250,9 @@ class ErrorPublisher:
         self._connected = False
         if client is None:
             return
-        try:
-            client.disconnect()
-        except Exception as e:
-            logger.debug("ErrorPublisher: disconnect falló (ignorado): %s", e)
-        try:
-            client.loop_stop()
-        except Exception as e:
-            logger.debug("ErrorPublisher: loop_stop falló (ignorado): %s", e)
+        # Con plazo: `loop_stop()` de paho espera a su hilo de red sin tope.
+        if not mqtt_compat.frenar(client):
+            logger.debug("ErrorPublisher: el hilo de red no terminó a tiempo al cerrar")
     
     def disconnect(self):
         """Cierra la conexión con el broker MQTT."""
@@ -272,11 +277,10 @@ class ErrorPublisher:
             return
             
         try:
-            # Reconectar si es necesario
-            if not self._connected:
-                logger.debug("ErrorPublisher: Not connected, attempting connection...")
-                if not self.connect():
-                    return
+            # Conecta si hace falta, y cambia de cliente si cambió el broker o
+            # sus credenciales.
+            if not self.connect():
+                return
             
             # Preparar payload del error
             error_data = {

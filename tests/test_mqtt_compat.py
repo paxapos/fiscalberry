@@ -438,7 +438,7 @@ def test_conectar_con_plazo_no_espera_mas_que_el_plazo():
     cliente.soltar = threading.Event()
     t0 = time.monotonic()
     try:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(mqtt_compat.AperturaVencida):
             mqtt_compat.conectar_con_plazo(cliente, "broker", 1883, 60, plazo=0.2)
         assert time.monotonic() - t0 < 1.0
     finally:
@@ -455,6 +455,17 @@ def test_conectar_con_plazo_devuelve_el_error_de_connect():
         mqtt_compat.conectar_con_plazo(cliente, "broker", 1883, 60, plazo=2)
 
     assert cliente.cierres == 0, "si connect falló, cerrar es de quien llamó"
+
+
+def test_un_timeout_del_propio_connect_no_se_confunde_con_el_plazo_vencido():
+    """El connect TCP que vence también lanza TimeoutError, y ahí el cliente
+    sigue siendo de quien llamó: tiene que poder distinguirlo para cerrarlo."""
+    cliente = ClienteQueAbre(TimeoutError("timed out"))
+
+    with pytest.raises(TimeoutError) as error:
+        mqtt_compat.conectar_con_plazo(cliente, "broker", 1883, 60, plazo=2)
+
+    assert not isinstance(error.value, mqtt_compat.AperturaVencida)
 
 
 def test_conectar_con_plazo_vuelve_cuando_abrio():
