@@ -291,6 +291,60 @@ def test_solo_entran_errores_del_asistente(tmp_path, monkeypatch):
         "2026-09-25 14:00:02 [app:1] WARNING UsbPrint: ocupada, reintento"]
 
 
+def test_en_android_entran_los_errores_de_los_dos_procesos(tmp_path, monkeypatch):
+    """En Android la pantalla y el servicio escriben cada uno su registro: el
+    asistente corre en la pantalla, la impresión en el servicio."""
+    from fiscalberry.common import fiscalberry_logger
+
+    servicio = tmp_path / fiscalberry_logger.LOG_FILE_NAME
+    pantalla = tmp_path / fiscalberry_logger.LOG_FILE_NAME_PANTALLA_ANDROID
+    servicio.write_text(
+        "2026-09-25 14:00:03 [service:7] ERROR UsbPrint: sin permiso sobre el dispositivo\n",
+        encoding="utf-8")
+    pantalla.write_text(
+        "2026-09-25 14:00:02 [app:1] WARNING PrinterWizard: la prueba no salió\n",
+        encoding="utf-8")
+    monkeypatch.setattr(fiscalberry_logger, "getLogFilePath", lambda: str(servicio))
+
+    assert sr._lineas_de_log() == [
+        "2026-09-25 14:00:02 [app:1] WARNING PrinterWizard: la prueba no salió",
+        "2026-09-25 14:00:03 [service:7] ERROR UsbPrint: sin permiso sobre el dispositivo"]
+
+
+def _con_estado(monkeypatch, estado):
+    from fiscalberry.common import service_status
+
+    monkeypatch.setattr(service_status, "read_status", lambda: estado)
+
+
+def test_el_servicio_dice_si_android_lo_puede_cortar(monkeypatch):
+    """Lo publica el servicio de Android en su estado: es lo primero que hay
+    que mirar cuando "a veces deja de imprimir"."""
+    _con_estado(monkeypatch, {
+        "sio_connected": True, "mqtt_connected": True,
+        "salud": {"sin_restriccion_de_bateria": False, "segundo_plano_restringido": True,
+                  "notificaciones": True, "arranque_rechazado": None}})
+
+    assert sr._servicio() == ("conectado al servidor (MQTT: sí); "
+                              "Android puede cortarlo: segundo_plano, bateria")
+
+
+@pytest.mark.parametrize("salud", [
+    None,
+    {"sin_restriccion_de_bateria": True, "segundo_plano_restringido": False,
+     "notificaciones": True, "arranque_rechazado": None},
+    {"sin_restriccion_de_bateria": None, "segundo_plano_restringido": None,
+     "notificaciones": None, "arranque_rechazado": None},
+])
+def test_sin_problemas_de_android_el_servicio_se_informa_como_siempre(monkeypatch, salud):
+    estado = {"sio_connected": True, "mqtt_connected": False}
+    if salud is not None:
+        estado["salud"] = salud
+    _con_estado(monkeypatch, estado)
+
+    assert sr._servicio() == "conectado al servidor (MQTT: no)"
+
+
 # ---------------------------------------------------------------------------
 # La pantalla: "Copiar diagnóstico" y "Ver registro"
 # ---------------------------------------------------------------------------

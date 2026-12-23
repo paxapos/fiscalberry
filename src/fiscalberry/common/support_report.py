@@ -180,7 +180,21 @@ def _servicio():
     if not estado:
         return "sin datos recientes del servicio"
     return (("conectado al servidor" if estado.get("sio_connected") else "sin conexión al servidor")
-            + f" (MQTT: {'sí' if estado.get('mqtt_connected') else 'no'})")
+            + f" (MQTT: {'sí' if estado.get('mqtt_connected') else 'no'})"
+            + _cortes_de_android(estado.get("salud")))
+
+
+def _cortes_de_android(salud_publicada):
+    """Lo que el servicio de Android publicó sobre batería, segundo plano y
+    notificaciones, si algo de eso deja a Android cortarlo."""
+    if not salud_publicada:
+        return ""
+    try:
+        from fiscalberry.android.salud import problemas
+        codigos = problemas(salud_publicada)
+    except Exception:
+        return ""
+    return "; Android puede cortarlo: " + ", ".join(codigos) if codigos else ""
 
 
 def _lineas_de_log(ruta=None, max_bytes=65536):
