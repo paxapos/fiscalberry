@@ -41,7 +41,7 @@ procesos para ahorrar batería.
 │          └──────── service_status.json ◄────────────┘                           │
 │                    config.ini (compartido, con candado entre procesos)          │
 │                                                                                 │
-│  Java (android_src/): BootReceiver · FiscalberryService · Vigia (JobService)    │
+│  Java (android_src/): BootReceiver · FiscalberryService · Vigia · Despertador   │
 │  • arranca el servicio al prender el equipo y tras una actualización            │
 │  • cada 15 min revisa que el servicio siga vivo y lo levanta si murió           │
 │  • si Android no deja iniciarlo, avisa «Fiscalberry no está imprimiendo»        │
@@ -98,6 +98,7 @@ Tres reglas ordenan todo:
 | Monitor de red (una consulta por segundo, desde Android 6.0) | Volvió la red → se reintenta ya. Cambió la red → se reciclan los sockets, que quedaron muertos. |
 | Keepalive de TCP y de MQTT, ping de Socket.IO | Una red que deja de responder sin avisar se nota en alrededor de un minuto como mucho ([cuánto tarda en cada caso](conexion-y-estado-del-servicio.md#lo-que-el-sistema-no-avisa)). |
 | `BootReceiver` | Arranca al prender el equipo y después de actualizar la app. |
+| Despertador (alarma inexacta, sin permisos) | Si el servicio muere con la pantalla apagada, el equipo se duerme antes de que Android lo reinicie (cuenta la demora con un reloj que se frena con la CPU). El servicio vivo va posponiendo la alarma; si muere, suena a los 3 min y despierta al equipo. |
 | Vigía (`JobService` cada 15 min, persistente) | Si el servicio murió y Android no lo reinició (gestores de batería de fabricante), lo levanta; si no puede, notifica. |
 | Notificación con estado y cartel en la pantalla | Si algo impide imprimir (falta un permiso, batería «Restringida», sin internet), alguien del local se entera sin abrir un log. |
 | Spooler durable + confirmación al broker después de guardar | Un ticket no se pierde por un corte ni por un reinicio; lo que llega mientras el equipo está caído se imprime al volver. |

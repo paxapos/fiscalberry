@@ -100,6 +100,8 @@ MANIFEST_COMPILADO = """<manifest xmlns:android="http://schemas.android.com/apk/
     <service android:name="com.paxapos.fiscalberry.Vigia"
              android:permission="android.permission.BIND_JOB_SERVICE"
              android:exported="false"/>
+    <receiver android:name="com.paxapos.fiscalberry.Despertador"
+              android:exported="false"/>
     <receiver android:name="com.paxapos.fiscalberry.BootReceiver"
               android:enabled="true" android:exported="false">
       <intent-filter>
@@ -219,7 +221,8 @@ def armar_paquete(ruta, libs, prefijo="lib", clases=True, reglas_de_copia=True,
         dex += (b"Lcom/paxapos/fiscalberry/BootReceiver;\0"
                 b"Lcom/paxapos/fiscalberry/FiscalberryService;\0"
                 b"Lcom/paxapos/fiscalberry/Desempaquetado;\0"
-                b"Lcom/paxapos/fiscalberry/Vigia;\0")
+                b"Lcom/paxapos/fiscalberry/Vigia;\0"
+                b"Lcom/paxapos/fiscalberry/Despertador;\0")
     raiz = "" if prefijo == "lib" else "base/"
     with zipfile.ZipFile(ruta, "w") as z:
         z.writestr("classes.dex" if prefijo == "lib" else "base/dex/classes.dex", dex)
@@ -342,6 +345,7 @@ def test_sin_las_clases_java_el_servicio_no_arrancaria_solo(verificador, tmp_pat
     assert sorted(problemas) == [
         "falta la clase Java com.paxapos.fiscalberry.BootReceiver",
         "falta la clase Java com.paxapos.fiscalberry.Desempaquetado",
+        "falta la clase Java com.paxapos.fiscalberry.Despertador",
         "falta la clase Java com.paxapos.fiscalberry.FiscalberryService",
         "falta la clase Java com.paxapos.fiscalberry.Vigia",
     ]

@@ -24,4 +24,9 @@ public final class PendingIntent {
         }
         return new PendingIntent(pedido, banderas);
     }
+
+    public static PendingIntent getBroadcast(Context contexto, int codigo, Intent pedido,
+                                             int banderas) {
+        return new PendingIntent(pedido, banderas);
+    }
 }

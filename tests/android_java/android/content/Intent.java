@@ -13,13 +13,20 @@ public class Intent {
     private final String accion;
     /** Solo del doble: el paquete cuya pantalla abre (getLaunchIntentForPackage). */
     public String abre;
+    /** Solo del doble: el componente al que va dirigido. */
+    public String clase;
 
     public Intent() {
-        this(null);
+        this((String) null);
     }
 
     public Intent(String accion) {
         this.accion = accion;
+    }
+
+    public Intent(Context paquete, Class<?> clase) {
+        this();
+        this.clase = clase.getName();
     }
 
     public String getAction() {

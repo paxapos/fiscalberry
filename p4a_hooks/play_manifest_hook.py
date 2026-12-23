@@ -14,6 +14,9 @@ necesita una app publicada en Play con target API 36:
    servicio si dejó de correr. Es un <service> que solo Android puede usar
    (android.permission.BIND_JOB_SERVICE); no agrega ningún permiso a la app.
 
+   Y el despertador (Despertador.java): el receptor de la alarma que despierta
+   al equipo si el servicio muere con la pantalla apagada.
+
 2. android:enableOnBackInvokedCallback="false": con target 36, Android 16 deja
    de entregarle a la app el botón/gesto "atrás" salvo que la app use la API
    nueva (OnBackInvokedCallback). SDL2 —sobre el que corre Kivy— no la usa: sin
@@ -56,6 +59,7 @@ ACCIONES_ARRANQUE = (
 )
 TIPO_SERVICIO = "connectedDevice"
 VIGIA = "com.paxapos.fiscalberry.Vigia"
+DESPERTADOR = "com.paxapos.fiscalberry.Despertador"
 # El vigía reconoce al servicio por su proceso (Vigia.java). El nombre lo arma
 # p4a a partir de `services =` del spec.
 PROCESO_DEL_SERVICIO = ":service_fiscalberryservice"
@@ -152,13 +156,20 @@ VIGIA_XML = """
                  android:exported="false" />
 """ % (VIGIA, PERMISO_DE_TRABAJOS)
 
+DESPERTADOR_XML = """
+        <!-- Despierta al equipo si el servicio de impresión muere con la
+             pantalla apagada (android_src, Despertador.java). -->
+        <receiver android:name="%s"
+                  android:exported="false" />
+""" % DESPERTADOR
+
 
 # ---------------------------------------------------------------------------
 # Texto → texto
 # ---------------------------------------------------------------------------
 
 def parchear_manifest_play(contenido):
-    """Devuelve el manifest con el receptor de arranque, el vigía, el opt-out
+    """Devuelve el manifest con el receptor de arranque, el vigía, el despertador, el opt-out
     de "atrás" y las reglas de copia de datos.
 
     Idempotente: aplicarlo dos veces da lo mismo que aplicarlo una.
@@ -172,7 +183,8 @@ def parchear_manifest_play(contenido):
         if not n:
             raise ValueError("el manifest no tiene <application>")
 
-    for clase, declaracion in ((BOOT_RECEIVER, RECEIVER_XML), (VIGIA, VIGIA_XML)):
+    for clase, declaracion in ((BOOT_RECEIVER, RECEIVER_XML), (VIGIA, VIGIA_XML),
+                               (DESPERTADOR, DESPERTADOR_XML)):
         if clase in contenido:
             continue
         pos = contenido.rfind("</application>")
@@ -331,10 +343,20 @@ def problemas_del_manifest(contenido):
             problemas.append("el <service> del vigía no puede estar exportado "
                              '(android:exported="false")')
 
+    # --- despertador ------------------------------------------------------------
+    despertadores = [r for r in app.findall("receiver") if r.get(A + "name") == DESPERTADOR]
+    if len(despertadores) != 1:
+        problemas.append("tiene que haber exactamente un <receiver> %s (hay %d)"
+                         % (DESPERTADOR, len(despertadores)))
+    for despertador in despertadores:
+        if despertador.get(A + "exported") != "false":
+            problemas.append("el <receiver> del despertador no puede estar exportado "
+                             '(android:exported="false")')
+
     # --- nada apagado ----------------------------------------------------------
     # Una declaración con android:enabled="false" está, pero Android no la usa.
     # Tampoco sirve un valor que recién se resuelve en el equipo (@bool/...).
-    for elemento in [app] + servicios + receptores + vigias:
+    for elemento in [app] + servicios + receptores + vigias + despertadores:
         encendido = elemento.get(A + "enabled")
         if encendido not in (None, "true"):
             problemas.append(

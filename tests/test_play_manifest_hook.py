@@ -96,10 +96,8 @@ def test_se_agrega_el_receptor_de_arranque(hook):
     """Sin él, tras reiniciar la tablet nadie imprime hasta que abran la app."""
     app = _application(hook.parchear_manifest_play(MANIFEST_P4A))
 
-    receptores = app.findall("receiver")
-    assert len(receptores) == 1
-    receptor = receptores[0]
-    assert receptor.get(A + "name") == "com.paxapos.fiscalberry.BootReceiver"
+    receptor, = [r for r in app.findall("receiver")
+                 if r.get(A + "name") == "com.paxapos.fiscalberry.BootReceiver"]
     # Solo el sistema puede dispararlo: otra app no puede arrancarnos el servicio.
     assert receptor.get(A + "exported") == "false"
     acciones = {a.get(A + "name") for a in receptor.iter("action")}
@@ -113,6 +111,33 @@ def test_se_agrega_el_receptor_de_arranque(hook):
 def _vigia(xml):
     return [s for s in _application(xml).findall("service")
             if s.get(A + "name") == "com.paxapos.fiscalberry.Vigia"]
+
+
+DESPERTADOR_ABRE = '<receiver android:name="com.paxapos.fiscalberry.Despertador"'
+
+
+def test_se_declara_el_despertador(hook):
+    """Sin la declaración la alarma suena y Android no tiene a quién avisarle."""
+    app = _application(hook.parchear_manifest_play(MANIFEST_P4A))
+
+    despertador, = [r for r in app.findall("receiver")
+                    if r.get(A + "name") == "com.paxapos.fiscalberry.Despertador"]
+    assert despertador.get(A + "exported") == "false"
+
+
+@pytest.mark.parametrize("romper", [
+    lambda m: m.replace("fiscalberry.Despertador", "fiscalberry.Otro"),
+    lambda m: m.replace(DESPERTADOR_ABRE, DESPERTADOR_ABRE + ' android:enabled="false"'),
+])
+def test_sin_el_despertador_no_pasa_el_control(hook, romper):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    mal = romper(listo)
+    assert mal != listo
+
+    problemas = hook.problemas_del_manifest(mal)
+
+    assert len(problemas) == 1 and "Despertador" in problemas[0]
+
 
 
 def test_se_declara_el_vigia_del_servicio(hook):

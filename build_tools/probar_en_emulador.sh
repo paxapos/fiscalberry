@@ -593,10 +593,15 @@ adb logcat -c || true
 en_primer_plano() {
     adb shell dumpsys activity services "$PKG" 2>/dev/null | con "isForeground=true"
 }
-# Entre que el servicio muere y Android lo revive nadie retiene la CPU: el
-# emulador de Android 7 se duerme de verdad y adb no contesta hasta que algo lo
-# despierta.
-LIMITE_ADB=240
+# Entre que el servicio muere y Android lo revive nadie retiene la CPU: donde el
+# emulador se duerme de verdad, adb no contesta hasta que suena la alarma de
+# Despertador.java (3 minutos, y Android la puede demorar un par más).
+LIMITE_ADB=360
+# Cuánto durmió la CPU desde que prendió: dice si acá se probó un equipo dormido.
+durmio() {
+    adb shell dumpsys batterystats 2>/dev/null | grep -m1 "Total run time" | sed 's/^ *//'
+}
+echo "  CPU antes: $(durmio)"
 for muerte in 1 2 3; do
     antes="$(veces "$ARRANQUE")"
     PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
@@ -606,7 +611,7 @@ for muerte in 1 2 3; do
     fi
     adb shell kill -9 "$PID_SERVICIO" >/dev/null 2>&1 || true
     desde=$SECONDS
-    if esperar 300 servicio_arranco_vinculado && esperar 20 en_primer_plano; then
+    if esperar 400 servicio_arranco_vinculado && esperar 20 en_primer_plano; then
         bien "Android volvió a levantar el servicio en primer plano (vez $muerte, $((SECONDS - desde)) s)"
     else
         falla "el servicio murió en segundo plano y no volvió a primer plano (vez $muerte)"
@@ -614,6 +619,18 @@ for muerte in 1 2 3; do
     fi
     sleep 10
 done
+echo "  CPU después: $(durmio)"
+if ! LIMITE_ADB=30 adb shell true >/dev/null 2>&1; then
+    # Desde afuera, como quien toca el botón de encendido: distingue un equipo
+    # dormido (vuelve) de un emulador colgado (no vuelve).
+    timeout 20 "$ADB" emu event send EV_KEY:KEY_POWER:1 EV_KEY:KEY_POWER:0 >/dev/null 2>&1 || true
+    sleep 5
+    if LIMITE_ADB=60 adb shell true >/dev/null 2>&1; then
+        echo "  aviso: el equipo estaba dormido, no colgado: volvió con el botón de encendido"
+    else
+        echo "  aviso: ni con el botón de encendido volvió: el emulador está colgado"
+    fi
+fi
 unset LIMITE_ADB
 guardar_logcat segundo-plano
 if grep -A3 "FATAL EXCEPTION" "$SALIDA/logcat-segundo-plano.txt" | con "$PKG"; then

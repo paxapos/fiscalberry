@@ -65,7 +65,12 @@ public class FiscalberryService extends PythonService {
     }
 
     private int iniciar(Intent intent, int flags, int startId) {
-        retenerCpuMientrasArranca();
+        // En un equipo vinculado la CPU la retiene Python (retener_cpu en
+        // service.py), pero recién cuando terminó de arrancar: con la pantalla
+        // apagada el equipo se dormía a mitad de camino.
+        candadoDeArranque = Despertador.retenerCpu(
+                this, "Fiscalberry:Arranque", ARRANQUE_MAXIMO_MS);
+        Despertador.cuidar(this);
         Vigia.programarSiHaceFalta(this);
         ArranqueDelEquipo.atendido(this);
         if (intent == null) {
@@ -80,23 +85,6 @@ public class FiscalberryService extends PythonService {
             }
         }
         return super.onStartCommand(intent, flags, startId);
-    }
-
-    /**
-     * Con la pantalla apagada, si nadie retiene la CPU el equipo se duerme. En
-     * un equipo vinculado la retiene Python (retener_cpu en service.py), pero
-     * recién cuando terminó de arrancar: cuando Android revive el servicio, el
-     * equipo se dormía a mitad de camino y tardaba minutos en volver a imprimir.
-     * Se suelta solo al vencer.
-     */
-    private void retenerCpuMientrasArranca() {
-        try {
-            candadoDeArranque = ((PowerManager) getSystemService(Context.POWER_SERVICE))
-                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Fiscalberry:Arranque");
-            candadoDeArranque.acquire(ARRANQUE_MAXIMO_MS);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "No se pudo retener la CPU mientras arranca el servicio", e);
-        }
     }
 
     @Override

@@ -2,6 +2,7 @@ package android.content;
 
 import android.Simulador;
 import android.app.ActivityManager;
+import android.app.AlarmManager;
 import android.app.NotificationManager;
 import android.app.job.JobScheduler;
 import android.content.pm.ApplicationInfo;
@@ -17,6 +18,7 @@ public class Context {
     public static final String ACTIVITY_SERVICE = "activity";
     public static final String NOTIFICATION_SERVICE = "notification";
     public static final String JOB_SCHEDULER_SERVICE = "jobscheduler";
+    public static final String ALARM_SERVICE = "alarm";
     public static final String POWER_SERVICE = "power";
 
     private final File archivos;
@@ -77,6 +79,9 @@ public class Context {
         }
         if (JOB_SCHEDULER_SERVICE.equals(nombre)) {
             return new JobScheduler();
+        }
+        if (ALARM_SERVICE.equals(nombre)) {
+            return new AlarmManager();
         }
         if (POWER_SERVICE.equals(nombre)) {
             return new PowerManager();

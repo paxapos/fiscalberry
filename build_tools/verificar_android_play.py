@@ -57,6 +57,7 @@ CLASES_JAVA = (
     "Lcom/paxapos/fiscalberry/FiscalberryService;",
     "Lcom/paxapos/fiscalberry/Desempaquetado;",
     "Lcom/paxapos/fiscalberry/Vigia;",
+    "Lcom/paxapos/fiscalberry/Despertador;",
 )
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 MANIFEST_DEL_BUNDLE = "base/manifest/AndroidManifest.xml"
