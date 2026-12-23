@@ -37,25 +37,81 @@ class Configberry:
     # escrituras que se pisan. Reentrante porque set()->notify_listeners()->getJSON().
     _rlock = threading.RLock()
 
-    # Cache de lectura: evita releer el INI del disco en cada get(). Se invalida
-    # cuando cambia el mtime del archivo o tras un set()/delete que reescribe.
-    _last_mtime = None
+    # Cache de lectura: evita releer el INI del disco en cada get(). Se relee
+    # cuando cambia la firma del archivo (lo escribió este proceso u otro).
+    _firma = None
     _loaded = False
+    # Hay cambios leídos del disco que todavía no se avisaron a los listeners.
+    _cambio_sin_avisar = False
+
+    def _firma_del_archivo(self):
+        """
+        Identifica una versión del archivo. Con el inodo además de la fecha:
+        cada escritura lo reemplaza por un archivo nuevo, y dos escrituras
+        seguidas pueden caer en el mismo instante del reloj del sistema de
+        archivos.
+        """
+        try:
+            st = os.stat(self.configFilePath)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
 
     def _reload_if_changed(self):
-        """Relee el INI solo si aun no se cargo o si cambio su mtime. Bajo _rlock."""
-        try:
-            mtime = os.path.getmtime(self.configFilePath)
-        except OSError:
-            mtime = None
-        if (not self._loaded) or (mtime != self._last_mtime):
-            self.config.read(self.configFilePath)
-            self._loaded = True
-            self._last_mtime = mtime
+        """Relee el INI solo si aun no se cargo o si cambio en disco. Bajo _rlock."""
+        firma = self._firma_del_archivo()
+        if self._loaded and firma == self._firma:
+            return
+        antes = self.getJSON()
+        self._recargar(firma)
+        if self.getJSON() != antes:
+            self._cambio_sin_avisar = True
 
-    def _invalidate_cache(self):
-        """Fuerza recarga en el proximo get() (llamar tras escribir el INI)."""
-        self._loaded = False
+    def _recargar(self, firma=None):
+        """
+        Deja en memoria exactamente lo que hay en el archivo. Bajo _rlock.
+
+        Se lee con un parser nuevo y se cambia uno por otro: `read()` sobre el
+        parser en uso SUMA lo leído a lo que ya había, así que una sección que
+        borró el otro proceso (en Android la pantalla y el servicio comparten
+        este archivo) seguía en memoria para siempre, y la próxima escritura la
+        devolvía al disco. Con el cambio entero, quien lee sin lock ve el
+        config anterior o el nuevo, nunca uno a medio cargar.
+
+        Si el archivo no está o no se puede interpretar, queda lo que había.
+        """
+        nuevo = configparser.ConfigParser()
+        nuevo.optionxform = str
+        try:
+            leido = nuevo.read(self.configFilePath)
+        except configparser.Error as e:
+            logger.warning(f"El config no se pudo interpretar, se sigue con el anterior: {e}")
+            leido = []
+        if leido:
+            type(self).config = nuevo
+        self._loaded = True
+        self._firma = firma if firma is not None else self._firma_del_archivo()
+
+    def refrescar(self):
+        """
+        Mira si el archivo cambió y, si cambió su contenido, avisa a los
+        listeners. Devuelve True si avisó.
+
+        Es para quien necesita enterarse de lo que escribe OTRO proceso: los
+        listeners solo se llaman solos cuando escribe este. Es barato (un
+        `stat` cuando no hay cambios), pensado para llamarse cada pocos
+        segundos. Nunca lanza.
+        """
+        try:
+            with self._rlock:
+                self._reload_if_changed()
+                if not self._cambio_sin_avisar:
+                    return False
+        except Exception as e:
+            logger.warning(f"No se pudo revisar si cambió el config: {e}")
+            return False
+        self.notify_listeners()
+        return True
 
 
     def __new__(cls):
@@ -160,7 +216,7 @@ class Configberry:
             return self._set_impl(section, kwargs)
 
     def _set_impl(self, section: str, kwargs: dict):
-        self.config.read(self.configFilePath)
+        self._reload_if_changed()
         changes_made = False
         
         # Intentar guardar las keys pasadas para la sección dada
@@ -203,23 +259,7 @@ class Configberry:
                 try:
                     self._write_atomic()
 
-                    # Recargar la configuración después de escribir
-                    self.config.read(self.configFilePath) 
-                    # Invalidar cache de get(): el archivo cambió en disco.
-                    self._invalidate_cache()
-                    # Verificar si se guardó correctamente (opcional, pero bueno para robustez)
-                    # for key, value in kwargs.items():
-                    #     saved_value = self.config.get(section, key, fallback=None)
-                    #     # Re-convertir el valor esperado a string para comparar
-                    #     if value is None:
-                    #         expected_value_str = None
-                    #     elif isinstance(value, list): expected_value_str = ','.join(value)
-                    #     elif isinstance(value, dict): import json; expected_value_str = json.dumps(value)
-                    #     elif not isinstance(value, str): expected_value_str = str(value)
-                    #     else: expected_value_str = value
-                        
-                    #     if saved_value != expected_value_str:
-                    #          raise Exception(f"Verification failed for key '{key}' in section '{section}'. Expected '{expected_value_str}', got '{saved_value}'.")
+                    self._recargar()
 
                     # Si todo salió bien, eliminar el backup
                     if os.path.exists(self.configFilePath + ".bak"):
@@ -234,10 +274,10 @@ class Configberry:
                         try:
                             os.replace(self.configFilePath + ".bak", self.configFilePath)
                             print("Restored config from backup.")
-                            # Recargar la configuración desde el backup restaurado
-                            self.config.read(self.configFilePath) 
                         except Exception as restore_error:
                              print(f"FATAL: Could not restore backup: {restore_error}")
+                    # Lo que se cambió en memoria no llegó al disco.
+                    self._recargar()
                     return False # Indicar fallo
 
             # Si llegamos aquí, o no hubo cambios o se guardaron correctamente
@@ -293,7 +333,7 @@ class Configberry:
 
     def _store_config_impl(self):
         print(f"Reinicializando config file: {self.configFilePath}")
-        self.config.read(self.configFilePath)
+        self._reload_if_changed()
         
         try:
             # Guardar backup del archivo
@@ -306,9 +346,9 @@ class Configberry:
                 os.replace(self.configFilePath + ".bak", self.configFilePath)
             
             logger.error(f"No se pudo escribir el config: {e}")
-        
-        self.config.read(self.configFilePath)
-                
+
+        self._recargar()
+
         self.notify_listeners()
         
 
@@ -424,12 +464,15 @@ class Configberry:
             print(f"User Config existente en {configFile}")
 
         # Always read the config file, even if just created (it will be empty)
+        # Con un parser vacío: lo que hubiera en memoria (otro Configberry de
+        # este mismo proceso) no es de este archivo.
+        type(self).config = configparser.ConfigParser()
+        self.config.optionxform = str
+        self._loaded = False
         try:
-            read_ok = self.config.read(configFile)
-            if not read_ok: # Check if read was successful (file might be empty or malformed)
-                 logger.warning(f"El config {configFile} no se pudo leer bien.")
-                 # Decide if reset is needed even if file exists but is unreadable
-                 # needs_reset = True # Optional: uncomment to reset unreadable files
+            # Directo sobre el parser en uso: de un archivo dañado se conserva
+            # lo que se alcanzó a leer (el uuid, si estaba antes del daño).
+            self.config.read(configFile)
         except configparser.Error as e:
              logger.error(f"Config {configFile} ilegible: {e}")
              needs_reset = True # Reset if parsing fails
@@ -463,8 +506,7 @@ class Configberry:
             from fiscalberry.common.device_uuid import generate_device_uuid
             self.set("SERVIDOR", {"uuid": generate_device_uuid()})
 
-        # Reload config after potential reset to ensure it's current
-        self.config.read(configFile)
+        self._reload_if_changed()
 
         # Completar claves faltantes SIN resetear nada de lo que ya hay.
         self._asegurar_claves_servidor()
@@ -552,19 +594,24 @@ class Configberry:
             return {s: dict(self.config.items(s)) for s in self.config.sections()}
 
     def delete_section(self, section):
+        """Borra una sección y guarda. Devuelve True si la borró."""
         with self._rlock:
-            self.config.read(self.configFilePath)
+            self._reload_if_changed()
 
-            if section in self.config.sections():
-                self.config.remove_section(section)
-                with open(self.configFilePath, 'w') as configfile:
-                    self.config.write(configfile)
-                self.config.read(self.configFilePath)
-                self.notify_listeners()
-                return True
-            else:
-                print(f"Section {section} does not exist.")
+            if section not in self.config.sections():
+                logger.debug(f"La sección {section} no existe: no hay nada que borrar.")
                 return False
+
+            self.config.remove_section(section)
+            try:
+                self._write_atomic()
+            except Exception as e:
+                logger.error(f"No se pudo borrar la sección {section} del config: {e}")
+                self._recargar()
+                return False
+            self._recargar()
+            self.notify_listeners()
+            return True
 
     def get(self, section, key, fallback=None):
         with self._rlock:
@@ -599,9 +646,9 @@ class Configberry:
         Retorna True si existe la sección Paxaprinter y tiene un tenant configurado,
         False en caso contrario.
         """
-        # Releer bajo lock para no competir con un set()/delete_section() en curso.
+        # Bajo lock para no competir con un set()/delete_section() en curso.
         with self._rlock:
-            self.config.read(self.configFilePath)
+            self._reload_if_changed()
             # Verificar si existe la sección Paxaprinter
             if not self.config.has_section("Paxaprinter"):
                 return False
@@ -628,7 +675,8 @@ class Configberry:
         self._listeners.remove(callback)
 
     def notify_listeners(self ):
-        for callback in self._listeners:
+        self._cambio_sin_avisar = False
+        for callback in list(self._listeners):
             try:
                 callback(self.getJSON())
             except Exception as e:
