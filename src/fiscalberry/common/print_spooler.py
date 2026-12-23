@@ -22,7 +22,9 @@ Qué hace este spooler:
      (ver _elegir y _registrar_fallo). Se mide con el reloj monotónico y vive
      en memoria: un cambio de hora del equipo no adelanta ni atrasa nada.
      Un envío que no vuelve nunca tampoco deja muda a su impresora: pasado un
-     plazo el carril sigue con los demás trabajos (ver _soltar_colgados).
+     plazo el carril sigue con los demás trabajos (ver _soltar_colgados). Y los
+     trabajos que fallan por lo suyo con la impresora andando se apartan, para
+     no frenar a los demás (ver _registrar_fallo).
   3. Dedup por job_id: MQTT QoS1 es "al menos una vez" y puede reentregar el mismo
      mensaje -> INSERT OR IGNORE evita imprimir dos veces el mismo ticket. Mientras
      el trabajo está en la cola protege la fila; una vez impreso (y borrado) lo
@@ -95,6 +97,10 @@ EN_VUELO_MAX = 300.0
 # cuelga siempre deja uno más: con este tope el carril deja de mandarle.
 MAX_HILOS_COLGADOS = 3
 
+# Tope de trabajos apartados por carril (ver DurablePrintSpooler._registrar_fallo):
+# cada uno es un parámetro en las consultas de la cola.
+MAX_APARTADOS = 100
+
 
 class TrabajoColgado(Exception):
     """El envío de un trabajo lleva más de EN_VUELO_MAX sin volver."""
@@ -115,16 +121,34 @@ class _AvisoEspaciado:
         return True
 
 
-class _Carril:
-    """Un carril que viene fallando. Vive en memoria y se borra al primer éxito."""
+class _Espera:
+    """Un grupo de trabajos de un carril que viene fallando. Se borra al primer éxito."""
 
     __slots__ = ("fallos", "libre_en", "rowid_fallido", "aviso")
 
     def __init__(self):
-        self.fallos = 0            # seguidos, de cualquier trabajo del carril
+        self.fallos = 0            # seguidos, de cualquier trabajo del grupo
         self.libre_en = 0.0        # time.monotonic() desde el que se vuelve a probar
         self.rowid_fallido = 0     # el último trabajo que falló
         self.aviso = _AvisoEspaciado()
+
+
+class _Carril:
+    """Lo que se recuerda de un carril mientras tenga trabajos. Vive en memoria.
+
+    Sus trabajos están en dos grupos: los comunes y los apartados (los que
+    fallan por lo suyo). Cada grupo que viene fallando tiene su espera.
+    """
+
+    __slots__ = ("en_vuelo", "colgados", "esperas", "apartados", "recien_impreso")
+
+    def __init__(self):
+        self.en_vuelo = None       # el _EnVuelo que lo ocupa: sale de a un trabajo
+        self.colgados = []         # envíos colgados: el carril siguió sin ellos, pero
+                                   # cada trabajo es de su hilo hasta que vuelva
+        self.esperas = {}          # ¿apartados? (bool) -> _Espera del grupo
+        self.apartados = set()     # job_id de los trabajos apartados
+        self.recien_impreso = False    # lo último que hizo fue imprimir un trabajo común
 
 
 class _EnVuelo:
@@ -236,13 +260,8 @@ class DurablePrintSpooler:
         self._en_vuelo_max = en_vuelo_max
         self._lock = threading.Lock()
         self._wake = threading.Event()
-        # Los tres que siguen se leen y se escriben con self._lock tomado.
-        # carril -> _EnVuelo, el trabajo que ocupa el carril.
-        self._en_vuelo = {}
-        # carril -> [_EnVuelo], los envíos colgados: el carril siguió sin ellos,
-        # pero cada trabajo sigue siendo de su hilo hasta que vuelva.
-        self._colgados = {}
-        # carril -> _Carril, solo los que vienen fallando.
+        # clave del carril -> _Carril, de los que tienen algo pendiente o en la
+        # impresora. Se lee y se escribe con self._lock tomado.
         self._carriles = {}
         # time.monotonic() en que el despachador tiene algo que hacer aunque
         # nadie lo despierte: un carril termina su espera o un envío pasa a
@@ -302,15 +321,16 @@ class DurablePrintSpooler:
     def retry_now(self):
         """Reintenta YA toda la cola ("imprimir pendientes", #166 y #226).
 
-        Re-encola los 'failed' (dead-letter) con presupuesto de reintentos fresco
-        y anula la espera de las impresoras que venían fallando. Devuelve
-        (requeued_failed, retried_now): los re-encolados y los 'pending' que
-        estaban esperando a una de esas impresoras.
+        Re-encola los 'failed' (dead-letter) con presupuesto de reintentos fresco,
+        anula la espera de las impresoras que venían fallando y devuelve a su
+        lugar a los trabajos apartados. Devuelve (requeued_failed, retried_now):
+        los re-encolados y los 'pending' que estaban esperando a una de esas
+        impresoras.
         """
         with self._lock:
             esperando = [nombre
-                         for carril, nombres in self._nombres_por_carril().items()
-                         if carril in self._carriles
+                         for clave, nombres in self._nombres_por_carril().items()
+                         if clave in self._carriles and self._carriles[clave].esperas
                          for nombre in nombres]
             retried = 0
             if esperando:
@@ -318,7 +338,9 @@ class DurablePrintSpooler:
                 retried = self._conn.execute(
                     "SELECT COUNT(*) FROM jobs WHERE status='pending' AND " + filtro,
                     params).fetchone()[0]
-            self._carriles.clear()
+            for carril in self._carriles.values():
+                carril.esperas.clear()
+                carril.apartados.clear()
             requeued = self._conn.execute(
                 "UPDATE jobs SET status='pending', attempts=0 WHERE status='failed'").rowcount
             self._conn.commit()
@@ -345,7 +367,10 @@ class DurablePrintSpooler:
                 "SELECT job_id, payload, attempts FROM jobs WHERE " + filtro, params).fetchall()
             self._conn.execute("DELETE FROM jobs WHERE " + filtro, params)
             self._conn.commit()
-        ids = [job_id for job_id, _, _ in filas]
+            ids = [job_id for job_id, _, _ in filas]
+            # El mismo job_id puede volver a entrar: no hereda el apartado.
+            for carril in self._carriles.values():
+                carril.apartados.difference_update(ids)
         if ids:
             # WARNING a propósito: se están descartando comprobantes fiscales
             # y comandas, no una notificación cualquiera. Tiene que quedar
@@ -492,35 +517,43 @@ class DurablePrintSpooler:
             carriles.setdefault(self._carril(printer_name), []).append(printer_name)
         return carriles
 
-    def _elegir(self, nombres, colgados, estado, ahora):
-        """El trabajo que le toca a un carril libre, o None si el carril está
-        esperando para volver a probar. Llamar con self._lock tomado.
+    def _elegir(self, nombres, carril, aparte, ahora):
+        """El trabajo que le toca a un grupo (los apartados o los comunes) de un
+        carril libre, o None si no tiene o está esperando para volver a probar.
+        Llamar con self._lock tomado.
 
-        Los trabajos de `colgados` no cuentan: son de su hilo hasta que vuelva.
+        Los trabajos de los envíos colgados no cuentan: son de su hilo.
 
-        Carril sano: el más viejo. Carril que viene fallando: se prueba con el
+        Grupo sano: el más viejo. Grupo que viene fallando: se prueba con el
         que sigue al último que falló (dando la vuelta), así un trabajo que
         falla siempre no acapara las pruebas ni frena a los demás. Tras el
         PRIMER fallo esa prueba con otro trabajo es inmediata: todavía no se
         sabe si el problema es del trabajo o de la impresora. Desde el segundo
         fallo seguido es de la impresora, y se respeta la espera.
         """
+        if aparte and not carril.apartados:
+            return None
         filtro, params = _filtro_impresoras(nombres)
-        if colgados:
-            filtro += " AND rowid NOT IN (%s)" % ",".join("?" * len(colgados))
-            params += tuple(vuelo.rowid for vuelo in colgados)
+        if carril.colgados:
+            filtro += " AND rowid NOT IN (%s)" % ",".join("?" * len(carril.colgados))
+            params += tuple(vuelo.rowid for vuelo in carril.colgados)
+        if carril.apartados:
+            filtro += " AND job_id %s (%s)" % (
+                "IN" if aparte else "NOT IN", ",".join("?" * len(carril.apartados)))
+            params += tuple(carril.apartados)
         consulta = ("SELECT rowid, job_id, payload, attempts, printer_name FROM jobs "
                     "WHERE status='pending' AND " + filtro)
-        if estado is None:
+        espera = carril.esperas.get(aparte)
+        if espera is None:
             return self._conn.execute(consulta + " ORDER BY rowid LIMIT 1", params).fetchone()
         otro = (
             self._conn.execute(consulta + " AND rowid>? ORDER BY rowid LIMIT 1",
-                               params + (estado.rowid_fallido,)).fetchone()
+                               params + (espera.rowid_fallido,)).fetchone()
             or self._conn.execute(consulta + " AND rowid<? ORDER BY rowid LIMIT 1",
-                                  params + (estado.rowid_fallido,)).fetchone())
-        if otro is not None and estado.fallos == 1:
+                                  params + (espera.rowid_fallido,)).fetchone())
+        if otro is not None and espera.fallos == 1:
             return otro
-        if estado.libre_en > ahora:
+        if espera.libre_en > ahora:
             return None
         return otro or self._conn.execute(
             consulta + " ORDER BY rowid LIMIT 1", params).fetchone()
@@ -534,24 +567,32 @@ class DurablePrintSpooler:
         """
         ahora = time.monotonic()
         with self._lock:
+            pendientes = self._nombres_por_carril()
+            for clave in [c for c, carril in self._carriles.items()
+                          if c not in pendientes and carril.en_vuelo is None
+                          and not carril.colgados]:
+                del self._carriles[clave]       # ya no le queda nada: se olvida
             # Cuándo vence el plazo del envío más viejo de los que están en vuelo.
-            proximo = min((vuelo.desde + self._en_vuelo_max
-                           for vuelo in self._en_vuelo.values()), default=None)
-            carriles = self._nombres_por_carril()
-            for carril in [c for c in self._carriles
-                           if c not in carriles and c not in self._en_vuelo]:
-                del self._carriles[carril]      # ya no le queda nada: se olvida
-            for carril, nombres in carriles.items():
-                colgados = self._colgados.get(carril, ())
-                if carril in self._en_vuelo or len(colgados) >= MAX_HILOS_COLGADOS:
+            proximo = min((carril.en_vuelo.desde + self._en_vuelo_max
+                           for carril in self._carriles.values()
+                           if carril.en_vuelo is not None), default=None)
+            for clave, nombres in pendientes.items():
+                carril = self._carriles.setdefault(clave, _Carril())
+                if carril.en_vuelo is not None or len(carril.colgados) >= MAX_HILOS_COLGADOS:
                     continue
-                estado = self._carriles.get(carril)
-                fila = self._elegir(nombres, colgados, estado, ahora)
-                if fila is not None:
-                    vuelo = self._en_vuelo[carril] = _EnVuelo(*fila, carril)
-                    return vuelo
-                if estado is not None and estado.libre_en > ahora:
-                    proximo = estado.libre_en if proximo is None else min(proximo, estado.libre_en)
+                # Primero los comunes. A los apartados les toca cuando no queda
+                # ninguno de los otros para probar; con la impresora esperando
+                # tampoco, que sería una segunda prueba por espera.
+                for aparte in (False, True):
+                    fila = self._elegir(nombres, carril, aparte, ahora)
+                    if fila is not None:
+                        vuelo = carril.en_vuelo = _EnVuelo(*fila, clave)
+                        return vuelo
+                    espera = carril.esperas.get(aparte)
+                    if espera is not None and espera.libre_en > ahora:
+                        proximo = espera.libre_en if proximo is None else min(
+                            proximo, espera.libre_en)
+                        break
             self._proximo_despertar = proximo
         return None
 
@@ -573,12 +614,12 @@ class DurablePrintSpooler:
         limite = time.monotonic() - self._en_vuelo_max
         colgados = []
         with self._lock:
-            for carril, vuelo in list(self._en_vuelo.items()):
-                if vuelo.hilo is not None and vuelo.desde <= limite:
-                    del self._en_vuelo[carril]
-                    del_carril = self._colgados.setdefault(carril, [])
-                    del_carril.append(vuelo)
-                    colgados.append((vuelo, len(del_carril)))
+            for carril in self._carriles.values():
+                vuelo = carril.en_vuelo
+                if vuelo is not None and vuelo.hilo is not None and vuelo.desde <= limite:
+                    carril.en_vuelo = None
+                    carril.colgados.append(vuelo)
+                    colgados.append((vuelo, len(carril.colgados)))
         for vuelo, cuantos in colgados:
             logger.error(
                 "Spooler: el job %s lleva más de %.0f s en la impresora '%s' y no vuelve "
@@ -665,11 +706,12 @@ class DurablePrintSpooler:
             # dejaría sin despachador a todas las impresoras. El trabajo sigue
             # pendiente y el carril espera antes de volver a probar.
             with self._lock:
-                del self._en_vuelo[vuelo.carril]
-                estado, espera = self._frenar_carril(vuelo.carril, vuelo.rowid)
-            log = logger.error if estado.aviso.toca() else logger.debug
+                carril = self._carriles[vuelo.carril]
+                carril.en_vuelo = None
+                espera, segundos = self._frenar(carril, vuelo)
+            log = logger.error if espera.aviso.toca() else logger.debug
             log("Spooler: no se pudo abrir el carril de '%s' (%s); se vuelve a probar "
-                "en %.0fs", vuelo.printer_name, e, espera)
+                "en %.0fs", vuelo.printer_name, e, segundos)
             return
         with self._lock:
             vuelo.hilo = hilo
@@ -677,44 +719,42 @@ class DurablePrintSpooler:
     def _atender(self, vuelo):
         """Hilo del carril: imprime UN trabajo y libera el carril."""
         try:
-            self._imprimir_trabajo(vuelo.rowid, vuelo.job_id, vuelo.payload, vuelo.attempts,
-                                   vuelo.printer_name, vuelo.carril)
+            self._imprimir_trabajo(vuelo)
         except Exception as e:
             # _imprimir_trabajo ataja los errores de impresión; acá solo llega
             # una falla de la propia cola (la base). El trabajo sigue pendiente:
             # el carril espera antes de volver a probar, para no girar en bucle.
             with self._lock:
-                estado, espera = self._frenar_carril(vuelo.carril, vuelo.rowid)
-            log = logger.error if estado.aviso.toca() else logger.debug
+                espera, segundos = self._frenar(self._carriles[vuelo.carril], vuelo)
+            log = logger.error if espera.aviso.toca() else logger.debug
             log("Spooler: error inesperado atendiendo el job %s (%s: %s); el carril "
-                "espera %.0fs", vuelo.job_id, type(e).__name__, e, espera)
+                "espera %.0fs", vuelo.job_id, type(e).__name__, e, segundos)
         finally:
             with self._lock:
-                if self._en_vuelo.get(vuelo.carril) is vuelo:
-                    del self._en_vuelo[vuelo.carril]
-                else:
-                    # Lo habían dado por colgado y el carril siguió sin él.
-                    colgados = self._colgados.get(vuelo.carril, [])
-                    if vuelo in colgados:
-                        colgados.remove(vuelo)
-                    if not colgados:
-                        self._colgados.pop(vuelo.carril, None)
+                # Un carril con algo en la impresora no se olvida: está.
+                carril = self._carriles[vuelo.carril]
+                if carril.en_vuelo is vuelo:
+                    carril.en_vuelo = None
+                else:   # lo habían dado por colgado y el carril siguió sin él
+                    carril.colgados.remove(vuelo)
             self._wake.set()
 
-    def _frenar_carril(self, carril, rowid):
-        """Anota un fallo más del carril y lo hace esperar. Con self._lock tomado."""
-        estado = self._carriles.setdefault(carril, _Carril())
-        estado.fallos += 1
-        estado.rowid_fallido = rowid
-        espera = self._backoff_delay(estado.fallos)
-        estado.libre_en = time.monotonic() + espera
-        return estado, espera
+    def _frenar(self, carril, vuelo):
+        """Anota un fallo más del grupo del trabajo y lo hace esperar. Devuelve
+        (la espera del grupo, los segundos). Con self._lock tomado."""
+        espera = carril.esperas.setdefault(vuelo.job_id in carril.apartados, _Espera())
+        espera.fallos += 1
+        espera.rowid_fallido = vuelo.rowid
+        segundos = self._backoff_delay(espera.fallos)
+        espera.libre_en = time.monotonic() + segundos
+        return espera, segundos
 
-    def _imprimir_trabajo(self, rowid, job_id, payload, attempts, printer_name, carril):
+    def _imprimir_trabajo(self, vuelo):
         """Imprime un trabajo ya tomado y deja la cola al día (impreso, reintento o fallo)."""
+        job_id = vuelo.job_id
         ticket = None
         try:
-            ticket = self._leer_ticket(payload)
+            ticket = self._leer_ticket(vuelo.payload)
             if ticket is None:
                 # Un JSON ilegible no se arregla reintentando.
                 raise PermanentJobError("payload guardado ilegible")
@@ -734,47 +774,78 @@ class DurablePrintSpooler:
                     self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 except Exception:
                     pass
-                # La impresora anda: lo que la esperaba sale ya, sin más espera.
-                venia_fallando = self._carriles.pop(carril, None)
+                carril = self._carriles[vuelo.carril]
+                aparte = job_id in carril.apartados
+                carril.apartados.discard(job_id)
+                # Su grupo anda: lo que esperaba sale ya, sin más espera.
+                venia_fallando = carril.esperas.pop(aparte, None)
+                if not aparte:
+                    carril.recien_impreso = True
             logger.info("Spooler: job %s impreso OK", job_id)
-            if venia_fallando is not None and venia_fallando.fallos > 1:
+            if not aparte and venia_fallando is not None and venia_fallando.fallos > 1:
                 logger.info("Spooler: la impresora '%s' volvió a imprimir (%d fallos seguidos)",
-                            printer_name, venia_fallando.fallos)
+                            vuelo.printer_name, venia_fallando.fallos)
             if time.monotonic() - self._last_done_purge >= _DONE_PURGE_INTERVAL:
                 try:  # el trabajo ya salió: una falla de la purga no lo reintenta
                     self._purge_done()
                 except Exception as purge_err:
                     logger.warning("Spooler: no se pudo purgar la memoria de completados: %s",
                                    purge_err)
-            self._notify(self._on_success, "on_success", job_id, ticket, result, attempts + 1)
+            self._notify(self._on_success, "on_success", job_id, ticket, result,
+                         vuelo.attempts + 1)
         except PermanentJobError as e:
             # El problema es del trabajo, no de la impresora: el carril no espera.
-            attempts += 1
             with self._lock:
                 self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
                 self._conn.commit()
+                self._carriles[vuelo.carril].apartados.discard(job_id)
             logger.error("Spooler: job %s FALLÓ sin reintento (error permanente): %s",
                          job_id, e)
-            self._notify(self._on_failure, "on_failure", job_id, ticket, e, attempts, True)
+            self._notify(self._on_failure, "on_failure", job_id, ticket, e,
+                         vuelo.attempts + 1, True)
         except Exception as e:
-            self._registrar_fallo(rowid, job_id, ticket, printer_name, carril, e)
+            self._registrar_fallo(vuelo, ticket, e)
 
-    def _registrar_fallo(self, rowid, job_id, ticket, printer_name, carril, exc):
-        """Deja asentado un intento fallido: espera del carril, cola y avisos.
+    def _registrar_fallo(self, vuelo, ticket, exc):
+        """Deja asentado un intento fallido: espera del grupo, cola y avisos.
 
         Un fallo suelto se le cuenta solo al trabajo que falló. Desde el segundo
         seguido la que no anda es la impresora, y cada fallo se les cuenta a
         TODOS los trabajos de su carril: hubieran fallado igual, y así cada uno
         se da por perdido ('failed') tras el mismo tiempo de impresora caída que
         cuando reintentaba por su cuenta, sin haber tocado la impresora.
+
+        Un trabajo que ya había fallado y vuelve a fallar justo después de que
+        la impresora imprimió otro queda APARTADO: el problema es suyo. Sin eso,
+        dos trabajos así hacían pasar por caída a una impresora sana tras cada
+        ticket que imprimía. Los apartados se siguen probando, de a uno por
+        espera y contándoles cada fallo a todos ellos (se dan por perdidos al
+        mismo tiempo que los demás), pero solo cuando no hay otra cosa para esa
+        impresora. Un fallo aparta a un solo trabajo por impresión: si en
+        realidad la impresora se volvió a caer, los siguientes fallan como
+        comunes y el carril espera.
         """
+        rowid, job_id = vuelo.rowid, vuelo.job_id
         error = str(exc)[:500]
         with self._lock:
-            estado, espera = self._frenar_carril(carril, rowid)
-            caida = estado.fallos > 1
+            carril = self._carriles[vuelo.carril]
+            aparte = job_id in carril.apartados
+            recien_apartado = False
+            if not aparte:
+                recien_apartado = aparte = (
+                    carril.recien_impreso and vuelo.attempts > 0
+                    and len(carril.apartados) < MAX_APARTADOS)
+                if aparte:
+                    carril.apartados.add(job_id)
+                carril.recien_impreso = False
+            espera, segundos = self._frenar(carril, vuelo)
+            caida = espera.fallos > 1
             alcance, params = "rowid=?", (rowid,)
-            if caida:
-                nombres = self._nombres_por_carril().get(carril, [printer_name])
+            if caida and aparte:
+                alcance = "job_id IN (%s)" % ",".join("?" * len(carril.apartados))
+                params = tuple(carril.apartados)
+            elif caida:
+                nombres = self._nombres_por_carril().get(vuelo.carril, [vuelo.printer_name])
                 filtro, params = _filtro_impresoras(nombres)
                 alcance, params = "(rowid=? OR " + filtro + ")", (rowid,) + params
             alcance = "status='pending' AND " + alcance
@@ -796,21 +867,31 @@ class DurablePrintSpooler:
             self._conn.commit()
             esperan = self._conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE " + alcance, params).fetchone()[0]
-            avisar = estado.fallos <= 2 or estado.aviso.toca()
+            perdidos = {jid for _, jid, _, _ in vencidos}
+            carril.apartados.difference_update(perdidos)
+            avisar = espera.fallos <= 2 or espera.aviso.toca()
 
         intentos = fila[0] if fila else 0
-        perdidos = {jid for _, jid, _, _ in vencidos}
         if job_id in perdidos:
             logger.error("Spooler: job %s FALLÓ tras %d intentos (dead-letter): %s",
                          job_id, intentos, exc)
+        elif recien_apartado:
+            logger.warning("Spooler: el job %s volvió a fallar (intento %d) aunque la impresora "
+                           "'%s' imprime los demás; se lo sigue reintentando aparte, sin "
+                           "frenar al resto: %s", job_id, intentos, vuelo.printer_name, exc)
         elif not caida:
             logger.warning("Spooler: job %s error (intento %d), reintenta en %.0fs: %s",
-                           job_id, intentos, espera, exc)
+                           job_id, intentos, segundos, exc)
+        elif aparte:
+            log = logger.warning if avisar else logger.debug
+            log("Spooler: %d trabajo/s de '%s' siguen sin salir aunque la impresora imprime "
+                "los demás; se vuelve a probar en %.0fs: %s",
+                esperan, vuelo.printer_name, segundos, exc)
         else:
             log = logger.warning if avisar else logger.debug
             log("Spooler: la impresora '%s' no imprime (%d fallos seguidos, %d trabajo/s "
                 "esperando); se vuelve a probar en %.0fs: %s",
-                printer_name, estado.fallos, esperan, espera, exc)
+                vuelo.printer_name, espera.fallos, esperan, segundos, exc)
         if fila:    # si no está, lo descartaron mientras se imprimía
             self._notify(self._on_failure, "on_failure", job_id, ticket, exc, intentos,
                          job_id in perdidos)
@@ -879,7 +960,7 @@ class DurablePrintSpooler:
         No cuenta los envíos colgados: su carril ya siguió con otra cosa.
         """
         with self._lock:
-            return len(self._en_vuelo)
+            return sum(1 for carril in self._carriles.values() if carril.en_vuelo is not None)
 
     @property
     def cerrado(self):
@@ -917,8 +998,10 @@ class DurablePrintSpooler:
         if worker.is_alive():
             worker.join(timeout=timeout)
         with self._lock:
-            en_vuelo = [v.hilo for v in self._en_vuelo.values() if v.hilo is not None]
-            colgados = [v.hilo for vuelos in self._colgados.values() for v in vuelos]
+            carriles = list(self._carriles.values())
+            en_vuelo = [c.en_vuelo.hilo for c in carriles
+                        if c.en_vuelo is not None and c.en_vuelo.hilo is not None]
+            colgados = [vuelo.hilo for c in carriles for vuelo in c.colgados]
         for hilo in en_vuelo:
             if hilo is not threading.current_thread():
                 hilo.join(timeout=max(0.0, limite - time.monotonic()))

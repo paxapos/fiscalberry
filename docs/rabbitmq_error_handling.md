@@ -18,6 +18,14 @@
 >   tickets que esperan. Cuando la impresora vuelve, sale todo sin más espera.
 >   Las esperas usan el reloj monotónico: un cambio de hora del equipo no las
 >   altera. Reemplaza al circuit breaker por impresora, que ya no existe.
+> - **Tickets que fallan por lo suyo: se apartan** (`common/print_spooler.py`,
+>   `_registrar_fallo`). Un ticket que ya había fallado y vuelve a fallar justo
+>   después de que la impresora imprimió otro tiene un problema propio (un
+>   alias mal configurado, un error del Fiscalberry remoto en modo proxy): no
+>   cuenta como impresora caída. Se lo sigue reintentando, de a uno por espera
+>   entre todos los apartados y solo cuando no hay otra cosa para esa
+>   impresora, y se da por perdido al mismo tiempo que cualquier otro.
+>   "Imprimir pendientes" los devuelve a su lugar en la fila.
 > - **Envío colgado: la impresora no queda muda** (`common/print_spooler.py`,
 >   `_soltar_colgados`). Si el envío de un ticket lleva más de 5 minutos sin
 >   volver (driver sin plazo de escritura, llamada nativa trabada), la pantalla
