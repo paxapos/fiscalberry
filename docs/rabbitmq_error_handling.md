@@ -90,7 +90,10 @@ salvo que falte el binding AMQP (ver más abajo).
 
 - Espera entre intentos: de 1 a 30 segundos, creciendo de a doble y con jitter
   (`common/reintentos.py`, la misma regla que Socket.IO). Una conexión que se
-  corta no baja la escala salvo que haya durado al menos 60 s.
+  corta no baja la escala salvo que haya durado al menos 60 s. La espera se
+  cuenta desde que empezó el intento que falló sin conectar: lo que tardó en
+  darse por vencido (hasta 30 s para abrir, 20 s para suscribirse) ya es
+  espera, y el log dice lo que falta de verdad.
 - `adelantar_reintento(motivo)`: corta la espera en curso y vuelve la escala a
   1 s (hay un motivo para pensar que ahora sí conecta). Lo llama el servicio
   cuando vuelve la red, y `configurar()` cuando el servidor repite la misma

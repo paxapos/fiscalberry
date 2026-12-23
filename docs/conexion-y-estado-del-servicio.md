@@ -65,6 +65,12 @@ intentos**: el servicio no termina solo por fallos de conexión.
 
 - La pausa la da `common/reintentos.py`: de 1 a 30 s, creciendo de a doble y
   con jitter. Es la misma regla que usa MQTT.
+- La pausa se cuenta **desde que empezó el intento** que falló sin conectar,
+  no desde que terminó de fallar. Contra una red que se traga los paquetes un
+  intento tarda 10 s o más en darse por vencido (hasta 30 s el de MQTT); ese
+  tiempo ya es espera. Así, entre el comienzo de un intento y el del siguiente
+  nunca pasan más de 30 s, y cuando la red vuelve el equipo se reconecta en ese
+  plazo. Tras el corte de una conexión que andaba, la pausa va desde el corte.
 - La escala vuelve a 1 s solo después de una conexión que duró **60 s** o más
   (`CONEXION_ESTABLE_SECONDS`). Un servidor que acepta y corta enseguida sigue
   recibiendo intentos cada vez más espaciados.
@@ -386,3 +392,59 @@ bucle sigue publicando el estado. Cada paso tiene un tope de tiempo.
 `stop()` además termina el proceso (`sys.exit(0)`) cuando no corre dentro de
 la GUI. Con una señal, la detención corre en un hilo aparte y el proceso
 termina cuando acaba.
+
+## Cómo se prueba contra servidores de verdad
+
+`tests/integracion/test_conexion_real.py` levanta un Fiscalberry real (el CLI,
+en otro proceso y con su propia carpeta de configuración) contra servidores que
+corren en la misma máquina, y le provoca las fallas una por una. Los servidores
+están en `build_tools/servidores_de_prueba/` y también se usan sueltos, por
+ejemplo al lado de un emulador de Android (que los ve en `10.0.2.2`):
+
+| Servidor | Qué es |
+|---|---|
+| `pasarela.py` | Lo que el equipo ve de PaxaPos: Socket.IO en `/paxaprinter` (manda `start_rabbit` en cada conexión), `discover.json` y `confirmar.json`. |
+| `broker.py` | Lanza un mosquitto de verdad y pasa su log a eventos (quién se presentó, a quién dio por muerto, quién pisó a quién). |
+| `impresora.py` | Una impresora de red que guarda cada ticket que recibe. |
+| `proxy.py` | Va entre el equipo y un servidor, y simula la red: `agujero` (deja de pasar tráfico sin cerrar nada), `cortar` (RST) y `normal`. |
+| `publicar.py` | Publica trabajos de impresión numerados en el broker. |
+| `banco.py` | Arma todo lo anterior para una prueba. |
+
+Cada servidor anota lo que ve en un archivo de eventos (un JSON por línea,
+`--eventos`), y eso es lo que las pruebas dan por cierto: lo que el equipo dice
+de sí mismo en su archivo de estado es justo lo que se compara contra eso.
+
+    sudo apt-get install -y mosquitto
+    python -m pytest tests/integracion -m integracion
+
+No corren con `pytest tests` (tardan unos tres minutos, porque hay que esperar
+a que venzan los keepalive); en CI son un paso aparte de `tests.yml`. Con
+`FISCALBERRY_CARPETA_DE_INTEGRACION=/una/carpeta` los logs y los eventos de
+cada proceso quedan ahí. Al final de la corrida se imprimen los segundos que
+llevó cada cosa.
+
+Qué se le hace al equipo y qué tiene que cumplir:
+
+| Falla | Tiene que cumplir |
+|---|---|
+| Se cae la pasarela (o el broker) y vuelve | Lo nota en menos de 10 s, el estado lo dice (`fase`, `sio`, `mqtt.estado`, `ultimo_error`), la otra conexión no se toca y vuelve en menos de 35 s desde que el servidor está otra vez. |
+| Se corta Socket.IO y vuelve | El broker no ve un segundo CONNECT: la conexión MQTT es la misma. |
+| La red queda muda (ni FIN ni RST) | Lo nota en menos de 66 s; al volver la red reconecta en menos de 35 s e imprime lo que se publicó mientras tanto, en orden. |
+| Matan al proceso (SIGKILL) imprimiendo | Al volver no se pierde ningún trabajo y salen en orden. |
+| Se lo apaga en orden (SIGTERM) imprimiendo y le siguen llegando trabajos | No queda un archivo de estado; al arrancar salen todos, una sola vez y en orden. |
+
+En todos los casos, además, el broker no tiene que haber visto a un cliente
+pisando a otro con el mismo id.
+
+Dos límites que estas pruebas dejan a la vista y que no son fallas:
+
+- **Un corte mudo tarda hasta un minuto en notarse.** Socket.IO lo descubre
+  cuando vence el ping del servidor (25 s + 20 s, lo fija el servidor) y MQTT
+  a los dos keepalive (30 s + 30 s). Mientras tanto el estado dice
+  "conectado". En Android el aviso del sistema de que cambió o se cayó la red
+  llega antes; este es el caso en que el sistema no avisa nada.
+- **El trabajo que estaba en la impresora cuando mataron al proceso puede salir
+  dos veces.** Los bytes ya habían salido, pero no quedó anotado que terminó:
+  al volver se lo reimprime, porque entre un ticket repetido y uno perdido se
+  elige el repetido. Es el único caso; un apagado en orden (`SIGTERM`) espera
+  al trabajo en vuelo y no repite nada.

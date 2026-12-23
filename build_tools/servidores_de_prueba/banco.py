@@ -183,7 +183,7 @@ class Equipo(Proceso):
         self._url_del_servidor = url_del_servidor
         self._puerto_de_la_impresora = puerto_de_la_impresora
         self._carpeta_de_config = os.path.join(carpeta, "equipo", "config", "Fiscalberry")
-        self._ruta_del_estado = os.path.join(self._carpeta_de_config, "service_status.json")
+        self.ruta_del_estado = os.path.join(self._carpeta_de_config, "service_status.json")
         entorno = dict(os.environ)
         for variable in ("FISCALBERRY_MQTT_HOST", "FISCALBERRY_MQTT_PORT"):
             entorno.pop(variable, None)
@@ -234,7 +234,7 @@ port = {self._puerto_de_la_impresora}
         `edad_maxima` o si lo escribió un proceso anterior.
         """
         try:
-            with open(self._ruta_del_estado, encoding="utf-8") as archivo:
+            with open(self.ruta_del_estado, encoding="utf-8") as archivo:
                 estado = json.load(archivo)
         except (FileNotFoundError, ValueError):
             return None
@@ -261,7 +261,8 @@ class Banco:
         puerto_broker = puerto_libre()
         self.broker = Servidor(
             "broker", "broker.py",
-            ["--puerto", str(puerto_broker), "--carpeta", os.path.join(carpeta, "mosquitto")],
+            ["--puerto", str(puerto_broker), "--carpeta", os.path.join(carpeta, "mosquitto"),
+             "--persistente"],
             carpeta, puerto_broker)
         self.proxy_mqtt = Proxy("proxy-mqtt", puerto_broker, carpeta)
 

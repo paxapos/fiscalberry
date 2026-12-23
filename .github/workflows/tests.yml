@@ -31,7 +31,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcups2-dev xvfb
+          sudo apt-get install -y libcups2-dev xvfb mosquitto
 
       - name: Install Python dependencies
         run: |
@@ -46,3 +46,24 @@ jobs:
           KIVY_NO_ARGS: 1
           KIVY_GL_BACKEND: mock
         run: xvfb-run -a python -m pytest tests -q
+
+      # Un Fiscalberry de verdad contra una pasarela Socket.IO y un broker MQTT
+      # (mosquitto) levantados en el runner: se le caen los servidores, se le
+      # corta la red sin avisar y se lo mata a mitad de una impresión. Va
+      # aparte porque tarda unos tres minutos (hay que esperar keepalives).
+      - name: Conexiones contra servidores de verdad
+        timeout-minutes: 10
+        env:
+          KIVY_NO_CONSOLELOG: 1
+          KIVY_NO_ARGS: 1
+          KIVY_GL_BACKEND: mock
+          FISCALBERRY_CARPETA_DE_INTEGRACION: /tmp/fb-integracion
+        run: xvfb-run -a python -m pytest tests/integracion -m integracion -q
+
+      - name: Guardar los logs de los servidores de prueba
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conexiones-contra-servidores-de-verdad
+          path: /tmp/fb-integracion
+          if-no-files-found: ignore
