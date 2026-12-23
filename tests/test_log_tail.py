@@ -50,3 +50,99 @@ def test_bytes_invalidos_no_explotan(tmp_path):
 
 def test_sin_archivo_devuelve_vacio(tmp_path):
     assert readLogTail(path=str(tmp_path / "no-existe.log")) == ""
+
+
+# ---------------------------------------------------------------------------
+# Android: un archivo por proceso, una sola vista
+# ---------------------------------------------------------------------------
+#
+# En Android la pantalla y el servicio de impresión son dos procesos. Cuando
+# escribían el mismo archivo, cada uno lo rotaba por su cuenta y las líneas del
+# servicio (las que soporte necesita) terminaban en un .1 que nadie mostraba.
+# Ahora cada proceso tiene su archivo y la pantalla de registro los ve juntos.
+
+def _dos_logs(tmp_path, servicio, pantalla):
+    (tmp_path / "fiscalberry.log").write_text(servicio, encoding="utf-8")
+    (tmp_path / "fiscalberry-ui.log").write_text(pantalla, encoding="utf-8")
+    return str(tmp_path / "fiscalberry.log")
+
+
+def test_el_registro_junta_el_del_servicio_y_el_de_la_pantalla_por_hora(tmp_path):
+    ruta = _dos_logs(
+        tmp_path,
+        "2026-12-04 22:00:01 [service:7] INFO AndroidService: arranca\n"
+        "2026-12-04 22:00:05 [service:7] INFO MQTT: conectado\n",
+        "2026-12-04 22:00:03 [app:9] INFO GUI: se abrió la pantalla\n")
+
+    assert readLogTail(path=ruta).splitlines() == [
+        "2026-12-04 22:00:01 [service:7] INFO AndroidService: arranca",
+        "2026-12-04 22:00:03 [app:9] INFO GUI: se abrió la pantalla",
+        "2026-12-04 22:00:05 [service:7] INFO MQTT: conectado",
+    ]
+
+
+def test_en_el_mismo_segundo_va_primero_el_servicio(tmp_path):
+    ruta = _dos_logs(
+        tmp_path,
+        "2026-12-04 22:00:01 [service:7] INFO A: servicio\n",
+        "2026-12-04 22:00:01 [app:9] INFO B: pantalla\n")
+
+    assert [linea.split()[-1] for linea in readLogTail(path=ruta).splitlines()] == [
+        "servicio", "pantalla"]
+
+
+def test_una_traza_no_queda_cortada_por_lineas_del_otro_proceso(tmp_path):
+    ruta = _dos_logs(
+        tmp_path,
+        "2026-12-04 22:00:01 [service:7] ERROR A: falló\n"
+        "Traceback (most recent call last):\n"
+        "  File \"x.py\", line 1, in <module>\n"
+        "ValueError: algo\n"
+        "2026-12-04 22:00:09 [service:7] INFO A: sigue\n",
+        "2026-12-04 22:00:01 [app:9] INFO B: uno\n"
+        "2026-12-04 22:00:02 [app:9] INFO B: dos\n")
+
+    lineas = readLogTail(path=ruta).splitlines()
+
+    inicio = lineas.index("2026-12-04 22:00:01 [service:7] ERROR A: falló")
+    assert lineas[inicio + 1:inicio + 4] == [
+        "Traceback (most recent call last):",
+        "  File \"x.py\", line 1, in <module>",
+        "ValueError: algo",
+    ]
+    assert lineas[-1] == "2026-12-04 22:00:09 [service:7] INFO A: sigue"
+
+
+def test_juntos_tampoco_pasan_del_tope_y_queda_lo_mas_nuevo(tmp_path):
+    ruta = _dos_logs(
+        tmp_path,
+        "".join("2026-12-04 22:%02d:%02d [service:7] INFO A: servicio %d\n"
+                % (i // 60, i % 60, i) for i in range(600)),
+        "".join("2026-12-04 22:%02d:%02d [app:9] INFO B: pantalla %d\n"
+                % (i // 60, i % 60, i) for i in range(600)))
+
+    cola = readLogTail(max_bytes=4096, path=ruta)
+
+    assert len(cola.encode("utf-8")) <= 4096
+    assert cola.startswith("2026-12-04 22:"), "no empieza a mitad de una línea"
+    assert "servicio 599" in cola and "pantalla 599" in cola
+    assert "servicio 0\n" not in cola
+
+
+def test_si_el_servicio_todavia_no_escribio_se_ve_el_de_la_pantalla(tmp_path):
+    (tmp_path / "fiscalberry-ui.log").write_text(
+        "2026-12-04 22:00:03 [app:9] INFO GUI: sola\n", encoding="utf-8")
+
+    cola = readLogTail(path=str(tmp_path / "fiscalberry.log"))
+
+    assert cola == "2026-12-04 22:00:03 [app:9] INFO GUI: sola\n"
+
+
+def test_otro_archivo_se_lee_solo(tmp_path):
+    """Lo que se junta son los registros de Fiscalberry; cualquier otra ruta
+    (el log de Kivy, uno que alguien pide ver) se muestra tal cual."""
+    _dos_logs(tmp_path, "2026-12-04 22:00:01 servicio\n", "2026-12-04 22:00:02 pantalla\n")
+    otro = tmp_path / "kivy_26-12-04_0.txt"
+    otro.write_text("[INFO] Kivy\n", encoding="utf-8")
+
+    assert readLogTail(path=str(otro)) == "[INFO] Kivy\n"
