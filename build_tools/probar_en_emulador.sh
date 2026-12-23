@@ -188,15 +188,18 @@ levantar_sonda() {
 llega_al_anfitrion() {
     [ -n "$PID_SONDA" ] || return 1
     local marca="sonda-$$-$RANDOM-$SECONDS"
-    adb shell "echo $marca | nc -w 3 10.0.2.2 $PUERTO_SONDA" >/dev/null 2>&1
+    # En segundo plano y con su propio límite: el nc de Android 7 no termina
+    # solo, ni cuando del otro lado ya le cerraron la conexión.
+    timeout 30 "$ADB" shell "echo $marca | nc -w 3 10.0.2.2 $PUERTO_SONDA >/dev/null 2>&1 & sleep 2; kill -9 \$! 2>/dev/null" >/dev/null 2>&1
     sleep 1
     grep -q -- "$marca" "$SONDA_EVENTOS" 2>/dev/null
 }
 
-# cortar_la_red: Wi-Fi y datos apagados, y modo avión, que se mantienen al
-# reiniciar. Se comprueba: en el emulador de Android 16 apagar el Wi-Fi y los
-# datos no alcanzó, y la app llegó al servidor. El workflow además arranca el
-# emulador con un DNS que no contesta.
+# cortar_la_red: Wi-Fi y datos apagados, y modo avión. Se comprueba: en el
+# emulador de Android 16 apagar el Wi-Fi y los datos no alcanzó, y la app llegó
+# al servidor; y en el de Android 7 la red vuelve sola al reiniciar. Cortada
+# quiere decir que no resuelve nombres y que sus conexiones TCP no llegan a
+# ningún lado. El workflow además arranca el emulador con un DNS que no contesta.
 cortar_la_red() {
     local intento
     for intento in 1 2 3 4; do
@@ -206,18 +209,10 @@ cortar_la_red() {
         adb shell settings put global airplane_mode_on 1 >/dev/null 2>&1 || true
         adb shell am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true >/dev/null 2>&1 || true
         sleep 5
-        resuelve_nombres || return 0
+        resuelve_nombres && continue
+        llega_al_anfitrion || return 0
     done
     return 1
-}
-# sin_red_de_verdad <cuándo>: informa si, además de no resolver nombres, el
-# equipo quedó sin llegar a ningún lado.
-sin_red_de_verdad() {
-    if llega_al_anfitrion; then
-        echo "  aviso: $1 el emulador no resuelve nombres pero sus conexiones TCP salen (llegan a esta máquina)"
-    else
-        bien "$1 ninguna conexión TCP del emulador llega a esta máquina"
-    fi
 }
 
 # etapa <nombre>: el título, y si el emulador ya no responde se informa lo que
@@ -355,8 +350,7 @@ anotar_sistema
 # app: registraría equipos de prueba en el servidor.
 levantar_sonda || echo "  aviso: no se pudo levantar la sonda de red (¿falta $PYTHON?)"
 if cortar_la_red; then
-    bien "el emulador quedó sin red (no resuelve nombres de Internet)"
-    sin_red_de_verdad "con la red cortada"
+    bien "el emulador quedó sin red (no resuelve nombres y sus conexiones TCP no llegan a esta máquina)"
 else
     adb shell 'dumpsys connectivity 2>/dev/null | grep -m1 -i "Active default network"; ip -o -4 addr show 2>/dev/null | grep -v " lo "' 2>/dev/null | sed 's/^/    /'
     falla "no se pudo dejar el emulador sin red: no se instala la app"
@@ -487,7 +481,10 @@ else
         falla "después del reinicio el emulador volvió a tener red: no se sigue"
         terminar
     fi
-    sin_red_de_verdad "después del reinicio"
+    if llega_al_anfitrion; then
+        echo "  aviso: con el reinicio el emulador volvió a tener red (sus conexiones TCP salen): se la corta de nuevo"
+        cortar_la_red || falla "después del reinicio no se pudo volver a dejar el emulador sin red"
+    fi
     if esperar 300 servicio_arranco_vinculado; then
         bien "el servicio de impresión arrancó solo tras el reinicio"
     else

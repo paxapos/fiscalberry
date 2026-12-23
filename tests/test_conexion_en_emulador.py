@@ -247,3 +247,40 @@ def test_matar_al_servicio_devuelve_el_pid_que_tenia(adb):
     equipo = prueba.EquipoAndroid(adb, CONFIG)
     assert equipo.matar_el_servicio() == 4102
     assert adb.comandos[-1] == "kill -9 4102"
+
+
+def test_la_sonda_de_red_no_se_queda_esperando_a_nc(adb):
+    """En Android 7 `nc` entrega lo que le dan y no termina más: esperarlo
+    colgaba la corrida un minuto y medio y la daba por caída."""
+    equipo = prueba.EquipoAndroid(adb, CONFIG)
+
+    equipo.mandar_por_tcp(9100, "sonda-abc")
+
+    comando = adb.comandos[-1]
+    assert comando.startswith("echo sonda-abc | nc -w 3 10.0.2.2 9100 ")
+    assert " & sleep 2; kill -9 $!" in comando
+
+
+# --- la corrida entera ---------------------------------------------------------
+
+def test_si_los_servidores_de_prueba_no_levantan_es_una_falla_con_su_motivo(
+        adb, tmp_path, monkeypatch, capsys):
+    """Sin servidores no hay prueba: tiene que quedar como falla, diciendo por
+    qué, y con la línea de mediciones que lee quien mira la corrida."""
+    def no_levanta(self):
+        raise RuntimeError("broker no quedó atendiendo en el puerto 1883")
+
+    monkeypatch.setattr(prueba, "hay_broker", lambda: True)
+    monkeypatch.setattr(prueba.Banco, "levantar", no_levanta)
+    opciones = prueba.leer_opciones(["--config", CONFIG, "--salida", str(tmp_path / "salida")])
+
+    informe = prueba.correr(opciones, adb=adb)
+
+    assert len(informe.fallas) == 1
+    assert "no levantaron los servidores de prueba" in informe.fallas[0]
+    assert "broker no quedó atendiendo en el puerto 1883" in informe.fallas[0]
+    salida = capsys.readouterr().out
+    assert "MEDICIONES api=30" in salida
+    # A la app no se la tocó.
+    assert not [c for c in adb.comandos if c.startswith(("am ", "run-as ", "svc "))]
+

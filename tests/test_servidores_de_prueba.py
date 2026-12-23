@@ -178,6 +178,37 @@ def test_el_banco_distingue_las_conexiones_que_entraron_por_la_puerta_cifrada():
     assert cifradas == [eventos[5]]
 
 
+def test_el_banco_anda_igual_si_le_pasan_una_carpeta_relativa(tmp_path, monkeypatch):
+    """Cada servidor arranca parado en la carpeta del banco: una ruta relativa
+    a otro lado le quedaría apuntando a cualquier parte y no levantaría."""
+    monkeypatch.chdir(tmp_path)
+
+    armado = banco.Banco("resultado/conexion", crear_equipo=lambda url, puerto: None)
+
+    assert armado.carpeta == str(tmp_path / "resultado" / "conexion")
+    for servidor in (armado.broker, armado.pasarela, armado.impresora, armado.proxy_sio):
+        assert os.path.isabs(servidor.ruta_de_eventos)
+        assert os.path.isabs(servidor.salida)
+        for argumento in servidor._argumentos:
+            assert "resultado" not in argumento or os.path.isabs(argumento), argumento
+
+
+def test_si_un_servidor_no_levanta_el_error_trae_lo_ultimo_que_anoto(tmp_path):
+    """El broker escribe su log como eventos, no por su salida: sin esto, de
+    un mosquitto que no arranca no quedaba dicho por qué."""
+    servidor = banco.Servidor("broker", "broker.py", ["--puerto", "1"], str(tmp_path),
+                              banco.puerto_libre())
+    with open(servidor.ruta_de_eventos, "w", encoding="utf-8") as archivo:
+        archivo.write('{"ev": "mqtt_log", "linea": "Error: Unable to open config file", "t": 1}\n')
+    servidor._argumentos = [sys.executable, "-c", "print('no arranco')"]
+
+    with pytest.raises(RuntimeError) as error:
+        servidor.levantar(plazo=10)
+
+    assert "no arranco" in str(error.value)
+    assert "Unable to open config file" in str(error.value)
+
+
 # --- los trabajos de impresión -------------------------------------------------
 
 def test_un_trabajo_publicado_se_reconoce_en_lo_que_recibe_la_impresora():

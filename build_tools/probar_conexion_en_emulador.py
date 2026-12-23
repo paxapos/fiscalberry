@@ -666,9 +666,12 @@ class EquipoAndroid:
         return bool(self.adb.shell("command -v nc").strip())
 
     def mandar_por_tcp(self, puerto, texto):
-        """Abre una conexión TCP desde el equipo a esta máquina y manda `texto`."""
+        """Abre una conexión TCP desde el equipo a esta máquina y manda `texto`.
+        En segundo plano y con su propio límite: el `nc` de Android 7 no
+        termina solo, ni cuando del otro lado ya le cerraron la conexión."""
         self.adb.shell(
-            f"echo {texto} | nc -w 3 {DIRECCION_DEL_ANFITRION} {puerto} 2>&1", limite=20)
+            f"echo {texto} | nc -w 3 {DIRECCION_DEL_ANFITRION} {puerto} >/dev/null 2>&1 & "
+            "sleep 2; kill -9 $! 2>/dev/null", limite=30)
 
     def le_contesta_el_anfitrion(self):
         """`ping` a esta máquina. Solo para un Android sin `nc`: es el equipo
@@ -990,22 +993,27 @@ def correr(opciones, adb=None, plazos=None):
         informe.falla("mosquitto no está instalado en esta máquina "
                       "(sudo apt-get install -y mosquitto)")
         return informe
-    os.makedirs(opciones.salida, exist_ok=True)
+    salida = os.path.abspath(opciones.salida)
+    os.makedirs(salida, exist_ok=True)
     adb = adb or Adb()
 
     informe.paso("Servidores de prueba y red del emulador")
     banco = Banco(
-        opciones.salida, direccion=DIRECCION_DEL_ANFITRION,
+        salida, direccion=DIRECCION_DEL_ANFITRION,
         crear_equipo=lambda url, puerto: EquipoAndroid(adb, opciones.config))
     puerto_de_la_sonda = puerto_libre()
     sonda = Servidor("sonda", "impresora.py", ["--puerto", str(puerto_de_la_sonda)],
-                     opciones.salida, puerto_de_la_sonda)
+                     salida, puerto_de_la_sonda)
     etapa = EtapaAndroid(banco, sonda, informe, plazos)
     api = banco.equipo.api
     inicio = time.monotonic()
     try:
-        banco.levantar()
-        sonda.levantar()
+        try:
+            banco.levantar()
+            sonda.levantar()
+        except RuntimeError as e:
+            informe.falla(f"no levantaron los servidores de prueba: {e}")
+            return informe
         try:
             abierta = etapa.preparar()
         except Falla as e:
@@ -1034,7 +1042,7 @@ def correr(opciones, adb=None, plazos=None):
         sonda.matar()
         # Los servidores, no la app: lo que sigue de la corrida la mira como quedó.
         banco.detener_servidores()
-        with open(os.path.join(opciones.salida, "mediciones.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(salida, "mediciones.json"), "w", encoding="utf-8") as f:
             json.dump({"api": api, "mediciones": informe.mediciones,
                        "fallas": informe.fallas}, f, ensure_ascii=False, indent=1)
         # En una línea, para leerlo del log de la corrida sin bajar nada.

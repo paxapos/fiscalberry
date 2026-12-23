@@ -133,9 +133,13 @@ class Servidor(Proceso):
     def levantar(self, plazo=20):
         super().levantar()
         if esperar(lambda: _atiende(self.puerto) or not self.vivo(), plazo) is None or not self.vivo():
+            # Lo que dijo por su salida y lo último que anotó: el broker deja
+            # su log entre los eventos.
+            anotado = "\n".join(json.dumps(evento, ensure_ascii=False, sort_keys=True)
+                                for evento in self.eventos()[-15:])
             raise RuntimeError(
                 f"{self.nombre} no quedó atendiendo en el puerto {self.puerto}:\n"
-                + self.ultimas_lineas())
+                + self.ultimas_lineas() + anotado)
 
     def eventos(self, evento=None):
         return _eventos.leer(self.ruta_de_eventos, evento)
@@ -281,6 +285,8 @@ class Banco:
 
     def __init__(self, carpeta, ping_interval=25, ping_timeout=20, direccion=LOCAL,
                  crear_equipo=None):
+        # Absoluta: cada servidor arranca parado en esta carpeta.
+        carpeta = os.path.abspath(carpeta)
         self.carpeta = carpeta
         self.direccion = direccion
         os.makedirs(carpeta, exist_ok=True)
