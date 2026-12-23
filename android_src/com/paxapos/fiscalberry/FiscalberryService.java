@@ -4,6 +4,7 @@ import android.app.ActivityManager;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.util.Log;
 
 import java.util.List;
@@ -37,6 +38,12 @@ public class FiscalberryService extends PythonService {
 
     private static final String TAG = "FiscalberryService";
 
+    /** Más que lo que tarda en arrancar un equipo lento que recién se actualizó. */
+    private static final long ARRANQUE_MAXIMO_MS = 3 * 60 * 1000L;
+
+    /** En un campo: Android suelta el candado si el objeto se pierde. */
+    private PowerManager.WakeLock candadoDeArranque;
+
     /** Android no dejó pasar el servicio a primer plano: no hay que arrancar Python. */
     private volatile boolean sinPrimerPlano = false;
 
@@ -58,6 +65,7 @@ public class FiscalberryService extends PythonService {
     }
 
     private int iniciar(Intent intent, int flags, int startId) {
+        retenerCpuMientrasArranca();
         Vigia.programarSiHaceFalta(this);
         ArranqueDelEquipo.atendido(this);
         if (intent == null) {
@@ -72,6 +80,23 @@ public class FiscalberryService extends PythonService {
             }
         }
         return super.onStartCommand(intent, flags, startId);
+    }
+
+    /**
+     * Con la pantalla apagada, si nadie retiene la CPU el equipo se duerme. En
+     * un equipo vinculado la retiene Python (retener_cpu en service.py), pero
+     * recién cuando terminó de arrancar: cuando Android revive el servicio, el
+     * equipo se dormía a mitad de camino y tardaba minutos en volver a imprimir.
+     * Se suelta solo al vencer.
+     */
+    private void retenerCpuMientrasArranca() {
+        try {
+            candadoDeArranque = ((PowerManager) getSystemService(Context.POWER_SERVICE))
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Fiscalberry:Arranque");
+            candadoDeArranque.acquire(ARRANQUE_MAXIMO_MS);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "No se pudo retener la CPU mientras arranca el servicio", e);
+        }
     }
 
     @Override

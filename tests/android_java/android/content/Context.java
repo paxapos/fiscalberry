@@ -7,6 +7,7 @@ import android.app.job.JobScheduler;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.PowerManager;
 
 import java.io.File;
 
@@ -16,6 +17,7 @@ public class Context {
     public static final String ACTIVITY_SERVICE = "activity";
     public static final String NOTIFICATION_SERVICE = "notification";
     public static final String JOB_SCHEDULER_SERVICE = "jobscheduler";
+    public static final String POWER_SERVICE = "power";
 
     private final File archivos;
 
@@ -75,6 +77,9 @@ public class Context {
         }
         if (JOB_SCHEDULER_SERVICE.equals(nombre)) {
             return new JobScheduler();
+        }
+        if (POWER_SERVICE.equals(nombre)) {
+            return new PowerManager();
         }
         return null;
     }

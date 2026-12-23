@@ -52,6 +52,9 @@ public final class Simulador {
     /** Si ActivityManager informa los servicios de la app (lo documentado) o una lista vacía. */
     public static boolean informaLosServicios = true;
 
+    /** Android no deja retener la CPU. */
+    public static boolean niegaElCandado = false;
+
     /**
      * Lo que pasa en el equipo mientras Android todavía no contestó el pedido
      * de pasar a primer plano (null: nada).

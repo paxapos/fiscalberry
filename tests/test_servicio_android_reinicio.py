@@ -98,6 +98,22 @@ def test_la_palabra_del_arranque_del_sistema_es_la_misma_que_en_python():
         assert '"%s"' % _iniciado_por_el_sistema() not in soporte.fuente(archivo), archivo
 
 
+@pytest.mark.parametrize("caso", ["app", "reinicio"])
+def test_el_equipo_no_se_duerme_mientras_arranca_python(equipo, caso):
+    """Con la pantalla apagada y sin nadie que retenga la CPU, el equipo se
+    dormía a mitad del arranque: en Android 7 tardó tres minutos en volver a
+    imprimir. Con vencimiento: después la retiene Python, si está vinculado."""
+    pasos = _servicio(equipo, caso)
+
+    candado, = [paso for paso in pasos if paso.startswith("candado ")]
+    assert candado == "candado Fiscalberry:Arranque tipo=1 ms=180000"
+    assert pasos.index(candado) < pasos.index(_primer_plano(pasos)[0]) < pasos.index("python")
+
+
+def test_sin_poder_retener_la_cpu_el_servicio_arranca_igual(equipo):
+    assert "python" in _servicio(equipo, "reinicio-sin-candado")
+
+
 # ---------------------------------------------------------------------------
 # La notificación del servicio
 # ---------------------------------------------------------------------------

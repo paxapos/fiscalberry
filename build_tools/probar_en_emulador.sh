@@ -593,6 +593,10 @@ adb logcat -c || true
 en_primer_plano() {
     adb shell dumpsys activity services "$PKG" 2>/dev/null | con "isForeground=true"
 }
+# Entre que el servicio muere y Android lo revive nadie retiene la CPU: el
+# emulador de Android 7 se duerme de verdad y adb no contesta hasta que algo lo
+# despierta.
+LIMITE_ADB=240
 for muerte in 1 2 3; do
     antes="$(veces "$ARRANQUE")"
     PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
@@ -602,7 +606,7 @@ for muerte in 1 2 3; do
     fi
     adb shell kill -9 "$PID_SERVICIO" >/dev/null 2>&1 || true
     desde=$SECONDS
-    if esperar 150 servicio_arranco_vinculado && esperar 20 en_primer_plano; then
+    if esperar 300 servicio_arranco_vinculado && esperar 20 en_primer_plano; then
         bien "Android volvió a levantar el servicio en primer plano (vez $muerte, $((SECONDS - desde)) s)"
     else
         falla "el servicio murió en segundo plano y no volvió a primer plano (vez $muerte)"
@@ -610,6 +614,7 @@ for muerte in 1 2 3; do
     fi
     sleep 10
 done
+unset LIMITE_ADB
 guardar_logcat segundo-plano
 if grep -A3 "FATAL EXCEPTION" "$SALIDA/logcat-segundo-plano.txt" | con "$PKG"; then
     falla "al reiniciarse en segundo plano el servicio se cerró con error"
