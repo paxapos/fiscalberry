@@ -1,0 +1,325 @@
+"""
+Banco de pruebas: levanta juntos los servidores de mentira y un Fiscalberry de
+verdad en otro proceso, con su propia carpeta de configuración.
+
+    equipo --> proxy --> pasarela (Socket.IO, discover, confirmaciones)
+    equipo --> proxy --> broker MQTT (mosquitto)
+    equipo --> impresora de red
+
+El equipo llega a la pasarela y al broker a través de un proxy cada uno, que es
+donde se simulan las fallas de red. Lo que pasó de verdad se lee de los eventos
+de cada servidor, no de lo que el equipo dice de sí mismo.
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid as _uuid
+
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from servidores_de_prueba import eventos as _eventos
+from servidores_de_prueba import proxy as _proxy
+from servidores_de_prueba import publicar as _publicar
+from servidores_de_prueba.broker import buscar_mosquitto
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+FUENTES = os.path.join(os.path.dirname(os.path.dirname(AQUI)), "src")
+LOCAL = "127.0.0.1"
+TENANT = "emulador-ci"
+IMPRESORA = "caja"
+
+
+def hay_broker():
+    """True si mosquitto está instalado en esta máquina."""
+    return buscar_mosquitto() is not None
+
+
+def puerto_libre():
+    with socket.socket() as sock:
+        sock.bind((LOCAL, 0))
+        return sock.getsockname()[1]
+
+
+def esperar(condicion, plazo, paso=0.1):
+    """Espera a que `condicion()` sea verdadera. Devuelve los segundos que
+    tardó, o None si no lo fue dentro del `plazo`."""
+    inicio = time.monotonic()
+    while True:
+        if condicion():
+            return time.monotonic() - inicio
+        if time.monotonic() - inicio >= plazo:
+            return None
+        time.sleep(paso)
+
+
+def _atiende(puerto):
+    try:
+        socket.create_connection((LOCAL, puerto), timeout=0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+class Proceso:
+    """Un proceso que se puede levantar, matar y volver a levantar."""
+
+    def __init__(self, nombre, argumentos, carpeta, entorno=None):
+        self.nombre = nombre
+        self._argumentos = argumentos
+        self._carpeta = carpeta
+        self._entorno = entorno
+        self._proceso = None
+        self.salida = os.path.join(carpeta, f"{nombre}.salida")
+
+    @property
+    def pid(self):
+        return self._proceso.pid if self._proceso is not None else None
+
+    def vivo(self):
+        return self._proceso is not None and self._proceso.poll() is None
+
+    def levantar(self):
+        if self.vivo():
+            raise RuntimeError(f"{self.nombre} ya está corriendo")
+        with open(self.salida, "ab") as salida:
+            self._proceso = subprocess.Popen(
+                self._argumentos, cwd=self._carpeta, env=self._entorno,
+                stdin=subprocess.DEVNULL, stdout=salida, stderr=subprocess.STDOUT)
+
+    def matar(self):
+        """SIGKILL: el proceso no llega a cerrar nada."""
+        self._senal(signal.SIGKILL, plazo=10)
+
+    def terminar(self, plazo=40):
+        """SIGTERM, y SIGKILL si no terminó en `plazo` segundos."""
+        self._senal(signal.SIGTERM, plazo)
+
+    def _senal(self, senal, plazo):
+        proceso, self._proceso = self._proceso, None
+        if proceso is None or proceso.poll() is not None:
+            return
+        proceso.send_signal(senal)
+        try:
+            proceso.wait(plazo)
+        except subprocess.TimeoutExpired:
+            proceso.kill()
+            proceso.wait(10)
+
+    def ultimas_lineas(self, cuantas=40):
+        try:
+            with open(self.salida, encoding="utf-8", errors="replace") as archivo:
+                return "".join(archivo.readlines()[-cuantas:])
+        except FileNotFoundError:
+            return ""
+
+
+class Servidor(Proceso):
+    """Uno de los servidores de mentira: atiende en `puerto` y anota eventos."""
+
+    def __init__(self, nombre, guion, opciones, carpeta, puerto):
+        self.puerto = puerto
+        self.ruta_de_eventos = os.path.join(carpeta, f"{nombre}.jsonl")
+        argumentos = ([sys.executable, os.path.join(AQUI, guion)] + opciones
+                      + ["--eventos", self.ruta_de_eventos])
+        super().__init__(nombre, argumentos, carpeta)
+
+    def levantar(self, plazo=20):
+        super().levantar()
+        if esperar(lambda: _atiende(self.puerto) or not self.vivo(), plazo) is None or not self.vivo():
+            raise RuntimeError(
+                f"{self.nombre} no quedó atendiendo en el puerto {self.puerto}:\n"
+                + self.ultimas_lineas())
+
+    def eventos(self, evento=None):
+        return _eventos.leer(self.ruta_de_eventos, evento)
+
+
+class Proxy(Servidor):
+    """El proxy de fallas delante de un servidor."""
+
+    def __init__(self, nombre, destino, carpeta):
+        self._control = puerto_libre()
+        puerto = puerto_libre()
+        super().__init__(
+            nombre, "proxy.py",
+            ["servir", "--puerto", str(puerto), "--destino", f"{LOCAL}:{destino}",
+             "--control", str(self._control)],
+            carpeta, puerto)
+
+    def _ordenar(self, orden):
+        return _proxy.ordenar(self._control, orden)
+
+    def agujero_negro(self):
+        """La red deja de pasar tráfico, sin cerrar nada."""
+        return self._ordenar("agujero")
+
+    def normal(self):
+        """La red vuelve (las conexiones que quedaron mudas siguen mudas)."""
+        return self._ordenar("normal")
+
+    def cortar(self):
+        """Corta con RST las conexiones abiertas."""
+        return self._ordenar("cortar")
+
+    def estado(self):
+        return self._ordenar("estado")
+
+
+class Equipo(Proceso):
+    """
+    Un Fiscalberry de verdad (el CLI, como corre en una Raspberry), ya
+    vinculado, en su propio proceso y con sus propias carpetas.
+    """
+
+    def __init__(self, carpeta, url_del_servidor, puerto_de_la_impresora, uuid=None):
+        self.uuid = uuid or f"prueba-{_uuid.uuid4().hex[:12]}"
+        self.cliente_mqtt = f"fiscalberry-{self.uuid}"
+        self._url_del_servidor = url_del_servidor
+        self._puerto_de_la_impresora = puerto_de_la_impresora
+        self._carpeta_de_config = os.path.join(carpeta, "equipo", "config", "Fiscalberry")
+        self._ruta_del_estado = os.path.join(self._carpeta_de_config, "service_status.json")
+        entorno = dict(os.environ)
+        for variable in ("FISCALBERRY_MQTT_HOST", "FISCALBERRY_MQTT_PORT"):
+            entorno.pop(variable, None)
+        base = os.path.join(carpeta, "equipo")
+        entorno.update({
+            "HOME": base,
+            "XDG_CONFIG_HOME": os.path.join(base, "config"),
+            "XDG_DATA_HOME": os.path.join(base, "data"),
+            "XDG_CACHE_HOME": os.path.join(base, "cache"),
+            "XDG_STATE_HOME": os.path.join(base, "state"),
+            "PYTHONPATH": FUENTES,
+            "PYTHONUNBUFFERED": "1",
+            # Los servidores están en esta máquina: nada sale por un proxy.
+            "NO_PROXY": f"{LOCAL},localhost",
+            "no_proxy": f"{LOCAL},localhost",
+        })
+        super().__init__("equipo", [sys.executable, "-m", "fiscalberry.cli.main"], carpeta, entorno)
+        self._escribir_config()
+
+    def _escribir_config(self):
+        os.makedirs(self._carpeta_de_config, exist_ok=True)
+        config = f"""[SERVIDOR]
+uuid = {self.uuid}
+sio_host = {self._url_del_servidor}
+sio_password =
+
+[Paxaprinter]
+tenant = {TENANT}
+
+[RabbitMq]
+create_amqp_binding = false
+
+[Updater]
+enabled = false
+
+[{IMPRESORA}]
+driver = Network
+host = {LOCAL}
+port = {self._puerto_de_la_impresora}
+"""
+        with open(os.path.join(self._carpeta_de_config, "config.ini"), "w", encoding="utf-8") as archivo:
+            archivo.write(config)
+
+    def estado(self, edad_maxima=8.0):
+        """
+        Lo que el equipo publica en su archivo de estado, con `edad` (segundos
+        desde que lo escribió). None si no hay archivo, si es más viejo que
+        `edad_maxima` o si lo escribió un proceso anterior.
+        """
+        try:
+            with open(self._ruta_del_estado, encoding="utf-8") as archivo:
+                estado = json.load(archivo)
+        except (FileNotFoundError, ValueError):
+            return None
+        estado["edad"] = time.time() - estado.get("ts", 0)
+        if edad_maxima is not None and estado["edad"] > edad_maxima:
+            return None
+        if estado.get("pid") != self.pid:
+            return None
+        return estado
+
+    def conectado(self):
+        """True si el equipo dice tener Socket.IO y MQTT conectados."""
+        estado = self.estado()
+        return bool(estado and estado["sio_connected"] and estado["mqtt_connected"])
+
+
+class Banco:
+    """Todo levantado en `carpeta`. Usar `levantar()` y, al final, `detener()`."""
+
+    def __init__(self, carpeta, ping_interval=25, ping_timeout=20):
+        self.carpeta = carpeta
+        os.makedirs(carpeta, exist_ok=True)
+
+        puerto_broker = puerto_libre()
+        self.broker = Servidor(
+            "broker", "broker.py",
+            ["--puerto", str(puerto_broker), "--carpeta", os.path.join(carpeta, "mosquitto")],
+            carpeta, puerto_broker)
+        self.proxy_mqtt = Proxy("proxy-mqtt", puerto_broker, carpeta)
+
+        puerto_pasarela = puerto_libre()
+        self.pasarela = Servidor(
+            "pasarela", "pasarela.py",
+            ["--puerto", str(puerto_pasarela), "--mqtt-host", LOCAL,
+             "--mqtt-puerto", str(self.proxy_mqtt.puerto), "--tenant", TENANT,
+             "--ping-interval", str(ping_interval), "--ping-timeout", str(ping_timeout)],
+            carpeta, puerto_pasarela)
+        self.proxy_sio = Proxy("proxy-sio", puerto_pasarela, carpeta)
+
+        puerto_impresora = puerto_libre()
+        self.impresora = Servidor(
+            "impresora", "impresora.py", ["--puerto", str(puerto_impresora)],
+            carpeta, puerto_impresora)
+
+        self.equipo = Equipo(
+            carpeta, f"http://{LOCAL}:{self.proxy_sio.puerto}", puerto_impresora)
+        self._servidores = [self.broker, self.proxy_mqtt, self.pasarela, self.proxy_sio,
+                            self.impresora]
+
+    def levantar(self):
+        """Levanta los servidores. El equipo se arranca aparte: `equipo.levantar()`."""
+        for servidor in self._servidores:
+            servidor.levantar()
+
+    def detener(self):
+        self.equipo.matar()
+        for servidor in reversed(self._servidores):
+            servidor.matar()
+
+    def publicar(self, *job_ids):
+        """Publica trabajos para el equipo, directo en el broker (sin pasar por el proxy)."""
+        _publicar.publicar(LOCAL, self.broker.puerto, self.equipo.uuid, job_ids, IMPRESORA)
+
+    def impresos(self):
+        """Los `job_id` que llegaron a la impresora, en el orden en que llegaron
+        y repetidos si salieron más de una vez."""
+        impresos = []
+        for ticket in self.impresora.eventos("ticket"):
+            impresos.extend(_publicar.trabajos_en(ticket.get("texto", "")))
+        return impresos
+
+    def conexiones_mqtt_del_equipo(self):
+        """Las veces que el equipo se presentó al broker (un evento por CONNECT aceptado)."""
+        return [e for e in self.broker.eventos("mqtt_conexion")
+                if e.get("cliente") == self.equipo.cliente_mqtt]
+
+    def reemplazos_mqtt_del_equipo(self):
+        """Las veces que el broker cerró una conexión del equipo porque llegó
+        otra con el mismo identificador."""
+        return [e for e in self.broker.eventos("mqtt_reemplazo")
+                if e.get("cliente") == self.equipo.cliente_mqtt]
+
+    def informe(self):
+        """Las últimas líneas de cada proceso, para entender una falla."""
+        partes = []
+        for proceso in [self.equipo] + self._servidores:
+            partes.append(f"--- {proceso.nombre} ---\n{proceso.ultimas_lineas()}")
+        return "\n".join(partes)
