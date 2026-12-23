@@ -100,6 +100,15 @@ class ServiceController:
     _reinicio_lock = threading.Lock()
     _reinicio_solicitado = False
     _proveedores_de_estado = {}
+    # Publicar y borrar el estado no se pueden cruzar: lo último que queda al
+    # detener el servicio es el archivo borrado. `_estado_cerrado` es para
+    # siempre: el proceso está terminando y nadie más lo escribe.
+    _estado_lock = threading.Lock()
+    _estado_cerrado = False
+    # Una detención por vez. El bucle del servicio detiene en cuanto start()
+    # termina, y rearma: si no esperara a la detención que lo hizo terminar,
+    # esa cerraría las conexiones nuevas.
+    _detencion_lock = threading.Lock()
 
     def __new__(cls):
         if cls._instance is None:
@@ -198,9 +207,6 @@ class ServiceController:
         self._conexion_lock = threading.Lock()
 
         self._fase = "iniciando"
-        # Publicar y borrar el estado no se pueden cruzar: lo último que queda
-        # al detener el servicio es el archivo borrado.
-        self._estado_lock = threading.Lock()
         self._ultima_publicacion = None
         self._ultimo_resumen = None
         self._inicio = time.monotonic()
@@ -227,7 +233,7 @@ class ServiceController:
     def _cerrar_por_senal(self):
         try:
             # Detención limpia (sin sys.exit)
-            self._stop_services_only()
+            self._stop_services_only(termina_el_proceso=True)
         finally:
             logger.info("Terminando aplicación...")
             os._exit(0)  # Terminar de forma inmediata y definitiva
@@ -298,7 +304,7 @@ class ServiceController:
         extra = self._datos_agregados()
         extra.update(estado)
         with self._estado_lock:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self._estado_cerrado:
                 return
             write_status(
                 sio_connected=estado["sio_connected"],
@@ -313,8 +319,8 @@ class ServiceController:
         """
         Para quien corre `start()` en un bucle (el servicio de Android):
         publica que los servicios están detenidos y vuelven a arrancar en
-        `segundos`. `motivo` dice por qué terminó la última corrida y `desde`
-        (epoch) cuándo.
+        `segundos` (None si todavía no se sabe). `motivo` dice por qué terminó
+        la última corrida y `desde` (epoch) cuándo.
 
         Mientras no corre `start()` nadie más escribe el archivo, y la
         pantalla, que está en otro proceso, da por muerto a un servicio que
@@ -332,7 +338,7 @@ class ServiceController:
                 "transporte": None,
                 "reconexiones": 0,
                 "ultimo_error": motivo,
-                "proximo_intento_en": round(segundos, 1),
+                "proximo_intento_en": None if segundos is None else round(segundos, 1),
             },
             "mqtt": {
                 "estado": "detenido",
@@ -344,7 +350,10 @@ class ServiceController:
             },
             "red": None,
         })
-        write_status(sio_connected=False, mqtt_connected=False, extra=extra)
+        with cls._estado_lock:
+            if cls._estado_cerrado:
+                return
+            write_status(sio_connected=False, mqtt_connected=False, extra=extra)
 
     @staticmethod
     def _datos_agregados():
@@ -742,7 +751,7 @@ class ServiceController:
         """Cierre ordenado para que arranque la versión nueva."""
         logger.warning("Cerrando el servicio para tomar la versión actualizada.")
         try:
-            self._stop_services_only()
+            self._stop_services_only(termina_el_proceso=True)
         finally:
             os._exit(0)
 
@@ -750,7 +759,7 @@ class ServiceController:
         """Cierre ordenado para que el supervisor (systemd) lo vuelva a levantar."""
         logger.warning("Reiniciando el servicio por pedido remoto.")
         try:
-            self._stop_services_only()
+            self._stop_services_only(termina_el_proceso=True)
         finally:
             os._exit(0)
 
@@ -782,14 +791,18 @@ class ServiceController:
         """Detiene los servicios sin terminar el proceso."""
         return self._stop_services_only()
 
-    def _stop_services_only(self):
+    def _stop_services_only(self, termina_el_proceso=False):
         """
         Detiene los servicios y borra el archivo de estado: no van a volver a
-        arrancar sin que alguien lo pida. No termina el proceso.
+        arrancar sin que alguien lo pida. No termina el proceso; con
+        `termina_el_proceso`, quien llama lo hace a continuación y el estado
+        no se vuelve a escribir.
         """
         self.detener_para_reiniciar()
         # No dejar un estado que diga "conectado" con el servicio ya detenido.
         with self._estado_lock:
+            if termina_el_proceso:
+                ServiceController._estado_cerrado = True
             clear_status()
         return True
 
@@ -803,16 +816,17 @@ class ServiceController:
         este mismo proceso: el proceso sigue a cargo de imprimir, y sin el
         archivo la pantalla lo daría por caído. Ver `publicar_espera`.
         """
-        logger.debug("Deteniendo los servicios...")
-        self._stop_updater()
-        self._stop_heartbeat()
-        # Antes que _stop_event (#224): con él termina el bucle principal, que
-        # es el que publica el estado, y en la CLI el proceso, aunque el
-        # spooler siga esperando al trabajo en vuelo.
-        self._stop_print_spooler()
-        self._stop_event.set()
-        self._cerrar_conexiones()
-        logger.info("Servicios detenidos.")
+        with ServiceController._detencion_lock:
+            logger.debug("Deteniendo los servicios...")
+            self._stop_updater()
+            self._stop_heartbeat()
+            # Antes que _stop_event (#224): con él termina el bucle principal,
+            # que es el que publica el estado, y en la CLI el proceso, aunque
+            # el spooler siga esperando al trabajo en vuelo.
+            self._stop_print_spooler()
+            self._stop_event.set()
+            self._cerrar_conexiones()
+            logger.info("Servicios detenidos.")
 
     def _cerrar_conexiones(self):
         with self._conexion_lock:

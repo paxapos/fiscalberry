@@ -101,6 +101,7 @@ def controlador(monkeypatch):
                    "_stop_updater", "_stop_print_spooler"):
         monkeypatch.setattr(sc.ServiceController, nombre, lambda self: None)
     monkeypatch.setattr(sc.ServiceController, "PASO_SECONDS", 0.01)
+    monkeypatch.setattr(sc.ServiceController, "_estado_cerrado", False)
 
     ctrl = object.__new__(sc.ServiceController)
     ctrl._estado_inicial()

@@ -1002,13 +1002,19 @@ class DurablePrintSpooler:
         registrado como impreso. Quien quiera seguir imprimiendo en este proceso
         tiene que usar este mismo spooler (reanudar()): uno nuevo no sabría que
         ese trabajo ya está en la impresora y lo mandaría otra vez.
+
+        Si ya estaba en pausa, a ese trabajo ya se lo esperó: no se lo espera
+        de nuevo, solo se cierra si mientras tanto terminó.
         """
-        limite = time.monotonic() + timeout
         with self._lock:
             if self._estado in ("deteniendo", "cerrado"):
                 return self._estado == "cerrado"
+            ya_se_espero = self._estado == "pausado"
             self._estado = "deteniendo"
             parar, worker = self._parar, self._worker
+        if ya_se_espero:
+            timeout = 0.0
+        limite = time.monotonic() + timeout
         parar.set()
         self._wake.set()
         if worker.is_alive():
@@ -1023,9 +1029,10 @@ class DurablePrintSpooler:
                 hilo.join(timeout=max(0.0, limite - time.monotonic()))
         sin_terminar = sum(1 for h in en_vuelo + colgados if h.is_alive())
         if worker.is_alive() or sin_terminar:
-            logger.warning("Spooler: lo que se estaba imprimiendo (%d trabajo/s) no terminó en "
-                           "%.0f s; queda en pausa, sin cerrar la base", max(sin_terminar, 1),
-                           timeout)
+            if not ya_se_espero:
+                logger.warning("Spooler: lo que se estaba imprimiendo (%d trabajo/s) no terminó "
+                               "en %.0f s; queda en pausa, sin cerrar la base",
+                               max(sin_terminar, 1), timeout)
             with self._lock:
                 self._estado = "pausado"
             return False

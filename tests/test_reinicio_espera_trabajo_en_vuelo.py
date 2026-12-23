@@ -16,6 +16,7 @@ venció el tope, con un aviso), y los que no arrancaron quedan 'pending'.
 import logging
 import sqlite3
 import threading
+import time
 
 import pytest
 
@@ -109,3 +110,51 @@ def test_un_trabajo_que_llega_durante_la_espera_queda_en_la_cola(servicio):
     servicio.soltar.set()
     hilo.join(timeout=5.0)
     assert _trabajos(servicio.db_path) == [("llego-tarde", "pending"), ("sin-arrancar", "pending")]
+
+
+def test_detener_dos_veces_espera_una_sola_vez_al_trabajo_en_vuelo(servicio, monkeypatch):
+    """En Android un reinicio pedido detiene dos veces: el hilo que lo pide y el
+    bucle del servicio. La segunda es con las conexiones ya cerradas: otra
+    espera entera es tiempo en el que no llega ninguna comanda."""
+    monkeypatch.setattr(CH, "ESPERA_TRABAJO_EN_VUELO", 0.6)
+    servicio.solicitar_reinicio("comando remoto restart")
+
+    antes = time.monotonic()
+    servicio.detener_para_reiniciar()
+
+    assert time.monotonic() - antes < 0.3
+    assert _trabajos(servicio.db_path) == [("en-vuelo", "pending"), ("sin-arrancar", "pending")]
+
+
+def test_al_volver_a_detener_cierra_el_spooler_si_el_trabajo_ya_termino(servicio, monkeypatch):
+    monkeypatch.setattr(CH, "ESPERA_TRABAJO_EN_VUELO", 0.1)
+    servicio.detener_para_reiniciar()
+    spooler = CH._print_spooler
+    assert spooler is not None and not spooler.cerrado
+
+    servicio.soltar.set()
+    limite = time.monotonic() + 3
+    while time.monotonic() < limite and not spooler.cerrado:
+        servicio.detener_para_reiniciar()
+
+    assert spooler.cerrado
+    assert _trabajos(servicio.db_path) == [("sin-arrancar", "pending")]
+
+
+def test_dos_detenciones_a_la_vez_van_una_detras_de_la_otra(servicio):
+    """Si la segunda se adelanta, el bucle rearma los servicios mientras la
+    primera todavía está cerrando conexiones: cerraría las nuevas."""
+    primera = threading.Thread(target=servicio.solicitar_reinicio, args=("restart",),
+                               daemon=True)
+    primera.start()
+    assert not servicio._stop_event.wait(timeout=0.2)
+
+    segunda = threading.Thread(target=servicio.detener_para_reiniciar, daemon=True)
+    segunda.start()
+    segunda.join(timeout=0.3)
+    assert segunda.is_alive() and not servicio._stop_event.is_set()
+
+    servicio.soltar.set()
+    primera.join(timeout=5.0)
+    segunda.join(timeout=5.0)
+    assert not primera.is_alive() and not segunda.is_alive()

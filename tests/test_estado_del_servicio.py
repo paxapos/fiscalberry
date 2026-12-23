@@ -34,6 +34,7 @@ def servicio(monkeypatch, tmp_path):
         monkeypatch.setattr(sc.ServiceController, nombre, lambda self: None)
     monkeypatch.setattr(sc.ServiceController, "PASO_SECONDS", 0.01)
     monkeypatch.setattr(sc.ServiceController, "_proveedores_de_estado", {})
+    monkeypatch.setattr(sc.ServiceController, "_estado_cerrado", False)
 
     ctrl = object.__new__(sc.ServiceController)
     ctrl._estado_inicial()
@@ -358,6 +359,47 @@ def test_la_espera_para_volver_a_arrancar_se_publica_como_un_reintento(servicio)
     assert estado["red"] is None
     assert isinstance(estado["ts"], float) and isinstance(estado["pid"], int)
     assert estado["printer_problems"] == [] and estado["pending_jobs"] == 0
+
+
+def test_una_espera_sin_plazo_conocido_dice_que_reintenta_sin_segundos(servicio):
+    """Mientras los servicios se están deteniendo no se sabe cuánto falta."""
+    from fiscalberry.ui import estado_en_pantalla
+
+    sc.ServiceController.publicar_espera("reinicio de los servicios", None, desde=1.0)
+
+    estado = servicio.leer()
+    assert estado["fase"] == "reintentando"
+    assert estado["sio"]["proximo_intento_en"] is None
+    assert estado_en_pantalla.resumir(estado).detalle == "Reintentando…"
+
+
+def test_con_el_proceso_terminando_nadie_vuelve_a_escribir_el_estado(servicio, monkeypatch):
+    """El bucle del servicio ve terminar a start() antes de que el proceso
+    muera: lo que escribiera ahí quedaba diciendo que el servicio vive."""
+    salidas = []
+    monkeypatch.setattr(sc.os, "_exit", salidas.append)
+    servicio.arrancar()
+    assert esperar_hasta(lambda: servicio.ruta.exists())
+
+    servicio._cerrar_por_senal()
+    sc.ServiceController.publicar_espera("los servicios se detuvieron", 12, desde=1.0)
+    otro = servicio.arrancar()          # y si el bucle llegara a rearmarlos, tampoco
+    assert esperar_hasta(lambda: servicio.sio.intentos >= 2)
+
+    assert salidas == [0]
+    assert not servicio.ruta.exists()
+    assert otro.is_alive()
+
+
+def test_despues_de_detener_sin_terminar_el_proceso_se_vuelve_a_publicar(servicio):
+    servicio.arrancar()
+    assert esperar_hasta(lambda: servicio.ruta.exists())
+    servicio.stop_for_gui()
+    assert not servicio.ruta.exists()
+
+    servicio.arrancar()
+
+    assert esperar_hasta(lambda: servicio.ruta.exists())
 
 
 def test_la_espera_publicada_lleva_lo_que_se_agrego_al_estado(servicio):
