@@ -1,0 +1,27 @@
+name: Diagnóstico temporal del registro
+on:
+  push:
+    paths:
+      - ".github/workflows/diagnostico-registro.yml"
+permissions:
+  contents: read
+  actions: read
+jobs:
+  registro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: emulador-api-30
+          path: r
+          run-id: "51489341648"
+          github-token: ${{ github.token }}
+      - run: |
+          ls -R r | head -60
+          f=$(find r -name 'logcat-abierta.txt')
+          echo "== qué se cayó"
+          grep -nE "Fatal signal|FATAL|WATCHDOG|Watchdog|died|exited due|backtrace|pid: |Abort message|signal [0-9]+ \(|surfaceflinger|init *:|#0[0-9] pc|not responding|Rebooting|System zygote|SystemServer *: *Entered" "$f" | cut -c1-260 | head -220
+          echo "== las 150 líneas antes de que arranque el Android nuevo"
+          n=$(grep -nE "START com.android.internal.os.ZygoteInit" "$f" | head -1 | cut -d: -f1); echo "línea $n"
+          [ -n "$n" ] && sed -n "$((n>150 ? n-150 : 1)),${n}p" "$f" | cut -c1-240
