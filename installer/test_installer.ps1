@@ -6,7 +6,7 @@
 #   1. Instalación limpia en silencio: deja el programa, el desinstalador y el
 #      arranque con la sesión (--minimized).
 #   2. El binario INSTALADO pasa el selftest.
-#   3. El asistente de impresoras puede leer esta PC (--discovery-report):
+#   3. La búsqueda de impresoras puede leer esta PC (--discovery-report):
 #      las APIs de Windows que llama por ctypes no revientan. Un struct mal
 #      declarado solo se ve en un Windows de verdad.
 #   4. Actualización silenciosa con Fiscalberry abierto: el setup espera a que
@@ -115,7 +115,7 @@ if (-not $contenido.Contains($esperado)) {
 }
 
 # ---------------------------------------------------------------------------
-Paso "3. Lo que ve el asistente de impresoras"
+Paso "3. Lo que ve la búsqueda de impresoras"
 $informe = Join-Path $tmp "fiscalberry-discovery.json"
 # Sin -Wait: si una API de Windows se colgara, la prueba tiene que fallar, no
 # quedarse esperando hasta que GitHub corte el job.
@@ -131,7 +131,7 @@ $texto = Get-Content $informe -Raw -Encoding UTF8
 Write-Host $texto
 $datos = $texto | ConvertFrom-Json
 if ($codigo -ne 0 -or @($datos.fallas).Count -gt 0) {
-    throw "El informe del asistente tuvo fallas (código $codigo): $($datos.fallas -join ', ')"
+    throw "El informe de la búsqueda tuvo fallas (código $codigo): $($datos.fallas -join ', ')"
 }
 # El runner tiene red: si no aparece ningún adaptador, GetAdaptersAddresses se
 # está leyendo mal.

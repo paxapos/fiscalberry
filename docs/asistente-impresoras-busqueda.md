@@ -1,5 +1,11 @@
 # Asistente de impresoras
 
+> **Las impresoras se configuran en Paxapós, en Impresoras → Buscar impresoras**
+> (ver [el diseño](superpowers/specs/2026-12-24-impresoras-desde-paxapos-design.md)).
+> La búsqueda y la prueba que se explican acá son las mismas que usa esa
+> pantalla. La ventana del asistente queda apagada en todas las plataformas: se
+> prende con `FISCALBERRY_PRINTER_WIZARD=1`, para soporte sin internet.
+
 Cómo encuentra Fiscalberry las impresoras de red (#175), USB (#183,
 escenario 2) y USB que aparecen como COM (#183, escenario 3), y cómo es la
 pantalla del asistente (#184) y cuándo aparece (#173). Las colas de Windows
@@ -233,8 +239,16 @@ Código: `common/printer_search.py` y `common/printer_wizard.py` (sin Kivy),
 
 Código: `common/onboarding.py` y `ui/fiscalberry_app.py`.
 
-- Solo Windows de escritorio. Linux y Android no cambian
-  (`FISCALBERRY_PRINTER_WIZARD=1` lo fuerza para desarrollar).
+- Solo con `FISCALBERRY_PRINTER_WIZARD=1`, en Windows o Linux. En Android,
+  nunca.
+- Sin la variable no hay botón, ni ítem en la bandeja, ni pantalla del
+  asistente. Recién vinculado se va a la pantalla principal, también si quedó la
+  marca "pendiente" de una versión anterior. Ahí dice "Las impresoras se
+  configuran en Paxapós, en Impresoras.", si hay lugar: en una pantalla muy baja
+  o con un problema de impresión a la vista no se muestra.
+
+Con la variable:
+
 - Al vincular el comercio se deja una marca "pendiente"
   (`onboarding.json`, aparte del `config.ini`) y, si no hay ninguna impresora
   válida configurada, se abre el asistente. El servicio (MQTT incluido) se

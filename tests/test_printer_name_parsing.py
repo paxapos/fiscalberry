@@ -14,6 +14,8 @@ config, y la MAC tiene ":". Como el chequeo de "IP:puerto" iba ANTES que el de
 configurarse, que son justo las únicas cuyo parámetro obligatorio contiene ":".
 """
 
+import json
+
 import pytest
 
 from fiscalberry.common.Configberry import Configberry
@@ -59,3 +61,42 @@ def test_solo_ip_sin_puerto(config):
 
     assert resultado["driver"] == "Network"
     assert resultado["host"] == "192.168.0.25"
+
+
+# -- Conexión en JSON ---------------------------------------------------------
+
+@pytest.mark.parametrize("nombre", ["Caja & Barra", "Tickets=80mm", "\\\\caja\\Cocina: 1"])
+def test_conexion_en_json_con_signos_que_el_otro_formato_no_admite(config, nombre):
+    resultado = config.get_config_for_printer(
+        json.dumps({"driver": "Win32Raw", "printer_name": nombre}))
+
+    assert resultado == {"driver": "Win32Raw", "printer_name": nombre}
+
+
+def test_los_valores_del_json_quedan_como_texto(config):
+    """Igual que en los otros formatos: build_driver convierte lo que necesita."""
+    resultado = config.get_config_for_printer(
+        '{"driver": "Network", "host": "192.168.1.50", "port": 9100}')
+
+    assert resultado == {"driver": "Network", "host": "192.168.1.50", "port": "9100"}
+
+
+@pytest.mark.parametrize("nombre", ['{"driver": "Network"', "{cocina}", "{}",
+                                    '{"host": "192.168.1.50"}'])
+def test_un_json_que_no_es_una_conexion_es_una_impresora_inexistente(config, nombre):
+    """Sin `driver` se imprimiría en la impresora Dummy: el ticket se perdería."""
+    with pytest.raises(KeyError):
+        config.get_config_for_printer("no-existe")
+    with pytest.raises(KeyError):
+        config.get_config_for_printer(nombre)
+
+
+def test_el_carril_de_una_conexion_en_json_es_el_del_aparato(config, monkeypatch):
+    """La misma impresora en los dos formatos no puede imprimir dos tickets a la vez."""
+    from fiscalberry.common import ComandosHandler as ch
+    monkeypatch.setattr(ch, "configberry", config)
+
+    en_json = '{"driver": "Network", "host": "192.168.1.50", "port": "9100"}'
+    assert ch._carril_de_impresora(en_json) == ch._carril_de_impresora("192.168.1.50:9100")
+    assert ch._carril_de_impresora(en_json) == ("network", "192.168.1.50", "9100")
+    assert ch._carril_de_impresora("{roto") == "{roto"

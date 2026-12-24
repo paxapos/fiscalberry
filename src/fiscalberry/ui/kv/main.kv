@@ -471,8 +471,22 @@
                 valign: 'middle'
                 text_size: self.size
 
-        # Espaciador inferior flexible
-        Widget:
+        # Espaciador inferior flexible. El texto usa ese lugar libre, así no
+        # empuja nada: si no entra (pantalla muy baja o con un problema de
+        # impresión a la vista) no se muestra.
+        AnchorLayout:
+            anchor_y: 'bottom'
+            opacity: 1 if self.height >= donde_se_configuran.height else 0
+
+            Label:
+                id: donde_se_configuran
+                text: "" if app.printer_wizard_available else "Las impresoras se configuran en Paxapós, en Impresoras."
+                font_size: '14sp'
+                color: 0.25, 0.25, 0.32, 1
+                size_hint_y: None
+                height: self.texture_size[1]
+                halign: 'center'
+                text_size: self.width, None
 
         # Datos del comercio (línea compacta)
         Label:
@@ -544,7 +558,8 @@
                 size_hint_x: None
                 width: dp(14) if app.printer_wizard_available else 0
 
-            # Asistente de impresoras (#173): solo donde existe (Windows).
+            # Asistente de impresoras (#173): solo si se lo pidió para soporte.
+            # Las impresoras se configuran en Paxapós.
             Button:
                 text: "Impresoras"
                 font_size: '15sp'

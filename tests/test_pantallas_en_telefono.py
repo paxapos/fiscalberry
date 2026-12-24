@@ -268,6 +268,56 @@ def test_en_la_principal_se_lee_que_canal_esta_conectado(pantalla_principal,  # 
     assert _encimados(pantalla) == []
 
 
+DONDE_SE_CONFIGURAN = "Las impresoras se configuran en Paxapós, en Impresoras."
+ESCRITORIO = (800, 600)                         # la ventana recién instalada
+
+
+def _textos_a_la_vista(pantalla):
+    from kivy.uix.label import Label
+    return [w.text for w in _con_contenido(pantalla) if isinstance(w, Label)]
+
+
+@pytest.mark.parametrize("ancho, alto", [(360, 640), (412, 915), ESCRITORIO] + TABLETS)
+def test_la_principal_dice_donde_se_configuran_las_impresoras(pantalla_principal,  # noqa: F811
+                                                              ancho, alto):
+    app, pantalla = pantalla_principal
+    app.service_toggle_available = ancho >= 600
+    _acomodar(pantalla, ancho, alto)
+
+    assert DONDE_SE_CONFIGURAN in _textos_a_la_vista(pantalla)
+    _revisar(pantalla)
+
+
+@pytest.mark.parametrize("ancho, alto", [(320, 480), (360, 640), ESCRITORIO])
+@pytest.mark.parametrize("con_problema", [False, True])
+def test_ese_texto_no_tapa_ni_empuja_nada(pantalla_principal,  # noqa: F811
+                                          ancho, alto, con_problema):
+    """Si no hay lugar no se muestra: un problema de impresión importa más."""
+    from kivy.uix.label import Label
+
+    app, pantalla = pantalla_principal
+    if con_problema:
+        app.printer_problem_title = "Hay tickets sin imprimir"
+        app.printer_problem_message = ("La impresora Cocina no responde. Fijate que esté "
+                                       "prendida y con papel.")
+        app.printer_problem_hint = "Se vuelve a intentar solo."
+        app.queued_jobs = 3
+    texto = next(w for w in pantalla.walk()
+                 if isinstance(w, Label) and w.text == DONDE_SE_CONFIGURAN)
+
+    def lugares():
+        _acomodar(pantalla, ancho, alto)
+        return [_caja(w) for w in pantalla.walk() if isinstance(w, Label) and w is not texto]
+
+    con_el_texto = lugares()
+    assert _encimados(pantalla) == []
+    hay_lugar = alto > 480 and not con_problema
+    assert _se_ve(texto, pantalla) == hay_lugar
+
+    texto.text = ""
+    assert lugares() == con_el_texto
+
+
 # ---------------------------------------------------------------------------
 # Logs
 # ---------------------------------------------------------------------------

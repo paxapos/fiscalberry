@@ -99,7 +99,7 @@ prueba el instalador de punta a punta en un runner de Windows:
 
 1. instalación silenciosa (ejecutable, `unins000.exe` y arranque con Windows);
 2. `--selftest` del binario instalado y `--discovery-report`: las APIs de
-   Windows que usa el asistente de impresoras no revientan;
+   Windows que usa la búsqueda de impresoras no revientan;
 3. actualización silenciosa con la app "abierta" (el script crea el mutex): el
    setup tiene que esperar, instalar, conservar `unins000.exe` y relanzar con
    `--minimized`, sin dejar dos procesos;

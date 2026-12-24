@@ -4,7 +4,7 @@ import os
 import signal
 import socketio
 from fiscalberry.common.fiscalberry_sio import FiscalberrySio
-from fiscalberry.common.discover import send_discover_in_thread
+from fiscalberry.common.discover import send_discover_hasta_registrar, send_discover_in_thread
 from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.service_status import write_status, clear_status, atender_pedido
 import time
@@ -59,8 +59,8 @@ class ServiceController:
         if cls._instance:
             # NO se limpia _stop_event acá a propósito: si quedara algún hilo
             # vivo de la vuelta anterior, des-señalizar el stop hace que siga
-            # corriendo. start() lo limpia igual antes de arrancar, ya con los
-            # hilos viejos joineados.
+            # corriendo. start() estrena uno igual, ya con los hilos viejos
+            # joineados.
             # Marcar como no inicializado para forzar re-init completo
             if hasattr(cls._instance, 'initialized'):
                 cls._instance.initialized = False
@@ -246,6 +246,35 @@ class ServiceController:
                 "El discover sigue en curso tras %ss; se conecta SocketIO igual.",
                 self.DISCOVER_WAIT_TIMEOUT)
 
+    # Si falla el discover del arranque: primer reintento y tope de la espera.
+    DISCOVER_REINTENTO_SECONDS = 60
+    DISCOVER_REINTENTO_MAX_SECONDS = 600
+
+    def _seguir_con_el_discover(self, stop_event):
+        """
+        El discover del arranque falló: se sigue intentando en otro hilo.
+
+        Con la PC ya vinculada nadie más lo manda, y Paxapós se quedaría con la
+        versión y los comandos de antes hasta el próximo reinicio. Sin vincular
+        no hace falta: la pantalla de vinculación manda el suyo.
+        """
+        try:
+            if not self.configberry.is_comercio_adoptado():
+                return
+        except Exception as e:
+            logger.debug(f"No se sabe si la PC está vinculada: {e}")
+        logger.warning(f"Falló el discover del arranque: se reintenta en {self.DISCOVER_REINTENTO_SECONDS} s")
+        threading.Thread(target=self._reintentar_discover, args=(stop_event,),
+                         name="discover-reintento", daemon=True).start()
+
+    def _reintentar_discover(self, stop_event):
+        # Primero se espera: ahora está conectando SocketIO, y el discover no
+        # puede salir a la vez (ver start()).
+        if not stop_event.wait(self.DISCOVER_REINTENTO_SECONDS):
+            send_discover_hasta_registrar(stop_event,
+                                          espera_inicial=self.DISCOVER_REINTENTO_SECONDS * 2,
+                                          espera_max=self.DISCOVER_REINTENTO_MAX_SECONDS)
+
     def start(self):
         """Inicia y mantiene vivo el proceso de conexión SIO."""
         logger.debug("Iniciando Fiscalberry SIO Service Loop")
@@ -260,7 +289,9 @@ class ServiceController:
                 "detene el otro proceso antes de iniciar este."
             )
 
-        self._stop_event.clear()
+        # Uno nuevo y no clear(): un discover colgado de antes de detener tiene
+        # que seguir viendo el suyo activado.
+        stop_event = self._stop_event = threading.Event()
         self.initial_retries = 0
         self._zombie_reconnects = 0
 
@@ -269,7 +300,8 @@ class ServiceController:
             return
 
         # Enviar el discover al servidor
-        self.discover_thread = send_discover_in_thread()
+        self.discover_thread = send_discover_in_thread(
+            al_fallar=lambda: self._seguir_con_el_discover(stop_event))
         self.discover_thread.start()
 
         self._start_updater()

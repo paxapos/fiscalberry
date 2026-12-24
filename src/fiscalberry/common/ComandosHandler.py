@@ -6,6 +6,7 @@ import socket
 import threading
 import time
 import queue
+from fiscalberry.common import impresoras_remotas
 from fiscalberry.common.FiscalberryComandos import FiscalberryComandos
 from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.print_spooler import PermanentJobError, compute_job_id
@@ -807,12 +808,19 @@ def _carril_de_impresora(printer_name):
         destino = (opciones.get("host", ""), opciones.get("port") or "9100")
     elif driver in ("usb", "usbprint"):
         driver = "usb"
-        destino = (opciones.get("idvendor", ""), opciones.get("idproduct", ""))
+        try:  # como los lee el driver: 04b8 y 0x04B8 son el mismo
+            destino = tuple(f"{int(opciones.get(clave, ''), 16):04x}"
+                            for clave in ("idvendor", "idproduct"))
+        except ValueError:
+            return printer_name
     elif driver == "bluetooth":
         destino = (opciones.get("mac_address") or opciones.get("macaddress", ""),)
-    elif driver in ("serial", "file", "lp"):
+    elif driver in ("serial", "file"):
         destino = (opciones.get("devfile") or opciones.get("printer_name", ""),)
-    elif driver in ("win32raw", "cups"):
+    elif driver in ("lp", "cups"):
+        driver = "cups"
+        destino = (opciones.get("printer_name", ""),)
+    elif driver == "win32raw":
         destino = (opciones.get("printer_name", ""),)
     elif driver == "fiscalberry":
         destino = (opciones.get("host", ""), opciones.get("printername", ""))
@@ -1246,6 +1254,11 @@ class ComandosHandler:
                 rta["rta"] = self._descartarPendientes(jsonTicket)
                 if "err" in rta["rta"]:
                     rta["err"] = rta["rta"]["err"]
+
+            # Impresoras desde Paxapós: el trabajo corre en otro hilo y la
+            # respuesta va por HTTP; acá solo se toma el pedido.
+            elif any(c in jsonTicket for c in impresoras_remotas.COMANDOS):
+                rta = impresoras_remotas.atender(jsonTicket)
             else:
                 raise TraductorException("No se pasó un comando válido")
 

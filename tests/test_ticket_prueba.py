@@ -27,6 +27,7 @@ from escpos import printer
 from fiscalberry.common import printer_setup as ps
 from fiscalberry.common import ticket_prueba as tp
 from fiscalberry.common.printer_setup import PrinterCandidate, PrinterSetupService
+from soporte_comandos import Impresora
 
 AHORA = datetime(2026, 10, 3, 14, 5)
 DLE_EOT_1, DLE_EOT_2, DLE_EOT_4 = b"\x10\x04\x01", b"\x10\x04\x02", b"\x10\x04\x04"
@@ -568,3 +569,67 @@ def test_ruido_en_el_estado_no_es_fuera_de_linea():
 
     assert resultado.estado_antes.responde is False
     assert resultado.exito_tecnico
+
+
+# --------------------------------------------------------------------------
+# Ticket armado por Paxapós (RAW)
+# --------------------------------------------------------------------------
+
+RAW = b"\x1b@PRUEBA K7QX\n\x1dV\x00"
+
+
+def test_con_raw_sale_eso_y_nada_mas():
+    driver = DriverConEstado(OK)
+    resultado = _probar(_red(), driver, raw=RAW)
+
+    assert resultado.exito_tecnico
+    assert driver.output == RAW
+
+
+def test_con_raw_tambien_se_mira_el_estado_antes():
+    driver = DriverConEstado({**OK, DLE_EOT_4: b"\x72"})
+    resultado = _probar(_red(), driver, raw=RAW)
+
+    assert resultado.problema == tp.SIN_PAPEL
+    assert not driver.impreso
+
+
+def test_con_raw_un_corte_a_mitad_del_ticket_no_es_exito():
+    """sendall() vuelve antes de que la impresora lea: el corte se ve después."""
+    impresora = Impresora(contesta=False, corta_a_los=200)
+    try:
+        candidato = PrinterCandidate.network("127.0.0.1", impresora.puerto)
+        resultado = tp.probar(candidato, "", raw=b"PRUEBA\n" * 500, espera_estado=0.2)
+    finally:
+        impresora.cerrar()
+
+    assert not resultado.exito_tecnico
+    assert resultado.problema == tp.ERROR
+
+
+class DriverQueMandaAlCerrar(DriverConEstado):
+    """Como el de CUPS: el trabajo recién se encola en el close()."""
+
+    def close(self):
+        if not self.cerrado:
+            super().close()
+            raise OSError("printer not accepting jobs")
+
+
+def test_con_raw_si_no_se_encola_al_cerrar_no_es_exito():
+    candidato = PrinterCandidate(display_name="Cocina", connection="cups", stable_id="cups:cocina",
+                                 driver_config={"driver": "Cups", "printer_name": "Cocina"})
+    resultado = _probar(candidato, DriverQueMandaAlCerrar(), raw=RAW)
+
+    assert not resultado.exito_tecnico
+    assert "not accepting" in resultado.detalle
+
+
+def test_con_raw_en_una_cola_de_windows_el_trabajo_se_sigue_igual():
+    w32 = Win32PrintFalso([tp.JOB_STATUS_PAPEROUT])
+    driver = DriverWin32Falso()
+    resultado = _probar(PrinterCandidate.windows_queue("EPSON"), driver, raw=RAW, win32print=w32)
+
+    assert driver.output == RAW
+    assert resultado.problema == tp.SIN_PAPEL
+    assert resultado.trabajo_borrado

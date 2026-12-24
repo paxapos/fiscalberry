@@ -37,6 +37,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 
 try:
     from fiscalberry.common.fiscalberry_logger import getLogger
@@ -143,6 +144,11 @@ class DurablePrintSpooler:
         # carril -> hilo que está imprimiendo en él (None: reservado, el hilo
         # todavía no arrancó). Se lee y se escribe con self._lock tomado.
         self._en_vuelo = {}
+        # carril -> hasta cuándo lo tiene quien lo pidió con ocupar().
+        self._ocupados = {}
+        # carril -> cuándo terminó de mandarle el último trabajo.
+        self._ultimo_impreso = {}
+        self._libre = threading.Condition(self._lock)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         try:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -368,12 +374,54 @@ class DurablePrintSpooler:
                              "se usa el nombre", printer_name, e)
         return printer_name
 
+    def _ocupado(self, carril):
+        return self._ocupados.get(carril, 0) > time.monotonic()
+
+    @contextmanager
+    def ocupar(self, printer_name, espera, tope):
+        """Usa una impresora por fuera de la cola, sin cruzarse con sus trabajos.
+
+        Da True cuando la impresora queda libre: hasta soltarla sus trabajos
+        esperan en la cola, y después salen en orden. Si en `espera` segundos no
+        terminó el que se está imprimiendo da False, y no hay que usarla.
+
+        tope: a los tantos segundos de pedirla la cola la vuelve a usar aunque
+        no se haya soltado, porque quien la pidió se puede colgar en ella.
+        """
+        carril = self._carril(printer_name)
+        vence = time.monotonic() + tope
+        try:
+            with self._libre:
+                libre = not self._ocupado(carril)
+                if libre:
+                    # Antes de esperar: el próximo turno es este, no el de otro
+                    # trabajo que ya estaba en la cola.
+                    self._ocupados[carril] = vence
+                    libre = self._libre.wait_for(lambda: carril not in self._en_vuelo, espera)
+            yield libre
+        finally:
+            with self._lock:
+                # Si se pasó del tope, puede ser de otro.
+                if self._ocupados.get(carril) == vence:
+                    del self._ocupados[carril]
+            self._wake.set()
+
+    def desde_el_ultimo_impreso(self, printer_name):
+        """Segundos desde que se le terminó de mandar un trabajo a esa impresora.
+
+        Se da por impreso cuando sale de la PC: una impresora lenta lo puede
+        estar leyendo todavía.
+        """
+        with self._lock:
+            cuando = self._ultimo_impreso.get(self._carril(printer_name))
+        return float("inf") if cuando is None else time.monotonic() - cuando
+
     def _claim_next(self):
         """Toma el trabajo listo más viejo de un carril LIBRE y ocupa ese carril.
 
         Devuelve (job_id, payload, attempts, printer_name, carril), o None si no
         hay nada para imprimir ahora: la cola está vacía, todo lo pendiente espera
-        su backoff, o las impresoras con trabajos listos ya están imprimiendo.
+        su backoff, o las impresoras con trabajos listos están ocupadas.
         """
         now = time.time()
         with self._lock:
@@ -386,7 +434,7 @@ class DurablePrintSpooler:
                 "GROUP BY printer_name ORDER BY MIN(created_at)", (now,)).fetchall()
             for (printer_name,) in impresoras:
                 carril = self._carril(printer_name)
-                if carril in self._en_vuelo:
+                if carril in self._en_vuelo or self._ocupado(carril):
                     continue
                 row = self._conn.execute(
                     "SELECT job_id, payload, attempts, printer_name FROM jobs "
@@ -445,6 +493,7 @@ class DurablePrintSpooler:
         finally:
             with self._lock:
                 self._en_vuelo.pop(carril, None)
+                self._libre.notify_all()
             self._wake.set()
 
     def _imprimir_trabajo(self, job_id, payload, attempts, printer_name):
@@ -472,6 +521,7 @@ class DurablePrintSpooler:
                     self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 except Exception:
                     pass
+                self._ultimo_impreso[self._carril(printer_name)] = time.monotonic()
             logger.info("Spooler: job %s impreso OK", job_id)
             try:  # el trabajo ya salió: esto no puede reintentarlo
                 self._advance_failed(printer_name)

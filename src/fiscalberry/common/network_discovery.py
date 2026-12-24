@@ -9,7 +9,8 @@ rango (solo se detecta).
 1. Adaptadores (`list_adapters`): en Windows, `GetAdaptersAddresses` con IPv4,
    máscara real, gateways y métrica. Se descartan loopback, VPN, Hyper-V,
    VirtualBox, VMware, WSL y demás adaptadores virtuales: barrer la red de una
-   VPN mandaría miles de conexiones a la empresa de alguien.
+   VPN mandaría miles de conexiones a la empresa de alguien. En Android solo
+   se usan Wi-Fi y cable, nunca los datos móviles.
 2. Barrido (`tcp_sweep`): TCP 9100 a cada dirección del rango, con sockets no
    bloqueantes en paralelo y timeout corto. Un /24 tarda lo que el timeout
    (1,5 s), no 254 veces eso. Se puede cancelar en cualquier momento.
@@ -53,6 +54,7 @@ from fiscalberry.common.printer_setup import (
     probe_tcp,
     validar_direccion,
 )
+from fiscalberry.common.updater.install_kind import is_android
 
 logger = getLogger("NetworkDiscovery")
 
@@ -107,6 +109,9 @@ _VIRTUAL_WORDS = _HYPERV_HOST_WORDS + (
 _LINUX_VIRTUAL_PREFIXES = ("docker", "br-", "veth", "virbr", "vmnet", "vboxnet",
                            "lxc", "lxd", "cni", "flannel", "podman", "ifb", "dummy")
 _LINUX_VPN_PREFIXES = ("tun", "tap", "wg", "tailscale", "zt", "ppp", "ipsec")
+# En Android, solo Wi-Fi y cable. Todo lo demás es la red de datos móviles
+# (rmnet_data0, ccmni0, pdp_ip0..., según la marca) o interna del equipo.
+_ANDROID_LAN_PREFIXES = ("wlan", "swlan", "eth", "ap")
 
 
 def classify_adapter(name, description="", if_type=IF_TYPE_ETHERNET, has_gateway=False):
@@ -130,6 +135,8 @@ def classify_adapter(name, description="", if_type=IF_TYPE_ETHERNET, has_gateway
     if if_type == IF_TYPE_PROP_VIRTUAL or any(p in texto for p in _VIRTUAL_WORDS):
         return ADAPTER_VIRTUAL
     if name.lower().startswith(_LINUX_VIRTUAL_PREFIXES):
+        return ADAPTER_VIRTUAL
+    if is_android() and not name.lower().startswith(_ANDROID_LAN_PREFIXES):
         return ADAPTER_VIRTUAL
     return ADAPTER_PHYSICAL
 
@@ -347,8 +354,9 @@ def windows_adapters(iphlpapi=None):
     raise OSError(_ERROR_BUFFER_OVERFLOW, "GetAdaptersAddresses: la lista no entra en memoria")
 
 
-# ---- Linux (desarrollo): ioctl + /proc ------------------------------------------
+# ---- Linux y Android: ioctl + /proc ---------------------------------------------
 
+_SIOCGIFCONF = 0x8912
 _SIOCGIFFLAGS = 0x8913
 _SIOCGIFADDR = 0x8915
 _SIOCGIFNETMASK = 0x891B
@@ -371,8 +379,25 @@ def _linux_gateways(route_text):
     return gateways
 
 
+def _nombres_de_interfaces(sock, sys_net):
+    """Las interfaces, ordenadas. Android no deja listar /sys: ahí, las que tienen IPv4."""
+    import fcntl
+
+    try:
+        return sorted(os.listdir(sys_net))
+    except OSError:
+        # struct ifreq: 16 bytes de nombre y una unión; en total, 40 bytes en
+        # 64 bits y 32 en 32 bits.
+        tamano = 40 if struct.calcsize("P") == 8 else 32
+        lista = ctypes.create_string_buffer(tamano * 128)
+        ifconf = struct.pack("iP", len(lista), ctypes.addressof(lista))
+        usado = struct.unpack("iP", fcntl.ioctl(sock, _SIOCGIFCONF, ifconf))[0]
+        return sorted({lista.raw[i:i + 16].split(b"\0")[0].decode()
+                       for i in range(0, usado, tamano)})
+
+
 def linux_adapters(sys_net="/sys/class/net", route_file="/proc/net/route"):
-    """Adaptadores en Linux. Solo para desarrollar el asistente fuera de Windows."""
+    """Adaptadores en Linux y Android (donde la MAC y el router pueden faltar)."""
     import fcntl
 
     try:
@@ -384,7 +409,7 @@ def linux_adapters(sys_net="/sys/class/net", route_file="/proc/net/route"):
     adaptadores = []
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        for nombre in sorted(os.listdir(sys_net)):
+        for nombre in _nombres_de_interfaces(sock, sys_net):
             ifreq = struct.pack("256s", nombre.encode()[:15])
             try:
                 flags = struct.unpack("H", fcntl.ioctl(sock, _SIOCGIFFLAGS, ifreq)[16:18])[0]
@@ -416,7 +441,7 @@ def list_adapters(platform=None, windows=windows_adapters, linux=linux_adapters)
     platform = sys.platform if platform is None else platform
     if platform == "win32":
         return windows()
-    if platform.startswith("linux"):
+    if platform.startswith(("linux", "android")):   # "android" desde Python 3.13
         return linux()
     return []
 
@@ -812,7 +837,7 @@ def read_arp_table(platform=None):
     try:
         if platform == "win32":
             return windows_arp_table()
-        if platform.startswith("linux"):
+        if platform.startswith(("linux", "android")):
             return linux_arp_table()
     except Exception as e:
         logger.debug(f"No se pudo leer la tabla ARP: {e}")

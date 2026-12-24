@@ -58,6 +58,8 @@ def test_discover_payload_includes_version(monkeypatch):
     assert sent["body"]["uuid"] == "test-uuid-1234"
     # La version viaja top-level junto al uuid (no dentro de raw_data).
     assert sent["body"]["version"] == VERSION
+    # Los comandos con respuesta que entiende: Paxapos no manda otros.
+    assert sent["body"]["comandos"] == ["buscarImpresoras", "probarImpresora"]
     raw = json.loads(sent["body"]["raw_data"])
     assert raw["installed_printers"] == ["POS-80"]
 

@@ -213,6 +213,100 @@ def test_stop_no_se_cuelga_si_una_impresora_no_vuelve(db_path):
 
 
 # ---------------------------------------------------------------------------
+# Usar una impresora por fuera de la cola: ocupar()
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def cocina(db_path):
+    """Un spooler con el control de cuándo termina la primera comanda, "c-0"."""
+    class Cocina:
+        def __init__(self):
+            self.impresos = []
+            self.saliendo, self.soltar = threading.Event(), threading.Event()
+            self.sp = DurablePrintSpooler(self.imprimir, db_path=db_path, idle_wait=0.05)
+
+        def imprimir(self, ticket):
+            if ticket["jobId"] == "c-0":
+                self.saliendo.set()
+                self.soltar.wait(timeout=10.0)
+            self.impresos.append(ticket["jobId"])
+
+        def comanda(self, jid, impresora="cocina"):
+            self.sp.enqueue(jid, {"jobId": jid, "printerName": impresora}, impresora)
+            time.sleep(0.002)  # created_at distinto: el orden es por llegada
+
+    c = Cocina()
+    yield c
+    c.soltar.set()
+    c.sp.stop()
+
+
+def test_ocupar_espera_a_la_que_esta_saliendo_y_respeta_el_orden(cocina):
+    cocina.sp._idle_wait = 5.0      # la de siempre: si ocupar() no avisa al soltar, se nota
+    cocina.comanda("c-0")
+    assert cocina.saliendo.wait(timeout=2.0)
+    for jid in ("c-1", "c-2", "c-3"):
+        cocina.comanda(jid)
+    threading.Timer(0.2, cocina.soltar.set).start()
+
+    inicio = time.monotonic()
+    with cocina.sp.ocupar("cocina", espera=5.0, tope=10.0) as libre:
+        assert libre is True
+        assert time.monotonic() - inicio < 2.0       # entra apenas termina
+        # Terminó la que estaba saliendo, y es el turno de quien lo pidió.
+        assert cocina.impresos == ["c-0"]
+        cocina.comanda("barra-1", "barra")
+        assert _wait_until(lambda: "barra-1" in cocina.impresos, timeout=2.0)
+        time.sleep(0.2)
+        assert cocina.impresos == ["c-0", "barra-1"]
+
+    assert _wait_until(lambda: len(cocina.impresos) == 5, timeout=2.0)
+    assert cocina.impresos == ["c-0", "barra-1", "c-1", "c-2", "c-3"]
+
+
+def test_si_no_se_libera_a_tiempo_no_queda_ocupada(cocina):
+    cocina.comanda("c-0")
+    assert cocina.saliendo.wait(timeout=2.0)
+
+    inicio = time.monotonic()
+    with cocina.sp.ocupar("cocina", espera=0.2, tope=10.0) as libre:
+        assert libre is False
+    assert 0.2 <= time.monotonic() - inicio < 2.0
+
+    cocina.comanda("c-1")
+    cocina.soltar.set()
+    assert _wait_until(lambda: cocina.impresos == ["c-0", "c-1"], timeout=2.0)
+
+
+def test_un_error_no_deja_ocupada_la_impresora(cocina):
+    with pytest.raises(OSError):
+        with cocina.sp.ocupar("cocina", espera=1.0, tope=10.0):
+            raise OSError("se cortó")
+    cocina.comanda("c-1")
+    assert _wait_until(lambda: cocina.impresos == ["c-1"], timeout=2.0)
+
+
+def test_quien_la_ocupa_y_se_cuelga_no_frena_las_comandas_sin_fin(cocina):
+    colgada = cocina.sp.ocupar("cocina", espera=1.0, tope=0.3)
+    assert colgada.__enter__() is True
+    cocina.comanda("c-1")
+    time.sleep(0.1)
+    assert cocina.impresos == []
+    assert _wait_until(lambda: cocina.impresos == ["c-1"], timeout=2.0)
+
+    # Volvió tarde: no puede soltar la impresora que ahora ocupa otro.
+    with cocina.sp.ocupar("cocina", espera=1.0, tope=10.0) as libre:
+        assert libre is True
+        colgada.__exit__(None, None, None)
+        with cocina.sp.ocupar("cocina", espera=0.0, tope=10.0) as libre_para_otro:
+            assert libre_para_otro is False
+        cocina.comanda("c-2")
+        time.sleep(0.2)
+        assert cocina.impresos == ["c-1"]
+    assert _wait_until(lambda: cocina.impresos == ["c-1", "c-2"], timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
 # Carril = aparato físico (ComandosHandler._carril_de_impresora)
 # ---------------------------------------------------------------------------
 
@@ -260,6 +354,12 @@ def test_misma_ip_y_otro_puerto_son_carriles_distintos(impresoras):
      {"driver": "Win32Raw", "printer_name": "epson tm-t20"}),
     ({"driver": "Serial", "devfile": "/dev/ttyUSB0"},
      {"driver": "Serial", "devfile": "/dev/ttyUSB0", "baudrate": "9600"}),
+    # La misma cola de Linux, con los dos drivers que la usan.
+    ({"driver": "LP", "printer_name": "Cocina"},
+     {"driver": "Cups", "printer_name": "cocina"}),
+    # El driver lee los dos números en hexadecimal, con 0x o sin él.
+    ({"driver": "UsbPrint", "idVendor": "04B8", "idProduct": "e15"},
+     {"driver": "UsbPrint", "idVendor": "0x04b8", "idProduct": "0x0e15"}),
 ])
 def test_el_mismo_aparato_con_otro_nombre_comparte_carril(impresoras, una, otra):
     from fiscalberry.common.ComandosHandler import _carril_de_impresora

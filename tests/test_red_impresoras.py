@@ -12,6 +12,7 @@ fakes para los timeouts.
 import ctypes
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -47,6 +48,7 @@ def adaptador(ip="192.168.1.27", prefix=24, name="Ethernet", kind=nd.ADAPTER_PHY
     ("Túnel", "Microsoft Teredo Tunneling Adapter", nd.IF_TYPE_TUNNEL, nd.ADAPTER_VPN),
     ("docker0", "", nd.IF_TYPE_ETHERNET, nd.ADAPTER_VIRTUAL),
     ("wg0", "", nd.IF_TYPE_ETHERNET, nd.ADAPTER_VPN),
+    ("enp3s0", "", nd.IF_TYPE_ETHERNET, nd.ADAPTER_PHYSICAL),
     ("lo", "", nd.IF_TYPE_LOOPBACK, nd.ADAPTER_LOOPBACK),
 ])
 def test_clasificacion_de_adaptadores(nombre, descripcion, tipo, esperado):
@@ -66,6 +68,19 @@ def test_un_switch_externo_de_hyper_v_con_gateway_es_la_red_real():
     # Una VPN con gateway sigue siendo VPN.
     assert nd.classify_adapter("VPN", "TAP-Windows Adapter V9", nd.IF_TYPE_ETHERNET,
                                has_gateway=True) == nd.ADAPTER_VPN
+
+
+@pytest.mark.parametrize("nombre,esperado", [
+    ("wlan0", nd.ADAPTER_PHYSICAL), ("swlan0", nd.ADAPTER_PHYSICAL),
+    ("eth0", nd.ADAPTER_PHYSICAL), ("ap0", nd.ADAPTER_PHYSICAL),
+    ("rmnet_data0", nd.ADAPTER_VIRTUAL), ("v4-rmnet_data0", nd.ADAPTER_VIRTUAL),
+    ("ccmni0", nd.ADAPTER_VIRTUAL), ("pdp_ip0", nd.ADAPTER_VIRTUAL),
+    ("tun0", nd.ADAPTER_VPN),
+])
+def test_en_android_solo_se_barre_wifi_y_cable(monkeypatch, nombre, esperado):
+    """La red de datos móviles es del operador: nunca se barre."""
+    monkeypatch.setenv("ANDROID_ARGUMENT", "/data/user/0/app")
+    assert nd.classify_adapter(nombre) == esperado
 
 
 @pytest.mark.parametrize("mascara,prefijo", [
@@ -268,6 +283,22 @@ def test_gateways_de_linux():
              "eth0\t00000000\t0101A8C0\t0003\n"
              "eth0\t0001A8C0\t00000000\t0001\n")
     assert nd._linux_gateways(texto) == {"eth0": ["192.168.1.1"]}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ioctl de Linux")
+def test_sin_permiso_para_listar_sys_los_adaptadores_son_los_mismos(monkeypatch):
+    """Android no deja listar /sys/class/net a las apps."""
+    listar = nd.os.listdir
+
+    def negado(ruta="."):
+        if str(ruta).startswith("/sys/class/net"):
+            raise PermissionError(13, "Permission denied", ruta)
+        return listar(ruta)
+
+    antes = nd.linux_adapters()
+    monkeypatch.setattr(nd.os, "listdir", negado)
+    assert nd.linux_adapters() == antes
+    assert "127.0.0.1" in [a.address for a in antes]
 
 
 # ---------------------------------------------------------------------------
@@ -709,4 +740,7 @@ def test_sin_modelo_el_nombre_dice_la_marca_o_la_direccion():
 def test_lista_de_adaptadores_por_plataforma():
     assert nd.list_adapters("win32", windows=lambda: ["w"], linux=lambda: ["l"]) == ["w"]
     assert nd.list_adapters("linux", windows=lambda: ["w"], linux=lambda: ["l"]) == ["l"]
+    # Python 3.13 en adelante: Android ya no dice "linux".
+    assert nd.list_adapters("android", windows=lambda: ["w"], linux=lambda: ["l"]) == ["l"]
+    assert nd.read_arp_table("android") == nd.linux_arp_table()
     assert nd.list_adapters("darwin", windows=lambda: ["w"], linux=lambda: ["l"]) == []

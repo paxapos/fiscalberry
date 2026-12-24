@@ -90,7 +90,7 @@ class FiscalberryApp(App):
     inset_top = NumericProperty(0)
     inset_bottom = NumericProperty(0)
 
-    # Asistente de impresoras (#173): solo Windows de escritorio.
+    # Asistente de impresoras (#173): solo si se lo pide (ver onboarding.py).
     printer_wizard_available = BooleanProperty(False)
 
     # Botón "Iniciar/Detener servicio": solo en escritorio (ver _preparar_botonera).
@@ -291,8 +291,8 @@ class FiscalberryApp(App):
 
         self._preparar_botonera(is_android)
 
-        # Asistente de impresoras (#173): solo Windows; Linux y Android siguen
-        # como siempre.
+        # Las impresoras se configuran en Paxapós; el asistente (#173) solo
+        # existe con FISCALBERRY_PRINTER_WIZARD=1.
         try:
             from fiscalberry.common.onboarding import wizard_supported
             self.printer_wizard_available = (not is_android) and wizard_supported()
@@ -329,8 +329,8 @@ class FiscalberryApp(App):
         # CRÍTICO: Determinar pantalla inicial basada en estado de adopción
         # (Los permisos se solicitan automáticamente en __init__)
         if self._configberry.is_comercio_adoptado():
-            # Comercio YA adoptado → ir a main, salvo que sea una instalación
-            # nueva que todavía no configuró impresoras (#173).
+            # Comercio YA adoptado → ir a main (o al asistente de impresoras,
+            # si se lo pidió y todavía no hay ninguna, #173).
             destino = self._pantalla_tras_adopcion()
             if destino == 'printer_setup':
                 sm.get_screen('printer_setup').open_fresh()
@@ -1221,7 +1221,7 @@ class FiscalberryApp(App):
     # -- Después de vincular y asistente de impresoras (#173) ---------------
 
     def _pantalla_tras_adopcion(self):
-        """'printer_setup' en una instalación nueva sin impresoras; si no, 'main'."""
+        """'main', o 'printer_setup' si se pidió el asistente y no hay impresoras."""
         if not self.printer_wizard_available:
             return "main"
         try:
@@ -1234,9 +1234,9 @@ class FiscalberryApp(App):
 
     def after_adoption(self):
         """
-        El comercio se acaba de vincular: se arranca el servicio y, en una
-        instalación nueva, se abre el asistente de impresoras. El servicio
-        (MQTT incluido) queda activo aunque la persona esté en el asistente.
+        El comercio se acaba de vincular: se arranca el servicio y se va a la
+        pantalla principal (o al asistente de impresoras, si se lo pidió). El
+        servicio (MQTT incluido) queda activo aunque se esté en el asistente.
 
         Lo disparan la pantalla de vinculación y el cambio de configuración:
         solo el primero que llega hace algo.
@@ -1267,7 +1267,7 @@ class FiscalberryApp(App):
                 logger.error(f"Error servicio Android: {e}")
 
     def open_printer_setup(self):
-        """Botón "Impresoras" de la pantalla principal (y la bandeja)."""
+        """Botón "Impresoras" de la principal y de la bandeja, si se pidió el asistente."""
         sm = self.root
         if not self.printer_wizard_available or sm is None or not sm.has_screen("printer_setup"):
             return

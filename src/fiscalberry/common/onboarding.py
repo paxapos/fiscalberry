@@ -1,10 +1,14 @@
 """
 Cuándo mostrar el asistente de impresoras (#173).
 
+Las impresoras se configuran en Paxapós. El asistente queda para soporte, por
+ejemplo en un local sin internet.
+
 Reglas:
 
-- Solo en Windows de escritorio. En Linux y Android nada cambia (se puede
-  forzar con FISCALBERRY_PRINTER_WIZARD=1 para desarrollo).
+- Solo existe si se lo pide con FISCALBERRY_PRINTER_WIZARD=1. En Android, nunca.
+  Sin la variable no hay botón, ni ítem en la bandeja, ni aparece solo, aunque
+  haya quedado una marca "pendiente" de una versión anterior.
 - Se muestra solo en instalaciones NUEVAS: la marca "pendiente" se deja al
   vincular el comercio. Una instalación que ya existía (sin marca) arranca
   como siempre, tenga o no impresoras en el config.ini: muchas imprimen con
@@ -22,7 +26,6 @@ Portado de feat/instalador-v3 (PR #189).
 
 import json
 import os
-import sys
 import time
 
 from fiscalberry.common.fiscalberry_logger import getLogger
@@ -33,14 +36,12 @@ STATE_FILE = "onboarding.json"
 ENV_FORCE = "FISCALBERRY_PRINTER_WIZARD"
 
 
-def wizard_supported(platform=None, environ=None):
-    """El asistente existe en Windows de escritorio (o si se lo fuerza)."""
+def wizard_supported(environ=None):
+    """El asistente existe solo si se lo pide con la variable, y nunca en Android."""
     environ = os.environ if environ is None else environ
     if environ.get("ANDROID_ARGUMENT") or environ.get("ANDROID_APP_PATH"):
         return False
-    if str(environ.get(ENV_FORCE, "")).strip().lower() in ("1", "true", "yes", "on"):
-        return True
-    return (sys.platform if platform is None else platform) == "win32"
+    return str(environ.get(ENV_FORCE, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _default_path():
@@ -115,9 +116,9 @@ def has_configured_printers(config):
         return True
 
 
-def should_show_wizard(config, store=None, platform=None, environ=None):
+def should_show_wizard(config, store=None, environ=None):
     """¿Hay que llevar a la persona al asistente en vez de a la pantalla principal?"""
-    if not wizard_supported(platform, environ):
+    if not wizard_supported(environ):
         return False
     try:
         if not config.is_comercio_adoptado():

@@ -15,7 +15,7 @@ on:
       - "src/fiscalberry/desktop/**"
       - "src/fiscalberry/common/single_instance.py"
       - "src/fiscalberry/common/updater/**"
-      # Asistente de impresoras: la prueba lee las APIs reales de Windows.
+      # Búsqueda de impresoras: la prueba lee las APIs reales de Windows.
       - "src/fiscalberry/common/discovery_report.py"
       - "src/fiscalberry/common/network_discovery.py"
       - "src/fiscalberry/common/usb_discovery.py"

@@ -486,9 +486,10 @@ def detectar_velocidad(candidato, crear_driver, velocidades=VELOCIDADES_SERIE,
 
 def probar(candidato, alias, comercio="", codigo=None, ahora=None,
            crear_driver=None, win32print=None, espera_cola=ESPERA_COLA_WINDOWS,
-           espera_estado=ESPERA_ESTADO):
+           espera_estado=ESPERA_ESTADO, raw=None):
     """
-    Imprime el ticket de prueba de un candidato todavía sin guardar.
+    Imprime el ticket de prueba de un candidato todavía sin guardar. Con `raw`
+    (bytes ESC/POS) sale eso, tal cual, en lugar del ticket armado acá.
 
     No escribe config.ini ni publica errores al backend. Corre en el hilo que
     lo llame: la interfaz lo tiene que llamar fuera del hilo de Kivy.
@@ -503,7 +504,6 @@ def probar(candidato, alias, comercio="", codigo=None, ahora=None,
         detectado = detectar_velocidad(candidato, crear_driver)
         if detectado is not candidato:
             candidato = resultado.candidato = detectado
-    contenido = contenido_del_ticket(candidato, alias, comercio, codigo, ahora)
 
     try:
         driver = crear_driver(candidato.driver_config)[0]
@@ -520,7 +520,14 @@ def probar(candidato, alias, comercio="", codigo=None, ahora=None,
                 resultado.problema = resultado.estado_antes.problema
                 return resultado
 
-        _imprimir(driver, contenido)
+        if raw is None:
+            _imprimir(driver, contenido_del_ticket(candidato, alias, comercio, codigo, ahora))
+        else:
+            from fiscalberry.common.ComandosHandler import _verificar_conexion_network
+            driver._raw(raw)
+            # Antes de volver a pedir el estado: lee del mismo socket, y si
+            # fuera después se podría comer un byte de la respuesta.
+            _verificar_conexion_network(driver)
 
         if candidato.connection == ps.WINDOWS:
             job_id = getattr(driver, "current_job", None)
@@ -538,6 +545,11 @@ def probar(candidato, alias, comercio="", codigo=None, ahora=None,
                 return resultado
             if resultado.estado_despues.papel_por_acabarse:
                 resultado.avisos.append(AVISO_PAPEL_POR_ACABARSE)
+
+        if raw is not None and trabajo is None:
+            # En CUPS el trabajo recién se manda al cerrar: si falla, no salió.
+            # (En una cola de Windows lo dice el seguimiento del trabajo.)
+            driver.close()
     except Exception as e:
         resultado.problema = clasificar_error(e)
         resultado.detalle = str(e)

@@ -2,17 +2,28 @@
 """
 Navegación del asistente de impresoras (#173).
 
-Criterios de aceptación que se fijan acá:
+Las impresoras se configuran en Paxapós: el asistente solo existe si se lo pide
+con FISCALBERRY_PRINTER_WIZARD=1 (soporte sin internet).
+
+Sin la variable (lo normal, también en Windows):
+
+- No hay botón, ni ítem en la bandeja, ni pantalla del asistente.
+- Recién vinculado, o con la marca "pendiente" de una versión anterior, se va
+  derecho a la pantalla principal.
+
+Con la variable:
 
 - Un equipo recién vinculado ve el asistente y el servicio (MQTT) queda activo.
 - "Configurar después" lleva a la pantalla principal y el asistente se puede
   volver a abrir.
 - Una instalación existente arranca como hasta ahora.
-- Linux y Android no cambian (regresión multiplataforma).
 - El estado se deriva de las impresoras configuradas, no solo de una marca.
 - Un cambio del config.ini (guardar una impresora) no saca a la persona de
   la pantalla en la que está.
 """
+
+import os
+import sys
 
 import pytest
 
@@ -43,6 +54,14 @@ def store(tmp_path, monkeypatch):
     return OnboardingStore()
 
 
+PEDIDO = {onboarding.ENV_FORCE: "1"}
+
+
+@pytest.fixture
+def con_la_variable(monkeypatch, store):
+    monkeypatch.setenv(onboarding.ENV_FORCE, "1")
+
+
 COCINA = {"Cocina": {"driver": "Network", "host": "192.168.1.80"}}
 
 
@@ -65,23 +84,25 @@ def test_una_seccion_rota_no_cuenta_y_el_asistente_se_muestra(store):
     store.mark_pending()
     rota = {"Cocina": {"driver": "Network"}}
     assert should_show_wizard(ConfigFalso(impresoras=rota), store,
-                              platform="win32", environ={}) is True
+                              environ=PEDIDO) is True
 
 
 # ---------------------------------------------------------------------------
 # Dónde existe el asistente
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("platform,entorno,esperado", [
-    ("win32", {}, True),
-    ("linux", {}, False),
-    ("darwin", {}, False),
-    ("linux", {"ANDROID_ARGUMENT": "/data/app"}, False),
-    ("win32", {"ANDROID_APP_PATH": "/x"}, False),
-    ("linux", {onboarding.ENV_FORCE: "1"}, True),   # para desarrollo
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+@pytest.mark.parametrize("entorno,esperado", [
+    ({}, False),
+    ({onboarding.ENV_FORCE: "0"}, False),
+    ({onboarding.ENV_FORCE: "1"}, True),
+    # En Android nunca, ni pidiéndolo.
+    ({onboarding.ENV_FORCE: "1", "ANDROID_ARGUMENT": "/data/app"}, False),
+    ({onboarding.ENV_FORCE: "1", "ANDROID_APP_PATH": "/x"}, False),
 ])
-def test_el_asistente_solo_existe_en_windows(platform, entorno, esperado):
-    assert wizard_supported(platform=platform, environ=entorno) is esperado
+def test_el_asistente_solo_existe_si_se_lo_pide(monkeypatch, platform, entorno, esperado):
+    monkeypatch.setattr(sys, "platform", platform)
+    assert wizard_supported(environ=entorno) is esperado
 
 
 # ---------------------------------------------------------------------------
@@ -90,40 +111,37 @@ def test_el_asistente_solo_existe_en_windows(platform, entorno, esperado):
 
 def test_recien_vinculado_sin_impresoras_se_muestra(store):
     store.mark_pending()
-    assert should_show_wizard(ConfigFalso(), store, platform="win32", environ={}) is True
+    assert should_show_wizard(ConfigFalso(), store, environ=PEDIDO) is True
 
 
 def test_omitido_no_vuelve_a_aparecer_solo(store):
     store.mark_pending()
     store.mark_skipped()
-    assert should_show_wizard(ConfigFalso(), store, platform="win32", environ={}) is False
+    assert should_show_wizard(ConfigFalso(), store, environ=PEDIDO) is False
 
 
 def test_con_impresoras_configuradas_no_se_muestra_aunque_la_marca_diga_pendiente(store):
     """El estado se deriva de la configuración, no solo de la marca."""
     store.mark_pending()
     assert should_show_wizard(ConfigFalso(impresoras=COCINA), store,
-                              platform="win32", environ={}) is False
+                              environ=PEDIDO) is False
 
 
 def test_una_instalacion_existente_sin_marca_arranca_como_siempre(store):
     """Muchas imprimen con impresoras que manda el backend: no se las fuerza."""
-    assert should_show_wizard(ConfigFalso(), store, platform="win32", environ={}) is False
+    assert should_show_wizard(ConfigFalso(), store, environ=PEDIDO) is False
 
 
 def test_sin_vincular_no_se_muestra(store):
     store.mark_pending()
     assert should_show_wizard(ConfigFalso(adoptado=False), store,
-                              platform="win32", environ={}) is False
+                              environ=PEDIDO) is False
 
 
-@pytest.mark.parametrize("platform,entorno", [
-    ("linux", {}),
-    ("linux", {"ANDROID_ARGUMENT": "/data/app"}),
-])
-def test_linux_y_android_no_cambian(store, platform, entorno):
+@pytest.mark.parametrize("entorno", [{}, dict(PEDIDO, ANDROID_ARGUMENT="/data/app")])
+def test_sin_pedirlo_o_en_android_no_se_muestra_aunque_haya_quedado_pendiente(store, entorno):
     store.mark_pending()
-    assert should_show_wizard(ConfigFalso(), store, platform=platform, environ=entorno) is False
+    assert should_show_wizard(ConfigFalso(), store, environ=entorno) is False
 
 
 def test_la_marca_sobrevive_entre_arranques_y_tolera_basura(store):
@@ -200,12 +218,7 @@ class AppFalsa:
         return self._cls.after_adoption(self)
 
 
-@pytest.fixture
-def en_windows(monkeypatch):
-    monkeypatch.setattr(onboarding.sys, "platform", "win32")
-
-
-def test_recien_vinculado_ve_el_asistente_y_el_servicio_queda_activo(app_cls, store, en_windows):
+def test_recien_vinculado_ve_el_asistente_y_el_servicio_queda_activo(app_cls, store, con_la_variable):
     app = AppFalsa(app_cls, ConfigFalso())
 
     app.after_adoption()
@@ -216,7 +229,7 @@ def test_recien_vinculado_ve_el_asistente_y_el_servicio_queda_activo(app_cls, st
     assert store.pending is True         # si reinicia la PC, sigue pendiente
 
 
-def test_vincular_dos_veces_no_duplica_nada(app_cls, store, en_windows):
+def test_vincular_dos_veces_no_duplica_nada(app_cls, store, con_la_variable):
     """La pantalla de vinculación y el cambio de config disparan lo mismo."""
     app = AppFalsa(app_cls, ConfigFalso())
 
@@ -227,8 +240,7 @@ def test_vincular_dos_veces_no_duplica_nada(app_cls, store, en_windows):
     assert app.root.asistente.abierta == 1
 
 
-def test_en_linux_despues_de_vincular_va_a_la_principal(app_cls, store, monkeypatch):
-    monkeypatch.setattr(onboarding.sys, "platform", "linux")
+def test_sin_el_asistente_despues_de_vincular_va_a_la_principal(app_cls, store):
     app = AppFalsa(app_cls, ConfigFalso(), con_asistente=False)
 
     app.after_adoption()
@@ -247,7 +259,7 @@ def test_en_android_se_arranca_tambien_el_servicio_foreground(app_cls, store):
     assert app.servicio_android == 1
 
 
-def test_si_ya_hay_impresoras_despues_de_vincular_va_a_la_principal(app_cls, store, en_windows):
+def test_si_ya_hay_impresoras_despues_de_vincular_va_a_la_principal(app_cls, store, con_la_variable):
     """Revincular un equipo que ya imprimía no lo manda al asistente."""
     app = AppFalsa(app_cls, ConfigFalso(impresoras=COCINA))
 
@@ -256,12 +268,12 @@ def test_si_ya_hay_impresoras_despues_de_vincular_va_a_la_principal(app_cls, sto
     assert app.root.current == "main"
 
 
-def test_una_instalacion_existente_arranca_en_la_principal(app_cls, store, en_windows):
+def test_una_instalacion_existente_arranca_en_la_principal(app_cls, store, con_la_variable):
     app = AppFalsa(app_cls, ConfigFalso(), actual="main")
     assert app._pantalla_tras_adopcion() == "main"
 
 
-def test_si_el_comercio_quedo_pendiente_se_retoma_al_arrancar(app_cls, store, en_windows):
+def test_si_el_comercio_quedo_pendiente_se_retoma_al_arrancar(app_cls, store, con_la_variable):
     """Se cerró la app o se reinició la PC en medio del asistente."""
     store.mark_pending()
     app = AppFalsa(app_cls, ConfigFalso(), actual="main")
@@ -272,7 +284,7 @@ def test_si_el_comercio_quedo_pendiente_se_retoma_al_arrancar(app_cls, store, en
 # Salir y volver a entrar
 # ---------------------------------------------------------------------------
 
-def test_configurar_despues_lleva_a_la_principal_y_se_puede_reabrir(app_cls, store, en_windows):
+def test_configurar_despues_lleva_a_la_principal_y_se_puede_reabrir(app_cls, store, con_la_variable):
     from fiscalberry.common.printer_wizard import EXIT_SKIPPED
 
     app = AppFalsa(app_cls, ConfigFalso())
@@ -290,7 +302,7 @@ def test_configurar_despues_lleva_a_la_principal_y_se_puede_reabrir(app_cls, sto
     assert app.root.asistente.abierta == 2        # empieza de cero
 
 
-def test_terminar_deja_el_asistente_hecho(app_cls, store, en_windows):
+def test_terminar_deja_el_asistente_hecho(app_cls, store, con_la_variable):
     from fiscalberry.common.printer_wizard import EXIT_FINISHED
 
     app = AppFalsa(app_cls, ConfigFalso())
@@ -301,7 +313,7 @@ def test_terminar_deja_el_asistente_hecho(app_cls, store, en_windows):
     assert store.read().get("done") is True
 
 
-def test_sin_vincular_el_boton_impresoras_lleva_a_vincular(app_cls, store, en_windows):
+def test_sin_vincular_el_boton_impresoras_lleva_a_vincular(app_cls, store, con_la_variable):
     app = AppFalsa(app_cls, ConfigFalso(adoptado=False), actual="main")
     app_cls.open_printer_setup(app)
     assert app.root.current == "adopt"
@@ -326,7 +338,7 @@ def _cambio_de_config(app_cls, app):
 
 
 @pytest.mark.parametrize("pantalla", ["printer_setup", "logs", "main"])
-def test_guardar_una_impresora_no_saca_a_la_persona_de_donde_esta(app_cls, store, en_windows,
+def test_guardar_una_impresora_no_saca_a_la_persona_de_donde_esta(app_cls, store, con_la_variable,
                                                                   pantalla):
     """Antes, cualquier cambio del config.ini mandaba a la pantalla principal."""
     app = AppFalsa(app_cls, ConfigFalso(), actual=pantalla)
@@ -334,15 +346,114 @@ def test_guardar_una_impresora_no_saca_a_la_persona_de_donde_esta(app_cls, store
     assert app.root.current == pantalla
 
 
-def test_el_cambio_de_config_de_la_vinculacion_sigue_llevando_adelante(app_cls, store, en_windows):
+def test_el_cambio_de_config_de_la_vinculacion_sigue_llevando_adelante(app_cls, store, con_la_variable):
     app = AppFalsa(app_cls, ConfigFalso(), actual="adopt")
     _cambio_de_config(app_cls, app)
     assert app.root.current == "printer_setup"
     assert app.servicios == 1
 
 
-def test_desvincular_sigue_volviendo_a_la_vinculacion(app_cls, store, en_windows):
+def test_desvincular_sigue_volviendo_a_la_vinculacion(app_cls, store, con_la_variable):
     app = AppFalsa(app_cls, ConfigFalso(), actual="printer_setup")
     app.tenant = ""
     _cambio_de_config(app_cls, app)
     assert app.root.current == "adopt"
+
+
+# ---------------------------------------------------------------------------
+# La app armada de verdad (build), como en una PC con Windows
+# ---------------------------------------------------------------------------
+
+class ConfigVinculada(ConfigFalso):
+    """Un comercio vinculado que no tiene ninguna impresora en el config.ini."""
+
+    def get(self, seccion, clave, fallback=""):
+        return self.data.get(seccion, {}).get(clave, fallback)
+
+    def add_listener(self, callback):
+        pass
+
+
+@pytest.fixture
+def abrir_app(app_cls, store, monkeypatch):
+    """
+    Arma la app real en "Windows". De mentira: el servicio, la bandeja y la
+    entrada a la vinculación, que registra el equipo en el servidor.
+    """
+    from kivy.app import App
+    from kivy.core.window import Window  # noqa: F401  (antes de fingir Windows)
+    from kivy.lang import Builder
+    from kivy.lang.parser import global_idmap
+    from test_bandeja import _pystray_falso
+
+    from fiscalberry.ui.adopt_screen import AdoptScreen
+    import fiscalberry.ui.fiscalberry_app as modulo
+
+    pystray = _pystray_falso()
+    monkeypatch.setitem(sys.modules, "pystray", pystray)
+    monkeypatch.setattr(modulo, "Configberry", ConfigVinculada)
+    monkeypatch.setattr(modulo, "ServiceController", lambda: None)
+    monkeypatch.setattr(AdoptScreen, "on_enter", lambda self: None)
+    monkeypatch.setattr(app_cls, "_setup_signal_handlers", lambda self: None)
+    monkeypatch.setattr(app_cls, "on_start_service", lambda self: None)
+    monkeypatch.delenv("ANDROID_STORAGE", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    carpeta_kv = os.path.join(os.path.dirname(modulo.__file__), "kv")
+    abiertas = []
+
+    def abrir():
+        app = app_cls()
+        monkeypatch.setattr(App, "_running_app", app)
+        # El `app.` del .kv recuerda la primera App que lo usó en el proceso.
+        monkeypatch.setitem(global_idmap, "app", app)
+        app.root = app.build()
+        app._iniciar_bandeja()
+        abiertas.append(app)
+        return app, [i.texto for i in pystray.iconos[0].menu.items]
+
+    yield abrir
+    for app in abiertas:
+        app._bandeja.detener()
+    for archivo in ("main.kv", "printer_setup.kv"):
+        Builder.unload_file(os.path.join(carpeta_kv, archivo))
+
+
+def _boton_impresoras(app):
+    from kivy.uix.button import Button
+    return next(w for w in app.root.get_screen("main").walk()
+                if isinstance(w, Button) and w.text == "Impresoras")
+
+
+def test_en_windows_no_queda_rastro_del_asistente(abrir_app, store):
+    """Ni con la marca "pendiente" que pudo dejar una versión anterior."""
+    store.mark_pending()
+
+    app, menu = abrir_app()
+
+    assert app.root.current == "main"
+    assert not app.root.has_screen("printer_setup")
+    boton = _boton_impresoras(app)
+    assert (boton.width, boton.opacity, boton.disabled) == (0, 0, True)
+    assert menu == ["Abrir Fiscalberry", "Salir (deja de imprimir)"]
+
+
+def test_en_windows_recien_vinculado_va_a_la_principal(abrir_app, store):
+    app, _ = abrir_app()
+    app.root.current = "adopt"
+
+    app.after_adoption()
+
+    assert app.root.current == "main"
+    assert store.read() == {}  # ni siquiera se deja la marca
+
+
+def test_en_windows_con_la_variable_esta_todo_como_antes(abrir_app, store, con_la_variable):
+    store.mark_pending()
+
+    app, menu = abrir_app()
+
+    assert app.root.current == "printer_setup"
+    boton = _boton_impresoras(app)
+    assert boton.opacity == 1 and not boton.disabled
+    assert menu == ["Abrir Fiscalberry", "Configurar impresoras", "Salir (deja de imprimir)"]

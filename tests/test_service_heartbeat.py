@@ -66,7 +66,7 @@ def servicio(monkeypatch):
     monkeypatch.setattr(
         "fiscalberry.common.single_instance.acquire_single_instance_lock", lambda: True)
     monkeypatch.setattr(sc, "send_discover_in_thread",
-                        lambda: threading.Thread(target=lambda: None))
+                        lambda al_fallar=None: threading.Thread(target=lambda: None))
     monkeypatch.setattr(sc, "clear_status", lambda: None)
     for nombre in ("_start_updater", "_start_print_spooler", "_stop_updater",
                    "_stop_print_spooler", "_esperar_discover"):

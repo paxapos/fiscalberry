@@ -152,3 +152,48 @@ minutos si hay que descargar):
 - Funciona aunque la auto-actualización esté desactivada
   (`[Updater] enabled = false`): el pedido remoto es explícito.
 - El resultado final del chequeo queda en el log del updater.
+
+## `buscarImpresoras` y `probarImpresora` — alta de impresoras desde Paxapós
+
+```json
+{"buscarImpresoras": true, "request_id": "<uuid>", "vence": 1798761600}
+```
+
+```json
+{"probarImpresora": {
+   "conexion": {"driver": "Network", "host": "192.168.1.50", "port": "9100"},
+   "ticket": {"data": "<ESC/POS en gzip+base64>", "encoding": "gzip+base64"}},
+ "request_id": "<uuid>", "vence": 1798761600}
+```
+
+El comando vuelve enseguida (como `upgrade`, con `accepted: true`) y el trabajo corre
+en otro hilo: durante una búsqueda se sigue imprimiendo. El resultado va por HTTP a
+`POST {sio_host}/paxaprinteres/recibir_respuesta.json`, con `{uuid, request_id, respuesta}`. El
+formato de `respuesta` está en el
+[diseño](superpowers/specs/2026-12-24-impresoras-desde-paxapos-design.md).
+
+- `request_id` (uuid) y `vence` (epoch en segundos) son obligatorios: sin ellos responde un `err`.
+- `vence` se compara con la hora del servidor, nunca con el reloj de la PC. Un pedido vencido
+  (la PC estaba apagada), o que llega sin que se pueda saber esa hora, no se ejecuta ni se
+  contesta: queda anotado en el log.
+- El mismo `request_id` no se ejecuta dos veces.
+- Se hace una búsqueda y una prueba a la vez; si ya hay otra, contesta `en_curso`.
+- La prueba no se cruza con las comandas de esa impresora: espera a la que está saliendo y las
+  demás salen después, en orden. Si en 10 segundos no terminó, una de red contesta `en_curso` (o
+  por qué no se llega a ella, si no está) y las demás `problema: "timeout"`. Si la prueba se
+  cuelga, al minuto las comandas salen igual.
+- La búsqueda se corta a los 25 segundos con lo que encontró (`parcial: true`).
+- La prueba no se reintenta, no queda en la cola de impresión y no toca el `config.ini`. Si en
+  una cola de Windows no sale, se borra para que no salga sola más tarde.
+- Se pueden probar los drivers que devuelve la búsqueda: `Network`, `Win32Raw`, `UsbPrint`,
+  `Serial`, `Cups` y `Bluetooth`. Cualquier otro contesta `invalido`.
+
+Fiscalberry anuncia los dos en el discover (`"comandos": ["buscarImpresoras", "probarImpresora"]`):
+Paxapós los manda solo a los equipos que los anuncian.
+
+Para imprimir en una conexión con `&` o `=` en algún valor, `printerName` puede ser la conexión en
+JSON:
+
+```json
+{"printerName": "{\"driver\": \"Win32Raw\", \"printer_name\": \"Caja & Barra\"}", "printRaw": {"data": "..."}}
+```

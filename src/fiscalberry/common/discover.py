@@ -3,6 +3,7 @@ import requests
 import json
 from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.fiscalberry_logger import getLogger
+from fiscalberry.common.impresoras_remotas import COMANDOS
 from fiscalberry.common.printer_detector import listar_impresoras
 from fiscalberry.version import VERSION
 
@@ -54,6 +55,8 @@ def send_discover():
         # Version del cliente: el backend la persiste y decide capacidades
         # (ej. mandar trabajos 'printRaw' solo a clientes que los soportan).
         "version": VERSION,
+        # Los comandos con respuesta que entiende: no se deduce de la version.
+        "comandos": list(COMANDOS),
         "raw_data": json.dumps(data)
     }
 
@@ -152,6 +155,15 @@ def send_discover_hasta_registrar(stop_event=None, on_intento_fallido=None, espe
     return False
 
 
-def send_discover_in_thread():
-    thread = threading.Thread(target=send_discover, daemon=True)
-    return thread
+def send_discover_in_thread(al_fallar=None):
+    """Hilo, sin arrancar, que manda un discover. Si falla, llama a `al_fallar`."""
+    def enviar():
+        try:
+            registrado = send_discover()
+        except Exception as e:
+            getLogger().error(f"DISCOVER:: Error inesperado: {e}")
+            registrado = False
+        if not registrado and al_fallar:
+            al_fallar()
+
+    return threading.Thread(target=enviar, daemon=True)

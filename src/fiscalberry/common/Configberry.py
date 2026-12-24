@@ -1,4 +1,5 @@
 import configparser
+import json
 import logging
 import os
 import tempfile
@@ -184,7 +185,6 @@ class Configberry:
                     if isinstance(value, list):
                         new_value_str = ','.join(value)
                     elif isinstance(value, dict):
-                        import json
                         new_value_str = json.dumps(value)
                     elif not isinstance(value, str):
                         new_value_str = str(value)
@@ -484,6 +484,18 @@ class Configberry:
         
         if isinstance(printerName, dict):
             return printerName
+        elif printerName.startswith("{"):
+            # Conexión en JSON, por los nombres de cola con "&" o "=", que el
+            # formato "driver=...&k=v" no puede llevar:
+            # printerName = '{"driver": "Win32Raw", "printer_name": "Caja & Barra"}'
+            try:
+                conexion = json.loads(printerName)
+            except ValueError:
+                raise KeyError(printerName)
+            if not conexion.get("driver"):
+                # Sin driver se usaría Dummy y el ticket se perdería en silencio.
+                raise KeyError(printerName)
+            return {k: str(v) for k, v in conexion.items()}
         elif ":" in printerName and "=" not in printerName:
             # if printerName is an IP address, extract IP and PORT.
             # e.g.

@@ -84,8 +84,9 @@ def confirmar_salida():
 
 class BandejaDelSistema:
     """
-    Ícono con menú "Abrir Fiscalberry" (también con clic), "Configurar
-    impresoras" (si se pasa `al_configurar`, #173) y "Salir".
+    Ícono con menú "Abrir Fiscalberry" (también con clic) y "Salir". Con
+    `al_configurar` suma "Configurar impresoras": solo si se pidió el asistente
+    (#173), porque las impresoras se configuran en Paxapós.
 
     `iniciar()` no bloquea: el ícono corre en su propio hilo. `activa` pasa a
     True recién cuando Windows lo muestra.
