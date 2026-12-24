@@ -8,7 +8,11 @@ veces() { grep -cF "$ARRANQUE" "$LOG"; }
 soltar() { grep -q emulator_wake_lock /sys/power/wake_lock && echo emulator_wake_lock > /sys/power/wake_unlock; }
 d "INICIO autosleep=$(cat /sys/power/autosleep 2>/dev/null) candados=$(cat /sys/power/wake_lock)"
 sleep 60
-for muerte in 1 2 3; do
+for muerte in 1 2; do
+  # Reposo profundo: Android frena las alarmas comunes, que en la prueba
+  # anterior despertaban al equipo cada minuto.
+  dumpsys battery unplug
+  d "reposo: $(dumpsys deviceidle force-idle 2>&1 | tail -n 1)"
   soltar
   antes=$(veces); viejo=$(pid); t0=$(ahora)
   d "MATAR vez=$muerte pid=$viejo arranques=$antes candados=$(cat /sys/power/wake_lock)"
@@ -19,10 +23,11 @@ for muerte in 1 2 3; do
     t=$(( $(ahora) - t0 )); p=$(pid)
     [ -z "$pidvisto" ] && [ -n "$p" ] && [ "$p" != "$viejo" ] && { pidvisto=1; d "PROCESO vez=$muerte a_los=$t"; }
     [ "$(veces)" -gt "$antes" ] && { d "VOLVIO vez=$muerte a_los=$t"; break; }
-    [ $t -gt 420 ] && { d "NO_VOLVIO vez=$muerte a_los=$t candados=$(cat /sys/power/wake_lock)"; break; }
+    [ $t -gt 900 ] && { d "NO_VOLVIO vez=$muerte a_los=$t candados=$(cat /sys/power/wake_lock)"; break; }
     d "espera vez=$muerte t=$t candados=$(cat /sys/power/wake_lock)"
     sleep 2
   done
+  d "$(dumpsys deviceidle | grep -m1 mState=)"
   # Lo que haga falta para que vuelva antes de la próxima.
   echo diagnostico > /sys/power/wake_lock
   sleep 60

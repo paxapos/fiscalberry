@@ -24,6 +24,6 @@ s input keyevent KEYCODE_HOME; sleep 5; s input keyevent KEYCODE_SLEEP
 adb push .github/diagnostico-equipo.sh /data/local/tmp/fb.sh
 timeout 20 adb shell "nohup setsid sh /data/local/tmp/fb.sh '$LOG' >/dev/null 2>&1 </dev/null &"
 date; echo "sin tocar adb desde acá"
-sleep 1560
+sleep 2160
 date; timeout 60 adb shell cat /data/local/tmp/fb.txt | grep -v espera
 exit 0

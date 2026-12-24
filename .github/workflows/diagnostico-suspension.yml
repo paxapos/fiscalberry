@@ -11,7 +11,7 @@ jobs:
   suspension:
     name: ${{ matrix.api }} ${{ matrix.alarma }} ${{ matrix.n }}
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -20,10 +20,6 @@ jobs:
           - { api: 24, alarma: con, n: 2, corrida: "51468915537" }
           - { api: 24, alarma: sin, n: 1, corrida: "51456291619" }
           - { api: 24, alarma: sin, n: 2, corrida: "51456291619" }
-          - { api: 30, alarma: con, n: 1, corrida: "51468915537" }
-          - { api: 30, alarma: sin, n: 1, corrida: "51456291619" }
-          - { api: 36, alarma: con, n: 1, corrida: "51468915537" }
-          - { api: 36, alarma: sin, n: 1, corrida: "51456291619" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
