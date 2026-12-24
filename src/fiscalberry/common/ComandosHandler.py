@@ -14,7 +14,7 @@ from fiscalberry.common.EscPComandos import EscPComandos
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.printer_error_detector import PrinterErrorDetector, analyze_printer_response
 from fiscalberry.common.printer_health import get_printer_health
-from fiscalberry.common import respuestas
+from fiscalberry.common import buscar_impresoras, respuestas
 from escpos import printer
 from queue import Queue
 import traceback
@@ -1020,7 +1020,9 @@ class ComandosHandler:
         if "err" in response:
             logger.error(f"Error: {response.get('err')}")
         # Los trabajos de impresión no son comandos: no se contestan (#205).
-        if isinstance(jsonMes, dict) and "printerName" not in jsonMes:
+        # Los comandos diferidos contestan ellos, cuando terminan.
+        diferida = response.pop("diferida", False)
+        if not diferida and isinstance(jsonMes, dict) and "printerName" not in jsonMes:
             respuestas.responder(jsonMes, response)
         return response
 
@@ -1223,6 +1225,12 @@ class ComandosHandler:
                 rta["rta"] = self._descartarPendientes(jsonTicket)
                 if "err" in rta["rta"]:
                     rta["err"] = rta["rta"]["err"]
+            elif jsonTicket.get("action") == buscar_impresoras.ACCION:
+                inmediata = buscar_impresoras.lanzar(jsonTicket)
+                if inmediata:
+                    rta.update(inmediata)
+                else:
+                    rta["diferida"] = True
             else:
                 raise TraductorException("No se pasó un comando válido")
 

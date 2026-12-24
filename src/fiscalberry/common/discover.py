@@ -167,6 +167,11 @@ def _informar_encontradas(encontradas):
     send_discover()
 
 
+def actualizar_encontradas(cambios):
+    """Reemplaza las claves de `found_printers` que se volvieron a buscar (#207)."""
+    _informar_encontradas(dict(_encontradas or found_printers.vacio(), **cambios))
+
+
 def _buscar_e_informar():
     try:
         found_printers.buscar(_informar_encontradas)
