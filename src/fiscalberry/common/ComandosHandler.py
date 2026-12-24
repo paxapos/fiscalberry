@@ -14,7 +14,7 @@ from fiscalberry.common.EscPComandos import EscPComandos
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.printer_error_detector import PrinterErrorDetector, analyze_printer_response
 from fiscalberry.common.printer_health import get_printer_health
-from fiscalberry.common import probar_impresora, respuestas
+from fiscalberry.common import buscar_impresoras, probar_impresora, respuestas
 from escpos import printer
 from queue import Queue
 import traceback
@@ -1256,6 +1256,12 @@ class ComandosHandler:
             elif jsonTicket.get("action") == probar_impresora.ACCION:
                 probar_impresora.lanzar(jsonTicket)
                 rta["diferida"] = True
+            elif jsonTicket.get("action") == buscar_impresoras.ACCION:
+                inmediata = buscar_impresoras.lanzar(jsonTicket)
+                if inmediata:
+                    rta.update(inmediata)
+                else:
+                    rta["diferida"] = True
             else:
                 raise TraductorException("No se pasó un comando válido")
 
