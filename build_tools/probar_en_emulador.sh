@@ -255,13 +255,27 @@ etapa() {
 # el equipo, Android se reinició solo: algo lo tiró o lo dejó colgado.
 SISTEMA=""
 anotar_sistema() { SISTEMA="$(pid_de system_server)"; }
+# bloqueo_de_android <logcat>: si a Android lo reinició un error propio de
+# Android 11. Al abrir una app justo cuando se actualiza, dos hilos de
+# system_server piden los mismos dos candados en distinto orden
+# (LoadedApk.updateApplicationInfo y LoadedApk.createOrUpdateClassLoaderLocked)
+# y su Watchdog lo termina. Le puede pasar a cualquier app.
+bloqueo_de_android() {
+    con "WATCHDOG KILLING SYSTEM PROCESS" "$1" \
+        && con "Watchdog:.*LoadedApk.updateApplicationInfo" "$1" \
+        && con "Watchdog:.*LoadedApk.createOrUpdateClassLoaderLocked" "$1"
+}
 # sistema_estable <etapa del logcat>
 sistema_estable() {
     local ahora; ahora="$(pid_de system_server)"
     [ -n "$ahora" ] && [ -n "$SISTEMA" ] || return 0
     [ "$ahora" = "$SISTEMA" ] && return 0
-    falla "Android se reinició solo durante la etapa '$1' (system_server $SISTEMA -> $ahora)"
-    resumen_de "$1"
+    if bloqueo_de_android "$SALIDA/logcat-$1.txt"; then
+        echo "  aviso: Android se reinició solo durante la etapa '$1' por un error suyo (ver bloqueo_de_android)"
+    else
+        falla "Android se reinició solo durante la etapa '$1' (system_server $SISTEMA -> $ahora)"
+        resumen_de "$1"
+    fi
     SISTEMA="$ahora"
 }
 
@@ -673,8 +687,8 @@ PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
 es_otro_proceso() { [ "$(pid_de "$PROCESO_SERVICIO")" != "$PID_SERVICIO" ] && proceso_vivo system_server; }
 if [ -z "$PID_SERVICIO" ]; then
     falla "el servicio no estaba corriendo antes de colgarlo"
-elif ! adb shell "rm -f '$PEDIDO'; mknod '$PEDIDO' p && chmod 666 '$PEDIDO' && echo colgado" 2>&1 | tee /dev/stderr | con colgado; then
-    falla "no se pudo colgar el servicio"
+elif ! colgar="$(adb shell "rm -f '$PEDIDO'; mknod '$PEDIDO' p && chmod 666 '$PEDIDO'" 2>&1)" || [ -n "$colgar" ]; then
+    falla "no se pudo colgar el servicio: $colgar"
 else
     desde=$SECONDS
     if esperar 420 es_otro_proceso; then
