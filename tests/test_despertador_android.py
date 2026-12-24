@@ -24,8 +24,12 @@ import soporte_java_android as soporte
 
 pytestmark = pytest.mark.skipif(not soporte.JDK, reason="hace falta un JDK (javac y java)")
 
-ALARMA = ("alarma tipo=2 en=180000 para=com.paxapos.fiscalberry.Despertador "
-          "inmutable=true reemplaza=true")
+def _alarma(vez):
+    return ("alarma tipo=2 en=180000 para=com.paxapos.fiscalberry.Despertador "
+            "vez=%d inmutable=true reemplaza=true" % vez)
+
+
+ALARMA = _alarma(1)
 
 
 @pytest.fixture
@@ -61,17 +65,49 @@ def test_con_el_servicio_vivo_la_alarma_no_llega_a_sonar():
     assert suena >= 3 * pospone
 
 
-def test_cuando_suena_mantiene_despierto_al_equipo_mientras_android_reinicia(equipo):
-    """El aviso queda sin contestar durante la espera: mientras tanto Android no
-    da al proceso por ocioso, y no le anula el candado de CPU."""
+def test_el_servicio_vivo_la_va_posponiendo(equipo):
+    """Con un solo inicio: si se pusiera una sola vez, sonaría a los tres
+    minutos y después ya no quedaría ninguna."""
     equipo.vincular()
 
-    assert soporte.correr("PruebaDespertador", equipo.archivos) == [
+    pasos = soporte.correr("PruebaDespertador", equipo.archivos, "cuida")
+
+    assert set(pasos) == {ALARMA}
+    # Cada 20 ms durante medio segundo. Que Android vuelva a iniciar un servicio
+    # que ya corre no suma otro que la posponga.
+    assert 3 <= len(pasos) <= 27
+
+
+def test_el_que_la_pospone_no_depende_de_la_hora_del_equipo():
+    """java.util.Timer usa la hora de pared: si alguien corrige una hora
+    adelantada, deja de correr hasta que el reloj vuelva a donde estaba."""
+    assert "import java.util.Timer" not in soporte.fuente("Despertador.java")
+
+
+def test_cuando_suena_mantiene_despierto_al_equipo_mientras_android_reinicia(equipo):
+    """El aviso queda sin contestar durante la espera: mientras tanto Android no
+    da al proceso por ocioso, y no le anula el candado de CPU. Y antes deja
+    puesta la próxima: con varias muertes seguidas o poca memoria Android demora
+    el reinicio más que lo que dura esta."""
+    equipo.vincular()
+
+    assert soporte.correr("PruebaDespertador", equipo.archivos, "suena", 1) == [
+        _alarma(2),
         "candado Fiscalberry:Despertador tipo=1 ms=45000",
         "espera ms=45000",
         "aviso atendido",
     ]
 
 
+def test_no_despierta_al_equipo_para_siempre(equipo):
+    """Un servicio detenido a propósito no va a volver."""
+    equipo.vincular()
+
+    pasos = soporte.correr("PruebaDespertador", equipo.archivos, "suena", 5)
+
+    assert not any(paso.startswith("alarma") for paso in pasos)
+    assert "espera ms=45000" in pasos
+
+
 def test_si_el_equipo_se_desvinculo_no_lo_despierta(equipo):
-    assert soporte.correr("PruebaDespertador", equipo.archivos) == ["aviso atendido"]
+    assert soporte.correr("PruebaDespertador", equipo.archivos, "suena", 1) == ["aviso atendido"]

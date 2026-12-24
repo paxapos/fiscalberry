@@ -11,6 +11,7 @@ public class AlarmManager {
     public void setAndAllowWhileIdle(int tipo, long cuando, PendingIntent pedido) {
         Simulador.diario.add("alarma tipo=" + tipo + " en=" + (cuando - SystemClock.elapsedRealtime())
                 + " para=" + pedido.pedido.clase
+                + " vez=" + pedido.pedido.getIntExtra("vez", -1)
                 + " inmutable=" + ((pedido.banderas & PendingIntent.FLAG_IMMUTABLE) != 0)
                 + " reemplaza=" + ((pedido.banderas & PendingIntent.FLAG_UPDATE_CURRENT) != 0));
     }

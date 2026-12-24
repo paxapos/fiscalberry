@@ -9,8 +9,10 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
-import java.util.Timer;
-import java.util.TimerTask;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Despierta al equipo si el servicio de impresión muere con la pantalla apagada.
@@ -23,6 +25,8 @@ import java.util.TimerTask;
  * El servicio, mientras vive, va posponiendo una alarma. Si muere, nadie la
  * pospone, suena y mantiene despierto al equipo el rato que Android necesita.
  * Con el servicio vivo no suena nunca, así que no gasta batería.
+ *
+ * Suena varias veces, con un tope, por si el reinicio tarda más que una.
  *
  * No inicia el servicio: desde Android 12 una alarma no puede, y el reinicio de
  * Android sí. Si Android tampoco lo reinicia, queda el vigía (ver Vigia). La
@@ -39,33 +43,51 @@ public class Despertador extends BroadcastReceiver {
     /** Android da un minuto para atender un aviso; los primeros reinicios tardan 1, 4 y 16 s. */
     private static final long DESPIERTO_MS = 45 * 1000L;
 
-    private static Timer cuidador;
+    /** Un servicio detenido a propósito no va a volver: no se despierta al equipo para siempre. */
+    private static final int VECES_MAXIMAS = 5;
+    private static final String VEZ = "vez";
+
+    private static ScheduledExecutorService cuidador;
 
     private static PowerManager.WakeLock candado;
 
     /** Desde el proceso del servicio: deja la alarma puesta y la pospone mientras viva. */
-    static synchronized void cuidar(Context contexto) {
+    static void cuidar(Context contexto) {
+        cuidar(contexto, POSPONER_CADA_MS);
+    }
+
+    static synchronized void cuidar(Context contexto, long cadaMs) {
         if (cuidador != null) {
             return;
         }
         final Context app = contexto.getApplicationContext();
-        posponer(app);
-        cuidador = new Timer("despertador", true);
-        cuidador.schedule(new TimerTask() {
+        poner(app, 1);
+        // No un java.util.Timer: usa la hora del equipo, y si alguien la atrasa
+        // deja de correr hasta que el reloj vuelva a donde estaba.
+        cuidador = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable tarea) {
+                Thread hilo = new Thread(tarea, "despertador");
+                hilo.setDaemon(true);
+                return hilo;
+            }
+        });
+        cuidador.scheduleWithFixedDelay(new Runnable() {
             @Override
             public void run() {
-                posponer(app);
+                poner(app, 1);
             }
-        }, POSPONER_CADA_MS, POSPONER_CADA_MS);
+        }, cadaMs, cadaMs, TimeUnit.MILLISECONDS);
     }
 
-    private static void posponer(Context contexto) {
+    /** Pone la alarma, en lugar de la que hubiera. Nunca lanza. */
+    private static void poner(Context contexto, int vez) {
         try {
             if (!EstadoEnDisco.equipoVinculado(EstadoEnDisco.carpeta(contexto))) {
                 return;
             }
             PendingIntent aviso = PendingIntent.getBroadcast(
-                    contexto, 0, new Intent(contexto, Despertador.class),
+                    contexto, 0, new Intent(contexto, Despertador.class).putExtra(VEZ, vez),
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             ((AlarmManager) contexto.getSystemService(Context.ALARM_SERVICE)).setAndAllowWhileIdle(
                     AlarmManager.ELAPSED_REALTIME_WAKEUP,
@@ -77,6 +99,7 @@ public class Despertador extends BroadcastReceiver {
 
     @Override
     public void onReceive(final Context contexto, Intent intent) {
+        final int vez = intent.getIntExtra(VEZ, 1);
         // Mientras el aviso no se da por atendido Android considera activo al
         // proceso; si no, le anularía el candado.
         final PendingResult aviso = goAsync();
@@ -86,7 +109,13 @@ public class Despertador extends BroadcastReceiver {
                 try {
                     if (EstadoEnDisco.equipoVinculado(EstadoEnDisco.carpeta(contexto))) {
                         Log.i(TAG, "El servicio de impresión dejó de correr: equipo despierto "
-                                + "mientras Android lo reinicia");
+                                + "mientras Android lo reinicia (vez " + vez + ")");
+                        // Por si esta no alcanza: con varias muertes seguidas o poca
+                        // memoria, Android demora más el reinicio. Si el servicio
+                        // vuelve, pone la suya en lugar de esta.
+                        if (vez < VECES_MAXIMAS) {
+                            poner(contexto, vez + 1);
+                        }
                         candado = retenerCpu(contexto, "Fiscalberry:Despertador", DESPIERTO_MS);
                         SystemClock.sleep(DESPIERTO_MS);
                     }

@@ -91,6 +91,9 @@ class Plazos:
     impresion: float = 30
     # Desde que matan al proceso del servicio hasta que imprime de nuevo.
     vuelta_del_servicio: float = 120
+    # Lo mismo, si la CPU se durmió antes de que Android lo reiniciara: primero
+    # tiene que sonar la alarma de Despertador.java (hasta 5 minutos y cuarto).
+    vuelta_en_reposo: float = 400
     # Cuánto se deja al equipo en reposo.
     reposo: float = 120
     # Lo que tarda el vigía en actuar una vez que Android lo corre.
@@ -429,8 +432,9 @@ class Etapa:
         self.una_sola_vez("mudo-", ["mudo-1", "mudo-2"])
         informe.bien("notó el corte, volvió sola cuando volvió la red e imprimió lo pendiente")
 
-    def matan_al_servicio(self, trabajo="muerto-1", cuando=""):
+    def matan_al_servicio(self, trabajo="muerto-1", cuando="", plazo=None):
         banco, informe = self.banco, self.informe
+        plazo = plazo or self.plazos.vuelta_del_servicio
         presentaciones = len(banco.conexiones_mqtt_del_equipo())
         anterior = self.equipo.matar_el_servicio()
         if anterior is None:
@@ -442,14 +446,14 @@ class Etapa:
 
         self.esperar("que el proceso del servicio vuelva",
                      lambda: self.equipo.pid_del_servicio() not in (None, anterior),
-                     self.plazos.vuelta_del_servicio)
+                     plazo)
         informe.medir("vuelve el proceso del servicio" + cuando, time.monotonic() - inicio)
-        queda = max(5.0, self.plazos.vuelta_del_servicio - (time.monotonic() - inicio))
+        queda = max(5.0, plazo - (time.monotonic() - inicio))
         self.esperar("que el servicio vuelva a presentarse al broker",
                      lambda: len(banco.conexiones_mqtt_del_equipo()) > presentaciones, queda)
         informe.medir("conectado a MQTT tras la muerte del servicio" + cuando,
                       time.monotonic() - inicio)
-        queda = max(5.0, self.plazos.vuelta_del_servicio - (time.monotonic() - inicio))
+        queda = max(5.0, plazo - (time.monotonic() - inicio))
         self.esperar("imprimir lo que llegó con el servicio muerto",
                      lambda: trabajo in self._impresos(trabajo), queda)
         informe.medir("impreso lo que llegó con el servicio muerto" + cuando,
@@ -946,7 +950,8 @@ class EtapaAndroid(Etapa):
             if esperar(self._esta_en_reposo, 10, 1) is None:
                 raise Falla(f"el equipo no entró en reposo: `force-idle` dijo {respuesta!r}")
             time.sleep(30)
-            self.matan_al_servicio("muerto-en-reposo-1", " (en reposo)")
+            self.matan_al_servicio("muerto-en-reposo-1", " (en reposo)",
+                                   self.plazos.vuelta_en_reposo)
             if not self._esta_en_reposo():
                 raise Falla("el equipo salió del reposo antes de tiempo (reposo profundo {!r}, "
                             "pantalla {})".format(*self._reposo_y_pantalla()))

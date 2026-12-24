@@ -38,6 +38,16 @@ public class Intent {
         return this;
     }
 
+    public Intent putExtra(String clave, int valor) {
+        extras.putString(clave, String.valueOf(valor));
+        return this;
+    }
+
+    public int getIntExtra(String clave, int siNoEsta) {
+        String valor = extras.getString(clave);
+        return valor == null ? siNoEsta : Integer.parseInt(valor);
+    }
+
     public Bundle getExtras() {
         return extras;
     }

@@ -163,7 +163,7 @@ resumen_de() {
     grep -E "ActivityManager.*($PKG|ANR in)|ActivityTaskManager.*$PKG|FATAL EXCEPTION|Fatal signal|AndroidRuntime|WATCHDOG|Watchdog|Scheduling restart|ForegroundService|not allowed|system_server|lowmemorykiller|Zygote *:" \
         "$archivo" | grep -v "avc: " | tail -n 50
     echo "--- $1: la app ---"
-    grep -E " (python|fiscalberryservice|FiscalberryService|FiscalberryBoot|FiscalberryUnpack|FiscalberryVigia|FiscalberryAvisos|FiscalberryEstado) *: " "$archivo" \
+    grep -E " (python|fiscalberryservice|FiscalberryService|FiscalberryBoot|FiscalberryUnpack|FiscalberryVigia|FiscalberryDespertador|FiscalberryAvisos|FiscalberryEstado) *: " "$archivo" \
         | grep -v -E "DEBUG|Checking pattern|avc: " | tail -n 70
 }
 captura() { adb exec-out screencap -p > "$SALIDA/$1.png" 2>/dev/null || true; }
@@ -597,29 +597,57 @@ en_primer_plano() {
 # emulador se duerme de verdad, adb no contesta hasta que suena la alarma de
 # Despertador.java (3 minutos, y Android la puede demorar un par más).
 LIMITE_ADB=360
-# Cuánto durmió la CPU desde que prendió: dice si acá se probó un equipo dormido.
+# Cuántos segundos durmió la CPU desde que prendió ("Total run time: 1h 2m 3s 4ms
+# realtime, 58m 1s 2ms uptime": lo que hay entre los dos). Vacío si no se sabe.
 durmio() {
-    adb shell dumpsys batterystats 2>/dev/null | grep -m1 "Total run time" | sed 's/^ *//'
+    adb shell dumpsys batterystats 2>/dev/null | tr -d '\r' | awk '
+        function segundos(texto,   i, n, partes, total) {
+            n = split(texto, partes, " ")
+            for (i = 1; i <= n; i++) {
+                if (partes[i] ~ /^[0-9]+d$/) total += partes[i] * 86400
+                else if (partes[i] ~ /^[0-9]+h$/) total += partes[i] * 3600
+                else if (partes[i] ~ /^[0-9]+m$/) total += partes[i] * 60
+                else if (partes[i] ~ /^[0-9]+s$/) total += partes[i]
+            }
+            return total + 0
+        }
+        /Total run time:/ {
+            sub(/.*Total run time: */, "")
+            split($0, tiempos, ",")
+            print segundos(tiempos[1]) - segundos(tiempos[2])
+            exit
+        }'
 }
-echo "  CPU antes: $(durmio)"
+SONO_LA_ALARMA="FiscalberryDespertador: El servicio de impresión dejó de correr"
+veces_que_sono() { adb logcat -d 2>/dev/null | sed 's/FiscalberryDespertador *:/FiscalberryDespertador:/' | grep -cF -- "$SONO_LA_ALARMA"; }
+# Python arrancó de nuevo: se mira el archivo, que cuenta. En logcat la línea de
+# la muerte anterior sigue estando.
+volvio() {
+    proceso_vivo "$PROCESO_SERVICIO" && [ "$(veces "$ARRANQUE")" -gt "$antes" ]
+}
+durmio_antes_de_todo="$(durmio)"
 for muerte in 1 2 3; do
     antes="$(veces "$ARRANQUE")"
+    sonaron="$(veces_que_sono)"
     PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
     if [ -z "$PID_SERVICIO" ]; then
         falla "el servicio no estaba corriendo antes de matarlo (vez $muerte)"
         break
     fi
-    adb shell kill -9 "$PID_SERVICIO" >/dev/null 2>&1 || true
     desde=$SECONDS
-    if esperar 400 servicio_arranco_vinculado && esperar 20 en_primer_plano; then
-        bien "Android volvió a levantar el servicio en primer plano (vez $muerte, $((SECONDS - desde)) s)"
+    adb shell kill -9 "$PID_SERVICIO" >/dev/null 2>&1 || true
+    if esperar 400 volvio && esperar 20 en_primer_plano; then
+        tardo=$((SECONDS - desde))
+        como="sin la alarma"
+        [ "$(veces_que_sono)" -gt "$sonaron" ] && como="con la alarma"
+        bien "Android volvió a levantar el servicio en primer plano (vez $muerte, $tardo s, $como)"
     else
         falla "el servicio murió en segundo plano y no volvió a primer plano (vez $muerte)"
         break
     fi
     sleep 10
 done
-echo "  CPU después: $(durmio)"
+proceso_vivo "$PROCESO_SERVICIO" || falla "el servicio se cayó después de la última vez que volvió"
 if ! responde; then
     # Desde afuera, como quien toca el botón de encendido: distingue un equipo
     # dormido (vuelve) de un emulador colgado (no vuelve).
@@ -630,6 +658,25 @@ if ! responde; then
     else
         echo "  aviso: ni con el botón de encendido volvió: el emulador está colgado"
     fi
+fi
+echo "  CPU dormida desde que prendió: ${durmio_antes_de_todo:-?} s antes de matarlo, $(durmio) s después"
+
+# Hay emuladores que no se duermen nunca, y ahí el servicio vuelve sin ayuda. La
+# alarma se prueba igual en todos: con el proceso detenido (no muerto) nadie la
+# pospone y tiene que sonar.
+PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
+sonaron="$(veces_que_sono)"
+sono_otra_vez() { [ "$(veces_que_sono)" -gt "$sonaron" ]; }
+if [ -n "$PID_SERVICIO" ] && adb shell kill -STOP "$PID_SERVICIO" >/dev/null 2>&1; then
+    desde=$SECONDS
+    if esperar 400 sono_otra_vez; then
+        bien "si nadie la pospone, la alarma que cuida al servicio suena ($((SECONDS - desde)) s)"
+    else
+        falla "nadie pospuso la alarma que cuida al servicio y no sonó"
+    fi
+    adb shell kill -CONT "$PID_SERVICIO" >/dev/null 2>&1 || true
+else
+    falla "no se pudo detener el proceso del servicio para probar la alarma que lo cuida"
 fi
 unset LIMITE_ADB
 guardar_logcat segundo-plano
@@ -748,6 +795,11 @@ if [ "$sigue" -eq 1 ]; then
 fi
 captura abierta
 guardar_logcat abierta
+if grep -F FiscalberryDespertador "$SALIDA/logcat-abierta.txt" | con -F "dejó de correr"; then
+    falla "la alarma que cuida al servicio sonó con el servicio vivo"
+else
+    bien "con el servicio vivo la alarma que lo cuida no suena"
+fi
 sistema_estable abierta
 
 # ---------------------------------------------------------------------------
