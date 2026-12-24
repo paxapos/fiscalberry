@@ -2,6 +2,7 @@ package android.app;
 
 import android.Simulador;
 import android.content.Context;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 
 /** Doble de prueba: lo mínimo de android.app.Notification que usa la app. */
@@ -22,6 +23,7 @@ public class Notification {
     boolean soloAvisaUnaVez;
     int avisos;
     PendingIntent alTocarla;
+    Action accion;
 
     /** Solo del doble: una línea para el diario del test. */
     public String descripcion(int id) {
@@ -35,6 +37,7 @@ public class Notification {
                 + " abre=" + (alTocarla != null ? alTocarla.pedido.abre : null)
                 + " inmutable=" + (alTocarla != null
                         && (alTocarla.banderas & PendingIntent.FLAG_IMMUTABLE) != 0)
+                + (accion != null ? " boton=" + accion.titulo + "(" + accion.alTocarla + ")" : "")
                 + " texto=" + titulo + " / " + texto;
     }
 
@@ -50,6 +53,26 @@ public class Notification {
             return porDonde != null && porDonde.importancia >= NotificationManager.IMPORTANCE_DEFAULT;
         }
         return (avisos & DEFAULT_SOUND) != 0;
+    }
+
+    public static class Action {
+
+        CharSequence titulo;
+        PendingIntent alTocarla;
+
+        public static final class Builder {
+
+            private final Action accion = new Action();
+
+            public Builder(Icon icono, CharSequence titulo, PendingIntent alTocarla) {
+                accion.titulo = titulo;
+                accion.alTocarla = alTocarla;
+            }
+
+            public Action build() {
+                return accion;
+            }
+        }
     }
 
     public static class Builder {
@@ -74,6 +97,8 @@ public class Notification {
         public Builder setOnlyAlertOnce(boolean unaVez) { n.soloAvisaUnaVez = unaVez; return this; }
         public Builder setPriority(int prioridad) { n.prioridad = prioridad; return this; }
         public Builder setDefaults(int avisos) { n.avisos = avisos; return this; }
+
+        public Builder addAction(Action accion) { n.accion = accion; return this; }
 
         public Notification build() {
             return n;

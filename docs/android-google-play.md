@@ -45,17 +45,12 @@ de arranque, sin vigía y sin avisos. En un equipo que lo tiene instalado:
 
 - **Después de reiniciar el equipo no imprime** hasta que alguien abre la app,
   en cualquier versión de Android.
-- **En Android 12 o más nuevo, sin "sin restricciones de batería"**, si Android
-  cierra el servicio con la app cerrada o en segundo plano, no vuelve. Android
-  intenta reiniciarlo, pero no le deja pasar a primer plano desde el segundo
-  plano y el proceso se cae. No queda `arranque_rechazado.json` ni aparece la
-  notificación "Fiscalberry no está imprimiendo": lo único que queda es el
-  motivo de salida que el servicio copia al log la próxima vez que arranca
-  (Android 11+). El local deja de imprimir hasta que alguien abre la app.
-- Con la exención de batería dada (hay que tocar «Permitir» en el aviso de la
-  pantalla principal; el diálogo no aparece solo), o en Android 11 o
-  anterior, Android lo reinicia como a cualquier servicio "sticky": casi
-  siempre, pero sin nadie que lo levante o avise las veces que no lo hace.
+- **Si Android cierra el servicio**, lo reinicia como a cualquier servicio
+  "sticky": casi siempre, pero sin nadie que lo levante o avise las veces que no
+  lo hace. Ahí el local deja de imprimir hasta que alguien abre la app; lo único
+  que queda es el motivo de salida que el servicio copia al log la próxima vez
+  que arranca (Android 11+).
+- **Si el servicio se cuelga**, nadie lo reinicia.
 
 Las mejoras de conexión (Socket.IO, MQTT, reintentos, estado en pantalla) son
 Python compartido y sí le llegan, desde la versión siguiente a v3.7.0: los APK de
@@ -82,12 +77,15 @@ que pueden usarla (Android 7.0 o más nuevo) es la que hay que instalar.
 - **Copia de seguridad de Google**: desactivada, y también la copia directa de
   un equipo a otro al estrenar una tablet ("copiar apps y datos"), para que la
   vinculación de un equipo no aparezca en otro.
-- **Si Android reinicia el servicio**: vuelve solo, como al prender el equipo.
-  Desde Android 12, si el usuario no dio el permiso de "sin restricciones de
-  batería" y la app no está a la vista, Android no deja que el servicio vuelva:
-  queda detenido, sin error, hasta que se abra la app
-  (`android_src/.../FiscalberryService.java`). Ya no en silencio: avisa con una
-  notificación y lo deja anotado (ver "El vigía del servicio de impresión").
+- **Si Android reinicia el servicio**: vuelve solo, como al prender el equipo,
+  también con la app en segundo plano y sin que nadie haya tocado un ajuste. Si
+  un equipo no lo dejara volver, queda detenido sin error
+  (`android_src/.../FiscalberryService.java`), avisa con una notificación que
+  trae el botón «Reanudar» y lo deja anotado (ver "El vigía del servicio de
+  impresión").
+- **Si el servicio se cuelga**: a los cinco minutos sin avanzar termina su
+  propio proceso, y Android lo reinicia (`android_src/.../Autocontrol.java`).
+  Dónde se colgó queda en el log.
 - **Vigía**: un trabajo periódico de Android revisa cada 15 minutos que el
   servicio siga corriendo y, si no, lo vuelve a iniciar
   (`android_src/.../Vigia.java`).
@@ -119,7 +117,7 @@ de Android. No usa alarmas exactas ni ninguna biblioteca.
 - **Cada cuánto corre**: cada 15 minutos, que es el mínimo de Android. Es un
   piso, no una garantía: con el equipo quieto, sin cargador y con la pantalla
   apagada (reposo de Android), los trabajos esperan a la próxima ventana de
-  mantenimiento, y a una app sin "sin restricciones de batería" que nadie abre
+  mantenimiento, y a una app que nadie abre
   Android se los va espaciando. Una tablet enchufada no entra en reposo.
 - **Qué mira**: que el equipo esté vinculado (`config.ini`, lo mismo que
   `Configberry.is_comercio_adoptado()`) y si el servicio corre. Lo da por caído
@@ -133,8 +131,7 @@ de Android. No usa alarmas exactas ni ninguna biblioteca.
   - Nada en un equipo sin vincular. Si el equipo se desvincula, el vigía deja
     de estar programado.
   - Detener o matar al servicio. A uno colgado pero vivo (el proceso existe y
-    no escribe su estado) no lo toca: conserva el permiso para estar en primer
-    plano, y matarlo sin "sin restricciones de batería" lo dejaría detenido.
+    no escribe su estado) no lo toca: de eso se ocupa el autocontrol.
   - Insistir: un intento por pasada.
   - Avisar antes de tiempo al prender el equipo. Su trabajo quedó vencido
     mientras el equipo estaba apagado, así que Android lo corre apenas prende, a
@@ -147,17 +144,19 @@ de Android. No usa alarmas exactas ni ninguna biblioteca.
 
 ### Cuando Android no deja iniciar el servicio
 
-Desde Android 12 una app en segundo plano solo puede iniciar un servicio en
-primer plano si el usuario le dio **"sin restricciones de batería"** (o si está
-arrancando el equipo o se acaba de actualizar la app). Sin ese permiso el vigía
-no puede levantar el servicio. Lo mismo le pasa a Android cuando reinicia el
-servicio por su cuenta. Y con la batería de la app en **"Restringida"** Android
+Desde Android 12 una app en segundo plano no puede iniciar un servicio en primer
+plano, salvo que esté arrancando el equipo, se acabe de actualizar la app o
+alguien toque una notificación suya. Por eso ahí el vigía no puede levantar el
+servicio. (El reinicio que hace Android cuando muere el proceso es otra cosa y sí
+está permitido.) Y con la batería de la app en **"Restringida"** Android
 ni siquiera contesta que no: descarta el pedido sin dar un error. En todos esos
 casos:
 
-1. Aparece la notificación **"Fiscalberry no está imprimiendo. Tocá para
-   abrir."** Con la app a la vista Android sí deja iniciar el servicio, y la
-   notificación se va sola cuando arranca.
+1. Aparece la notificación **"Fiscalberry no está imprimiendo"**, con el botón
+   **«Reanudar»**, que inicia el servicio sin abrir la app. Tocar el resto de la
+   notificación abre la app, que también lo inicia. El aviso se va solo cuando
+   el servicio arranca. Con la batería en "Restringida" sale sin el botón:
+   Android cerraría el servicio al rato, y la app explica qué ajuste cambiar.
 2. Queda anotado en `arranque_rechazado.json`, al lado de `service_status.json`
    (en Android, `shared_prefs/Fiscalberry/` dentro de los datos de la app):
 
@@ -175,10 +174,6 @@ casos:
    Cada rechazo pisa al anterior. El Java no lo borra nunca: lo borra el
    servicio de Python cuando Android ya lo tiene corriendo en primer plano.
    En un equipo sin vincular no se escribe ni se avisa nada.
-
-Por eso el permiso de batería es la pieza de la que depende todo lo demás: con
-él, el servicio vuelve solo en la próxima pasada del vigía; sin él, lo más que
-se puede hacer es avisar.
 
 Con la batería en "Restringida" pasa algo más cuando alguien abre la app: el
 servicio arranca, pero Android ignora su paso a primer plano, también sin dar
@@ -274,8 +269,8 @@ cambio que solo toca documentación no lo dispara.
 5. **Prueba el APK en emuladores** con Android 7, 11 y 16
    (`build_tools/probar_en_emulador.sh`): que instala y abre, que sin vincular
    no queda el servicio corriendo, que vinculado el servicio vuelve solo al
-   reiniciar y al actualizar, que si el servicio muere con la app en segundo
-   plano y sin el permiso de batería la app no se cierra con error, que abrir
+   reiniciar y al actualizar, que si el servicio muere o se cuelga con la app en
+   segundo plano vuelve solo y sin que la app se cierre con error, que abrir
    la app justo después de actualizar no rompe nada, que la pantalla abre con
    el servicio ya corriendo sin que un proceso deje afuera al otro, y que con
    la app abierta cinco minutos sin red nada se cae (informa la memoria, los
@@ -312,12 +307,12 @@ pasarela, el broker y la impresora), no de lo que la app dice de sí misma:
   lo nota por los latidos y vuelve sola;
 - Android mata el proceso del servicio: vuelve solo, se conecta e imprime una
   sola vez lo que se publicó mientras estaba muerto, en menos de dos minutos;
-- con la pantalla apagada, desenchufado y en reposo profundo (Doze), con el
-  permiso de batería dado: las conexiones siguen arriba sin reconectar y un
-  trabajo se imprime;
-- con el servicio detenido y sin el permiso de batería, se corre el vigía a
-  mano: o lo vuelve a iniciar o deja el aviso de que no está imprimiendo, sin
-  que nada se cierre con error. En Android 7.0 el comando para correrlo a mano
+- con la pantalla apagada, desenchufado y en reposo profundo (Doze): las
+  conexiones siguen arriba sin reconectar y un trabajo se imprime; y si ahí
+  Android mata al servicio, vuelve solo e imprime lo pendiente;
+- con el servicio detenido, se corre el vigía a mano: o lo vuelve a iniciar o
+  deja el aviso de que no está imprimiendo, sin que nada se cierre con error; en
+  ese caso se toca «Reanudar» y tiene que volver sin abrir la app. En Android 7.0 el comando para correrlo a mano
   no se lo permite a root, así que la prueba lo corre como `shell`; si ahí
   tampoco se puede, esa parte solo se informa;
 - MQTT por TLS con una CA propia: no se presenta a un broker cuyo certificado no
@@ -408,13 +403,10 @@ repositorio:
   imprimiendo con la pantalla apagada). Conviene contar ahí que el servicio
   muestra una notificación fija mientras corre y que la app avisa con otra si
   deja de imprimir.
-- **Excepción de optimización de batería**
-  (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`): Play puede pedir que se justifique.
-  El motivo es que un servidor de impresión tiene que recibir comandas con la
-  pantalla apagada, y que sin esa excepción Android 12+ no deja volver a
-  iniciar el servicio si se detiene con la app en segundo plano.
-- **El vigía no suma nada que declarar**: es un trabajo de `JobScheduler`, sin
-  permisos nuevos ni alarmas exactas.
+- **La batería, el vigía y el autocontrol no suman nada que declarar**: la app no
+  pide quedar fuera del ahorro de batería ni usa alarmas exactas. Si el permiso
+  `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` volviera a aparecer en el manifest (por
+  una biblioteca, por ejemplo), el build se corta.
 - Clasificación de contenido, público al que apunta, capturas de pantalla y
   descripción de la ficha.
 - Las cuentas de desarrollador **personales** creadas desde noviembre de 2023

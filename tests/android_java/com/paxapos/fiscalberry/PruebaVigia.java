@@ -17,13 +17,14 @@ import java.util.Collections;
  *
  *   PruebaVigia <carpeta files> <API de Android> <permitido | denegado> <paso>...
  *
- * `denegado` es Android 12+ con la app en segundo plano y sin el permiso de
- * batería: no deja iniciar el servicio. El equipo lleva rato prendido y el
+ * `denegado` es Android 12+ con la app en segundo plano: no deja iniciar el
+ * servicio. El equipo lleva rato prendido y el
  * servicio de impresión ya corrió desde entonces. Los pasos se dan en orden:
  *
  *   vigia              Android corre el trabajo periódico
  *   boot               el equipo terminó de prender (BootReceiver)
  *   actualizacion      la app se actualizó (BootReceiver)
+ *   aviso-a-mano       la app avisa que no está imprimiendo
  *   otro-aviso         un aviso que el receptor no espera
  *   servicio           la app inicia el servicio de impresión
  *   ya-programado      el vigía quedó programado de antes (sobrevive a reinicios)
@@ -60,6 +61,8 @@ public final class PruebaVigia {
             } else if (paso.equals("actualizacion")) {
                 new BootReceiver().onReceive(
                         new Context(), new Intent(Intent.ACTION_MY_PACKAGE_REPLACED));
+            } else if (paso.equals("aviso-a-mano")) {
+                Avisos.noEstaImprimiendo(new Context());
             } else if (paso.equals("otro-aviso")) {
                 new BootReceiver().onReceive(
                         new Context(), new Intent("android.intent.action.TIME_SET"));

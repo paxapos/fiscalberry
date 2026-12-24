@@ -19,9 +19,7 @@ SIN_AVISO = Aviso("", "", "")
 
 BLUETOOTH = "bluetooth"
 
-# problema -> (frase, botón). La frase dice qué pasa y qué hay que hacer; la de
-# batería explica para qué es el permiso ANTES de que se abra el diálogo del
-# sistema, que recién aparece cuando tocan el botón.
+# problema -> (frase, botón). La frase dice qué pasa y qué hay que hacer.
 TEXTOS = {
     salud.SEGUNDO_PLANO: (
         "Este equipo tiene a Fiscalberry restringida y no la deja imprimir. "
@@ -32,13 +30,9 @@ TEXTOS = {
         "en «{impresora}». Tocá el botón, entrá a Permisos y permití "
         "«Dispositivos cercanos».",
         "Abrir ajustes"),
-    salud.BATERIA: (
-        "Para que las comandas sigan saliendo con la pantalla apagada o la app "
-        "cerrada, Fiscalberry necesita funcionar sin ahorro de batería.",
-        "Permitir"),
     salud.ARRANQUE_RECHAZADO: (
         "Android frenó la impresión mientras Fiscalberry estaba cerrada. "
-        "Tocá el botón y revisá que la batería quede «Sin restricciones».",
+        "Tocá el botón y revisá que la batería no esté en «Restringida».",
         "Revisar"),
     salud.NOTIFICACIONES: (
         "Las notificaciones de Fiscalberry están apagadas: si la impresión se "

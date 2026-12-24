@@ -17,9 +17,9 @@ import java.io.File;
  * startService(): hay que usar startForegroundService(), y el servicio debe
  * mostrar su notificación enseguida (FiscalberryService lo hace en
  * onStartCommand). Desde Android 12 tampoco eso está permitido en segundo
- * plano, salvo al prender el equipo, tras una actualización o si el usuario le
- * dio a la app "sin restricciones de batería". Android 15 lo permite al
- * prender el equipo para servicios de tipo connectedDevice (no para dataSync).
+ * plano, salvo al prender el equipo, tras una actualización o si alguien toca
+ * «Reanudar» en el aviso (ver Avisos). Android 15 lo permite al prender el
+ * equipo para servicios de tipo connectedDevice (no para dataSync).
  */
 final class Arranque {
 
@@ -49,16 +49,21 @@ final class Arranque {
     }
 
     /**
+     * El mismo intent que arma ServiceFiscalberryservice.start(), que es lo que
+     * usa la app al abrirse, más el aviso de quién lo inicia.
+     */
+    static Intent pedido(Context contexto) {
+        return ServiceFiscalberryservice.getDefaultIntent(
+                contexto, "", "Fiscalberry", "Fiscalberryservice", INICIADO_POR_EL_SISTEMA);
+    }
+
+    /**
      * Le pide a Android que inicie el servicio. Devuelve null si Android
      * aceptó el pedido y, si no, por qué no. Nunca lanza.
      */
     static Throwable pedirInicio(Context contexto, String quien) {
         try {
-            // El mismo intent que arma ServiceFiscalberryservice.start(), que es
-            // lo que usa la app al abrirse, más el aviso de quién lo inicia.
-            Intent servicio = ServiceFiscalberryservice.getDefaultIntent(
-                    contexto, "", "Fiscalberry", "Fiscalberryservice",
-                    INICIADO_POR_EL_SISTEMA);
+            Intent servicio = pedido(contexto);
             ComponentName aceptado = Build.VERSION.SDK_INT >= 26
                     ? contexto.startForegroundService(servicio)
                     : contexto.startService(servicio);

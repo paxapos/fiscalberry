@@ -41,10 +41,12 @@ procesos para ahorrar batería.
 │          └──────── service_status.json ◄────────────┘                           │
 │                    config.ini (compartido, con candado entre procesos)          │
 │                                                                                 │
-│  Java (android_src/): BootReceiver · FiscalberryService · Vigia · Despertador   │
+│  Java (android_src/): BootReceiver · FiscalberryService · Vigia ·               │
+│                        Despertador · Autocontrol                                │
 │  • arranca el servicio al prender el equipo y tras una actualización            │
+│  • si el servicio se cuelga, termina su proceso para que Android lo reinicie    │
 │  • cada 15 min revisa que el servicio siga vivo y lo levanta si murió           │
-│  • si Android no deja iniciarlo, avisa «Fiscalberry no está imprimiendo»        │
+│  • si Android no deja iniciarlo, avisa y ofrece «Reanudar»                      │
 └─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -82,39 +84,49 @@ Tres reglas ordenan todo:
 
 | Alternativa | Por qué no |
 |---|---|
-| **Reescribir la capa de conexión en Kotlin/Java** (cliente MQTT nativo en el servicio) | Los cortes que se encontraron estaban en nuestra lógica de reconexión y en cómo se usaba Android, no en el lenguaje. Un cliente nativo necesita el mismo servicio en primer plano, la misma exención de batería y el mismo vigía. Duplicaría el protocolo (escritorio en Python, Android en Kotlin) y el cliente Paho de Android está sin mantenimiento. |
+| **Reescribir la capa de conexión en Kotlin/Java** (cliente MQTT nativo en el servicio) | Los cortes que se encontraron estaban en nuestra lógica de reconexión y en cómo se usaba Android, no en el lenguaje. Un cliente nativo necesita el mismo servicio en primer plano y el mismo vigía. Duplicaría el protocolo (escritorio en Python, Android en Kotlin) y el cliente Paho de Android está sin mantenimiento. |
 | **Despertar al equipo por push (FCM)** en vez de tener una conexión | Los mensajes de alta prioridad que no muestran una notificación al usuario se despriorizan, y un ticket es exactamente eso. Además muchos equipos de punto de venta no traen los servicios de Google. |
 | **WorkManager / tareas periódicas** en vez de servicio permanente | El mínimo es 15 minutos: sirve como vigía (así se usa), no para imprimir una comanda al instante. |
-| **Reescribir la app entera nativa** | Meses de trabajo para volver al mismo diseño (servicio en primer plano + conexión persistente + exención de batería), que es el que usan todas las apps que necesitan entrega instantánea sin FCM. |
+| **Reescribir la app entera nativa** | Meses de trabajo para volver al mismo diseño (servicio en primer plano + conexión persistente), que es el que usan todas las apps que necesitan entrega instantánea sin FCM. |
 | **Mantener el diseño y endurecerlo** (lo que se hizo) | Ataca las causas reales, se prueba con la misma suite en escritorio y Android, y deja el camino abierto para simplificar después (ver «Lo que sigue»). |
 
 ## Qué mantiene vivo al servicio, capa por capa
 
 | Capa | Qué resuelve |
 |---|---|
-| Servicio en primer plano `connectedDevice`, `sticky` | Android no lo trata como proceso en segundo plano y lo reinicia si lo mata. `connectedDevice` puede arrancar al prender el equipo y no tiene el tope de 6 h de `dataSync` (Android 15). |
-| Exención de optimización de batería | Desde Android 12, sin ella Android **no deja volver a iniciar el servicio** si muere con la app en segundo plano (salvo al prender el equipo o tras actualizar la app). Es la pieza de la que depende todo lo demás. Qué cambia durante el reposo está en «La batería y el reposo», abajo. No se pide sola: mientras falte, la pantalla principal muestra un aviso que explica para qué es y un botón «Permitir», que abre el diálogo de Android. **Al instalar hay que tocarlo.** |
+| Servicio en primer plano `connectedDevice`, `sticky` | Android no lo trata como proceso en segundo plano y, si el proceso muere, lo reinicia él mismo en segundos. Ese reinicio está permitido aunque la app esté en segundo plano, sin que el usuario haya tocado ningún ajuste (probado en Android 7, 11 y 16). `connectedDevice` puede arrancar al prender el equipo y no tiene el tope de 6 h de `dataSync` (Android 15). |
+| Autocontrol (`Autocontrol.java`) | Android reinicia un servicio que muere, no uno que se cuelga. Python avisa en cada vuelta que sigue avanzando; si pasa cinco minutos sin hacerlo, un hilo de Java termina el proceso y Android lo reinicia. Dónde estaba cada hilo queda en el log. |
+| Hilos vigilados | El bucle del servicio relanza el hilo de Socket.IO, el de MQTT o el de impresión si alguno muere. |
 | CPU retenida (wake lock parcial) y wifi en alto rendimiento | Con la pantalla apagada el equipo no se duerme con la conexión abierta. Se sueltan al desvincular. |
 | Monitor de red (una consulta por segundo, desde Android 6.0) | Volvió la red → se reintenta ya. Cambió la red → se reciclan los sockets, que quedaron muertos. |
 | Keepalive de TCP y de MQTT, ping de Socket.IO | Una red que deja de responder sin avisar se nota en alrededor de un minuto como mucho ([cuánto tarda en cada caso](conexion-y-estado-del-servicio.md#lo-que-el-sistema-no-avisa)). |
 | `BootReceiver` | Arranca al prender el equipo y después de actualizar la app. |
 | Despertador (alarma inexacta, sin permisos) | Si el servicio muere con la pantalla apagada, el equipo se duerme antes de que Android lo reinicie (cuenta la demora con un reloj que se frena con la CPU). El servicio vivo va posponiendo la alarma; si muere, suena a los 3 a 5 min y mantiene despierto al equipo 45 s, hasta cinco veces. |
-| Vigía (`JobService` cada 15 min, persistente) | Si el servicio murió y Android no lo reinició (gestores de batería de fabricante), lo levanta; si no puede, notifica. |
+| Vigía (`JobService` cada 15 min, persistente) | Si el servicio murió y Android no lo reinició (gestores de batería de fabricante), lo levanta. Desde Android 12, con la app en segundo plano no puede: notifica. |
+| Botón «Reanudar» en ese aviso | Vuelve a iniciar el servicio con un toque, sin abrir la app: tocar una notificación es de los pocos casos en que Android 12+ lo permite. Con la batería «Restringida» no sale: ahí hay que cambiar el ajuste. |
 | Notificación con estado y cartel en la pantalla | Si algo impide imprimir (falta un permiso, batería «Restringida», sin internet), alguien del local se entera sin abrir un log. |
 | Spooler durable + confirmación al broker después de guardar | Un ticket no se pierde por un corte ni por un reinicio; lo que llega mientras el equipo está caído se imprime al volver. |
 
 ### La batería y el reposo
 
-En Android sin modificar, un servicio en primer plano conserva la red y la CPU
-que tenga retenida durante el reposo (Doze), aunque la app no tenga la exención
-de batería. La documentación oficial de Android solo lo garantiza con la
-exención, y algunos fabricantes son más estrictos. Por eso, ante un «de noche
-deja de imprimir», lo primero que hay que mirar es si el proceso murió y no pudo
-volver, no el reposo: la causa queda en el log (ver
-[«Por qué se cayó»](FISCALBERRY_ANDROID_CONTEXT.md#por-qué-se-cayó)).
+La app **no pide** el permiso «sin restricciones de batería»
+(`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`): Google Play lo acepta en muy pocos
+casos, dependía de que alguien tocara «Permitir», y no hace falta.
 
-Esto sale de leer el código de Android; la prueba en emulador de la CI pone el
-equipo en reposo con la exención ya dada, no sin ella.
+- **Durante el reposo (Doze)** un servicio en primer plano conserva la red y la
+  CPU que tenga retenida. La documentación de Android solo lo garantiza con ese
+  permiso, y algunos fabricantes son más estrictos.
+- **Si el proceso muere** con la app en segundo plano, el reinicio lo hace
+  Android y no cuenta como un inicio en segundo plano, que es lo que Android 12
+  prohíbe. Lo prohibido es iniciarlo de cero: por eso el vigía, desde Android
+  12, solo puede avisar y ofrecer «Reanudar».
+
+La prueba en emulador de la CI corre entera sin ese permiso: mata el servicio
+varias veces en segundo plano, lo cuelga, y lo deja en reposo profundo.
+
+Ante un «de noche deja de imprimir», lo primero que hay que mirar es si el
+proceso murió y no volvió: la causa queda en el log (ver
+[«Por qué se cayó»](FISCALBERRY_ANDROID_CONTEXT.md#por-qué-se-cayó)).
 
 ## Permisos
 
@@ -131,20 +143,18 @@ almacenamiento, cámara ni contactos.
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CONNECTED_DEVICE` | El servicio de impresión permanente (Android 9+ / 14+) | Notificación fija |
 | `POST_NOTIFICATIONS` | La notificación del servicio y el aviso «no está imprimiendo» (Android 13+) | Diálogo |
 | `RECEIVE_BOOT_COMPLETED` | Arrancar al prender el equipo; lo necesita también el vigía | No |
-| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Pedir la exención de batería | Diálogo del sistema, recién al tocar «Permitir» en el aviso de la pantalla |
 | `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN` (`neverForLocation`) | Impresoras Bluetooth (Android 12+) | Diálogo «dispositivos cercanos» |
 | `BLUETOOTH`, `BLUETOOTH_ADMIN` (`maxSdkVersion=30`) | Lo mismo en Android 11 o anterior | No |
 | `BIND_JOB_SERVICE` (en el `<service>` del vigía) | Que solo el sistema pueda ejecutar el vigía | No |
 
 Lo que **no** se pide a propósito: `SYSTEM_ALERT_WINDOW`, `SCHEDULE_EXACT_ALARM`,
+`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (ver «La batería y el reposo»),
 `REQUEST_INSTALL_PACKAGES` (Play lo prohíbe: la app se actualiza por la tienda) y
 `ACCESS_LOCAL_NETWORK` (recién hace falta al apuntar a Android 17 / API 37; ver
 «Lo que sigue»).
 
 Para Play Console hay que declarar el servicio en primer plano
-(`connectedDevice`: mantiene la conexión con impresoras de red y Bluetooth) y
-justificar la exención de batería (la función principal de la app —imprimir al
-instante— se rompe sin ella). El paso a paso está en `android-google-play.md`.
+(`connectedDevice`: mantiene la conexión con impresoras de red y Bluetooth). El paso a paso está en `android-google-play.md`.
 
 ## Versión mínima de Android
 
@@ -166,8 +176,8 @@ instante— se rompe sin ella). El paso a paso está en `android-google-play.md`
 Subir el piso a Android 8 (API 26) no agrega ninguna capacidad de conexión; solo
 ahorraría algunas guardas. No se justifica mientras haya equipos con 7.x.
 
-**«Funcionar al 100%» significa:** Android 7.0 o superior, exención de batería
-concedida, notificaciones permitidas y el equipo enchufado. Con el equipo
+**«Funcionar al 100%» significa:** Android 7.0 o superior, notificaciones
+permitidas y el equipo enchufado. Con el equipo
 enchufado Android no entra en reposo; a batería y con la pantalla apagada, desde
 Android 14 ningún modo de retención del wifi evita que el sistema baje su
 consumo, y una comanda puede demorar unos segundos más.
@@ -180,9 +190,9 @@ arranque, vigía ni avisos.
 
 - **Después de reiniciar el equipo** no imprime hasta que alguien abre la app,
   en cualquier versión de Android.
-- **Si Android mata el servicio**, casi siempre lo reinicia él mismo en Android
-  11 o anterior, o con la exención de batería dada. En Android 12 o más nuevo
-  sin la exención no vuelve hasta que alguien abre la app.
+- **Si Android mata el servicio**, casi siempre lo reinicia él mismo. Las veces
+  que no, no vuelve hasta que alguien abre la app.
+- **Si el servicio se cuelga**, nadie lo reinicia.
 - **En ningún caso avisa** que dejó de imprimir.
 
 Recibe las mejoras de conexión, que son Python compartido, pero no las de ciclo
@@ -197,8 +207,8 @@ de negocio: no hay forma de darles el mismo nivel de servicio.
 ## Lo que ningún código resuelve
 
 - **Gestores de batería de fabricantes** (Xiaomi, Huawei, Samsung, etc.) que
-  matan apps por debajo de la API pública. La exención y el vigía cubren la
-  mayoría de los casos; el resto se resuelve en los ajustes del equipo
+  matan apps por debajo de la API pública. El reinicio de Android y el vigía
+  cubren la mayoría de los casos; el resto se resuelve en los ajustes del equipo
   («inicio automático», «sin restricciones»).
 - **«Forzar detención»** desde los ajustes: Android no vuelve a iniciar nada
   hasta que alguien abra la app.
@@ -221,7 +231,7 @@ de negocio: no hay forma de darles el mismo nivel de servicio.
 - **Enlace de la cola del lado del servidor**, para sacar del equipo el paso
   AMQP (puerto 5672) que hoy hace al suscribirse.
 - **Presencia real**: que «en línea» en el panel salga de MQTT (último deseo) y
-  no solo de Socket.IO, y que el servidor reciba la salud del equipo (exención
-  de batería, motivo de la última caída) que hoy solo queda en el log.
+  no solo de Socket.IO, y que el servidor reciba la salud del equipo (batería
+  restringida, motivo de la última caída) que hoy solo queda en el log.
 - **API 37**: al apuntar a Android 17 hará falta declarar `ACCESS_LOCAL_NETWORK`
   para hablar con impresoras de la red local.

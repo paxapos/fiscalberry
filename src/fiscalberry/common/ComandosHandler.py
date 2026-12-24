@@ -944,6 +944,14 @@ def print_status_snapshot():
     return snap
 
 
+def revivir_print_spooler():
+    """Vuelve a levantar el despachador si murió. No crea el spooler si todavía
+    no existe ni reanuda uno detenido."""
+    sp = _print_spooler
+    if sp is not None:
+        sp.revivir_despachador()
+
+
 def get_print_spooler():
     """Spooler durable del proceso (uno solo, se crea al primer uso).
 

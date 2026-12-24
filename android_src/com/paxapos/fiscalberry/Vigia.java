@@ -32,10 +32,8 @@ import java.util.List;
  *
  *  - Nada en un equipo sin vincular: ni iniciar el servicio ni seguir
  *    programado.
- *  - Detener o matar al servicio. Si está colgado pero vivo no lo toca, y
- *    eso es lo correcto: un servicio que se mata sin "sin restricciones de
- *    batería" no puede volver (Android 12+), y de andar mal pasaría a no
- *    andar.
+ *  - Detener o matar al servicio. Si está colgado pero vivo no lo toca: de
+ *    eso se ocupa el propio proceso (ver Autocontrol).
  *  - Insistir. Si Android no deja iniciarlo, avisa con una notificación (ver
  *    Arranque.rechazado) y espera a la próxima pasada.
  *  - Avisar antes de tiempo al prender el equipo, cuando puede correr antes

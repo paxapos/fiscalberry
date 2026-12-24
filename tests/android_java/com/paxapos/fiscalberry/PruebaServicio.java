@@ -20,6 +20,9 @@ import java.io.File;
  *   reinicio-restringido        lo reinicia Android con la batería en "Restringida"
  *   reinicio-sin-candado        lo reinicia Android, que no deja retener la CPU
  *   app-sin-lista-de-servicios  lo inicia la app y Android no informa sus servicios
+ *   app-dos-veces               ídem que app, y con el servicio corriendo se lo vuelve a pedir
+ *   app-restringida-y-se-arregla  ídem que app-restringida; le sacan la restricción
+ *                               y se lo vuelve a pedir
  *
  * Imprime, de a una por línea, las cosas que hizo el servicio.
  */
@@ -45,12 +48,17 @@ public final class PruebaServicio {
             };
         }
         Simulador.bateriaRestringida = caso.endsWith("-restringida")
-                || caso.endsWith("-restringido");
+                || caso.endsWith("-restringido") || caso.equals("app-restringida-y-se-arregla");
         Simulador.niegaElCandado = caso.equals("reinicio-sin-candado");
         Simulador.informaLosServicios = !caso.equals("app-sin-lista-de-servicios");
 
         servicio.onStartCommand(pedido, 0, 1);
         servicio.esperarAPython();
+        if (caso.equals("app-dos-veces") || caso.equals("app-restringida-y-se-arregla")) {
+            Simulador.bateriaRestringida = false;
+            Simulador.diario.add("-- otra vez");
+            servicio.onStartCommand(pedido, 0, 2);
+        }
         Simulador.imprimirDiario();
     }
 }

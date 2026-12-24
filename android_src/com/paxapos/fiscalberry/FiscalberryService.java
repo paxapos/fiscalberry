@@ -47,6 +47,8 @@ public class FiscalberryService extends PythonService {
     /** Android no dejó pasar el servicio a primer plano: no hay que arrancar Python. */
     private volatile boolean sinPrimerPlano = false;
 
+    private boolean iniciado = false;
+
     /**
      * python-for-android lanza el hilo de Python y después pide el primer
      * plano. El hilo espera acá a que eso se resuelva: si Android dice que no,
@@ -84,7 +86,16 @@ public class FiscalberryService extends PythonService {
                 intent = delSistema;
             }
         }
-        return super.onStartCommand(intent, flags, startId);
+        boolean yaCorria = iniciado;
+        iniciado = true;
+        int respuesta = super.onStartCommand(intent, flags, startId);
+        if (yaCorria && androidIgnoroElPrimerPlano()) {
+            // python-for-android no vuelve a pedir el primer plano. Hay que
+            // hacerlo: Android cierra con error al servicio que no contesta un
+            // pedido de inicio, y puede que ahora sí lo deje.
+            doStartForeground(null);
+        }
+        return respuesta;
     }
 
     @Override
@@ -93,16 +104,16 @@ public class FiscalberryService extends PythonService {
             startForeground(Avisos.ID_DEL_SERVICIO, Avisos.delServicio(this));
         } catch (RuntimeException e) {
             // Desde Android 12 una app en segundo plano no puede pasar un
-            // servicio a primer plano (ForegroundServiceStartNotAllowedException)
-            // salvo excepciones como "sin restricciones de batería". Pasa cuando
-            // Android reinicia el servicio y el usuario no dio ese permiso. Sin
-            // atajarla, la app se cierra con error, Android reintenta y se
-            // vuelve a cerrar. Un servicio de impresión que no está en primer
-            // plano no dura: mejor detenerlo ahora, sin error. Pero no en
-            // silencio: queda anotado y se avisa que hay que abrir la app.
+            // servicio a primer plano (ForegroundServiceStartNotAllowedException).
+            // Cuando lo reinicia Android tras morir el proceso sí lo deja, pero
+            // no es algo que prometa en todos los equipos. Sin atajarla, la app
+            // se cierra con error, Android reintenta y se vuelve a cerrar. Un
+            // servicio de impresión que no está en primer plano no dura: mejor
+            // detenerlo ahora, sin error. Pero no en silencio: queda anotado y
+            // se avisa.
             sinPrimerPlano = true;
             Log.e(TAG, "Android no dejó pasar el servicio de impresión a primer plano: "
-                    + "queda detenido hasta que se abra la app", e);
+                    + "queda detenido hasta que se toque «Reanudar» o se abra la app", e);
             Arranque.rechazado(this, "servicio", e);
             stopSelf();
             return;

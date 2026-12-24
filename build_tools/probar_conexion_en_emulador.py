@@ -49,6 +49,7 @@ import sys
 import time
 import uuid as _uuid
 from dataclasses import dataclass
+from xml.etree import ElementTree
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -64,6 +65,8 @@ ID_DEL_VIGIA = 4801
 # Los números de las dos notificaciones de la app (Avisos.java).
 NOTIFICACION_DEL_SERVICIO = 1
 NOTIFICACION_NO_ESTA_IMPRIMIENDO = 2
+TITULO_NO_ESTA_IMPRIMIENDO = "Fiscalberry no está imprimiendo"
+VOLCADO_DE_PANTALLA = "/data/local/tmp/fiscalberry-pantalla.xml"
 # Cómo ve el emulador a la máquina que lo corre (su 127.0.0.1).
 DIRECCION_DEL_ANFITRION = "10.0.2.2"
 TENANT = "emulador-ci"
@@ -589,6 +592,22 @@ def notificacion_publicada(volcado, paquete, numero):
         publicadas.group(1)))
 
 
+def nodos_en_pantalla(volcado):
+    """Lo que hay en un volcado de `uiautomator dump`: texto, id y centro."""
+    try:
+        raiz = ElementTree.fromstring(volcado.strip())
+    except ElementTree.ParseError:
+        return []
+    nodos = []
+    for nodo in raiz.iter("node"):
+        limites = [int(n) for n in re.findall(r"\d+", nodo.get("bounds", ""))]
+        if len(limites) == 4:
+            nodos.append({"texto": nodo.get("text", ""), "id": nodo.get("resource-id", ""),
+                          "x": (limites[0] + limites[2]) // 2,
+                          "y": (limites[1] + limites[3]) // 2})
+    return nodos
+
+
 def vigia_programado(volcado):
     """¿`dumpsys jobscheduler` lista el trabajo del vigía entre los registrados?"""
     return re.search(rf"^\s*JOB #\S+/{ID_DEL_VIGIA}: .*\.Vigia\b", volcado, re.M) is not None
@@ -744,6 +763,27 @@ class EquipoAndroid:
         self.adb.shell(f"am start -n {ACTIVIDAD}")
 
     # -- lo que solo se puede mirar en Android ---------------------------------
+
+    def tocar_en_las_notificaciones(self, boton, titulo):
+        """Despliega las notificaciones y toca ese botón de la que lleva ese
+        título, como lo haría una persona. Si está plegada, primero la abre."""
+        nodos = []
+        for _ in range(5):
+            self.adb.shell("cmd statusbar expand-notifications")
+            time.sleep(2)
+            self.adb.shell(f"uiautomator dump {VOLCADO_DE_PANTALLA}")
+            nodos = nodos_en_pantalla(self.adb.shell(f"cat {VOLCADO_DE_PANTALLA}"))
+            blanco = [n for n in nodos if n["texto"].lower() == boton.lower()]
+            if not blanco:
+                aviso = [n for n in nodos if n["texto"] == titulo]
+                blanco = sorted((n for n in nodos if aviso and n["id"].endswith("/expand_button")),
+                                key=lambda n: abs(n["y"] - aviso[0]["y"]))
+            if blanco:
+                self.adb.shell(f"input tap {blanco[0]['x']} {blanco[0]['y']}")
+                if blanco[0]["texto"].lower() == boton.lower():
+                    return
+        raise Falla(f"no se encontró el botón «{boton}» en las notificaciones; a la vista: "
+                    f"{[n['texto'] for n in nodos if n['texto']]}")
 
     def volcar(self, servicio, limite=60):
         return self.adb.shell(f"dumpsys {servicio}", limite)
@@ -1041,11 +1081,17 @@ class EtapaAndroid(Etapa):
                                 "'no está imprimiendo'")
                 informe.bien("Android no dejó iniciar el servicio: quedó el aviso de 'no está "
                              "imprimiendo' y el rechazo anotado para la pantalla")
-                # Lo que haría quien ve el aviso: abrir la app.
-                equipo.abrir_la_app()
-                self.esperar("que al abrir la app el servicio arranque",
-                             lambda: equipo.pid_del_servicio() is not None,
+                # Lo que haría quien ve el aviso. La app sigue cerrada.
+                equipo.tocar_en_las_notificaciones("Reanudar", TITULO_NO_ESTA_IMPRIMIENDO)
+                self.esperar("que al tocar «Reanudar» el servicio arranque en primer plano",
+                             lambda: equipo.pid_del_servicio() is not None
+                             and "isForeground=true" in equipo.volcar(f"activity services {PKG}"),
                              self.plazos.vuelta_del_servicio)
+                self.esperar("que el aviso se vaya al volver el servicio",
+                             lambda: not notificacion_publicada(
+                                 equipo.volcar("notification"), PKG,
+                                 NOTIFICACION_NO_ESTA_IMPRIMIENDO), 30)
+                informe.bien("«Reanudar» inició el servicio sin abrir la app")
             self.esperar("que el servicio vuelva a presentarse al broker",
                          lambda: len(banco.conexiones_mqtt_del_equipo()) > presentaciones,
                          self.plazos.vuelta_del_servicio)
@@ -1058,6 +1104,7 @@ class EtapaAndroid(Etapa):
                              lambda: "arranque_rechazado.json" not in adb.shell(f"ls '{carpeta}'"),
                              30)
         finally:
+            adb.shell("cmd statusbar collapse")
             if equipo.pid_del_servicio() is None:
                 equipo.abrir_la_app()
 

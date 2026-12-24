@@ -15,10 +15,10 @@ import java.nio.charset.StandardCharsets;
  *
  * Al prender el equipo hay dos que quieren iniciarlo: el receptor
  * (BootReceiver), al que Android se lo permite, y el vigía, cuyo trabajo quedó
- * vencido mientras el equipo estaba apagado y al que, sin "sin restricciones
- * de batería", Android se lo niega. Android no dice cuál corre primero. Si es
- * el vigía, que le digan que no todavía no significa nada: falta el receptor.
- * Avisar ahí que no se está imprimiendo es una falsa alarma en cada encendido.
+ * vencido mientras el equipo estaba apagado y al que, desde Android 12, se lo
+ * niega. Android no dice cuál corre primero. Si es el vigía, que le digan que no
+ * todavía no significa nada: falta el receptor. Avisar ahí que no se está
+ * imprimiendo es una falsa alarma en cada encendido.
  *
  * Por eso el vigía deja pasar, una sola vez, el "no" que recibe en un arranque
  * del equipo en el que todavía no le tocó a nadie más. Si el receptor no llega

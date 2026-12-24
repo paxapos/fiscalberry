@@ -129,6 +129,10 @@ class MqttFalso:
         self.adelantos = []
         self.reconexiones = []
         self.stops = 0
+        self.revisiones = 0
+
+    def revivir(self):
+        self.revisiones += 1
 
     def estado(self):
         return {

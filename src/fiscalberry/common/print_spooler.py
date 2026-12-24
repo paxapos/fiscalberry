@@ -484,7 +484,7 @@ class DurablePrintSpooler:
             return False
         is_new = cur.rowcount > 0
         if is_new:
-            self._revivir_despachador()
+            self.revivir_despachador()
             self._wake.set()
             logger.info("Spooler: job %s encolado (impresora=%s)", job_id, printer_name)
         else:
@@ -650,7 +650,7 @@ class DurablePrintSpooler:
                                         name="print-spooler", daemon=True)
         self._worker.start()
 
-    def _revivir_despachador(self):
+    def revivir_despachador(self):
         """Vuelve a levantar el despachador si murió sin que nadie lo parara.
 
         _run ataja cualquier Exception, así que no debería pasar; pero sin

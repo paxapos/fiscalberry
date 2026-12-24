@@ -57,6 +57,8 @@ def bucle(monkeypatch):
     equipo.libreto = []
     equipo.pasos = []
     equipo.proveedores = []
+    equipo.avisos_de_vuelta = []
+    equipo.latidos = 0
     equipo.error = RuntimeError("sio_host no configurado en config.ini")
     equipo.reloj = 1000.0
     equipo.duracion = 0          # lo que dura cada corrida de los servicios
@@ -79,6 +81,10 @@ def bucle(monkeypatch):
         @staticmethod
         def agregar_al_estado(clave, proveedor):
             equipo.proveedores.append((clave, proveedor, len(equipo.pasos)))
+
+        @staticmethod
+        def avisar_en_cada_vuelta(aviso):
+            equipo.avisos_de_vuelta.append(aviso)
 
         @staticmethod
         def publicar_espera(motivo, segundos, desde):
@@ -119,6 +125,13 @@ def bucle(monkeypatch):
     monkeypatch.setattr(service, "ServiceController", Controlador)
     monkeypatch.setattr(service, "Reintentos", Reintentos)
     monkeypatch.setattr(service, "service_controller", None)
+
+    class Autocontrol:
+        @staticmethod
+        def latir():
+            equipo.latidos += 1
+
+    monkeypatch.setattr(service, "_autocontrol", Autocontrol)
     equipo.salud = _Salud()
 
     def dormir(segundos):
@@ -314,6 +327,101 @@ def test_la_salud_va_en_el_estado_aunque_el_controlador_no_se_llegue_a_armar(buc
     bucle.correr()
 
     assert bucle.proveedores == [("salud", bucle.salud.leer, bucle.pasos.index("armar"))]
+
+
+# ---------------------------------------------------------------------------
+# Quién avisa que el servicio avanza (ver test_autocontrol_android.py)
+# ---------------------------------------------------------------------------
+
+def test_el_controlador_late_en_cada_vuelta(bucle):
+    bucle.libreto = ["error"]
+
+    bucle.correr()
+
+    assert bucle.avisos_de_vuelta == [service.latir]
+
+
+def test_mientras_espera_para_volver_a_arrancar_tambien_late(bucle):
+    bucle.libreto = ["error"]
+
+    bucle.correr()
+
+    # Uno por cada vuelta del bucle (la segunda corta el test) y uno por siesta.
+    assert bucle.latidos == 2 + len(bucle.siestas)
+
+
+def test_deteniendo_los_servicios_no_late(bucle, monkeypatch):
+    """Todo lo que se detiene tiene plazo: si no termina nunca, es un cuelgue."""
+    latidos = []
+
+    def detener(self):
+        latidos.append(bucle.latidos)
+
+    monkeypatch.setattr(service.ServiceController, "detener_para_reiniciar", detener)
+    monkeypatch.setattr(service.ServiceController, "reset_singleton",
+                        staticmethod(lambda: latidos.append(bucle.latidos)))
+    bucle.libreto = ["reinicio"]
+
+    bucle.correr()
+
+    # Lo tercero es la corrida que corta el test.
+    assert latidos[:2] == [1, 1]
+
+
+def test_sin_poder_leer_la_configuracion_al_arrancar_late(bucle):
+    respuestas = [None, None, True]
+
+    class Vinculacion:
+        def consultar(self):
+            return respuestas.pop(0)
+
+    class Reintentos:
+        def esperar(self, parar):
+            pass
+
+    service.Reintentos = Reintentos     # el fixture lo repone
+    service.esperar_a_saber_si_esta_vinculado(Vinculacion(), lambda: None)
+
+    assert bucle.latidos == 3
+
+
+def test_sin_autocontrol_latir_no_hace_nada(monkeypatch):
+    """El APK de GitHub, o si no se lo pudo iniciar."""
+    monkeypatch.setattr(service, "_autocontrol", None)
+
+    service.latir()
+
+
+def test_si_el_autocontrol_no_se_puede_iniciar_el_servicio_sigue(monkeypatch, caplog):
+    def no_esta(nombre):
+        raise RuntimeError("java.lang.ClassNotFoundException: " + nombre)
+
+    monkeypatch.setattr(service, "_autocontrol", None)
+    monkeypatch.setattr(service, "_servicio", object)
+    monkeypatch.setattr(service, "autoclass", no_esta)
+
+    service.iniciar_autocontrol()
+
+    assert service._autocontrol is None
+    assert "ClassNotFoundException" in caplog.text
+
+
+def test_el_autocontrol_vigila_a_este_servicio(monkeypatch):
+    vigilados = []
+
+    class Autocontrol:
+        vigilar = vigilados.append
+
+    del_proceso = object()
+    monkeypatch.setattr(service, "_autocontrol", None)
+    monkeypatch.setattr(service, "_servicio", lambda: del_proceso)
+    monkeypatch.setattr(service, "autoclass", lambda nombre: {
+        "com.paxapos.fiscalberry.Autocontrol": Autocontrol}[nombre])
+
+    service.iniciar_autocontrol()
+
+    assert vigilados == [del_proceso]
+    assert service._autocontrol is Autocontrol
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +824,10 @@ def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(
 
         @staticmethod
         def agregar_al_estado(clave, proveedor):
+            pass
+
+        @staticmethod
+        def avisar_en_cada_vuelta(aviso):
             pass
 
         def start(self):

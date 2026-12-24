@@ -20,9 +20,6 @@ Son tres pasos, porque no todos pueden correr en el mismo hilo:
   3. `anotar()` guarda lo que se pidió, cuando contestaron. Escribe un
      archivo: fuera del hilo de la pantalla.
 
-El permiso de batería no pasa por acá: se pide desde el aviso de la pantalla
-principal, cuando la persona toca el botón (ver salud_en_pantalla).
-
 Como el diálogo no vuelve, un permiso rechazado tiene que verse de otra forma:
 `impresora_bluetooth_sin_permiso()` le dice a la pantalla cuándo avisar que
 una impresora Bluetooth no va a imprimir por eso.

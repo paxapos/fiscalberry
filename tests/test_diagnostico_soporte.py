@@ -336,7 +336,7 @@ def test_el_servicio_dice_si_android_lo_puede_cortar(monkeypatch):
 
     assert sr._lineas_del_servicio() == [
         "Servicio: conectado al servidor (MQTT: sí); "
-        "Android puede cortarlo: segundo_plano, bateria"]
+        "Android puede cortarlo: segundo_plano"]
 
 
 @pytest.mark.parametrize("salud", [
@@ -371,7 +371,7 @@ def test_con_el_servicio_muerto_la_salud_se_lee_del_equipo(monkeypatch):
     servicio, rechazo = sr._lineas_del_servicio()
 
     assert servicio == ("Servicio: sin datos recientes del servicio; "
-                        "Android puede cortarlo: bateria, arranque_rechazado")
+                        "Android puede cortarlo: arranque_rechazado")
     assert rechazo.startswith("Arranque rechazado: ")
     assert "origen: vigia" in rechazo
     assert "ForegroundServiceStartNotAllowedException" in rechazo

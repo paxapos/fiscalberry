@@ -143,6 +143,43 @@ def _conectado(handler, datos=None):
 
 
 # ---------------------------------------------------------------------------
+# El hilo de conexión que muere
+# ---------------------------------------------------------------------------
+
+def test_si_el_hilo_de_conexion_muere_se_lo_vuelve_a_levantar(handler, monkeypatch, caplog):
+    """No conectaba más hasta que el servidor repitiera la configuración."""
+    class Muerte(BaseException):
+        pass
+
+    def morir(consumer):
+        raise Muerte()
+
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+    ConsumerFalso.al_atender = morir
+    handler.configurar(_del_servidor(host="otro.ejemplo.com"))
+    assert _esperar(lambda: ConsumerFalso.creados and not _hilos_del_consumer())
+    ConsumerFalso.al_atender = None
+
+    handler.revivir()
+
+    assert _esperar(lambda: len(ConsumerFalso.creados) == 2)
+    assert ConsumerFalso.creados[1].host == "otro.ejemplo.com"
+    assert "no estaba corriendo" in caplog.text
+
+
+def test_revivir_no_toca_una_conexion_que_anda_ni_una_detenida(handler):
+    handler.revivir()
+    consumer = _conectado(handler)
+    handler.revivir()
+    assert handler.esta_conectado() and ConsumerFalso.creados == [consumer]
+
+    handler.stop(timeout=2)
+    handler.revivir()
+
+    assert _hilos_del_consumer() == [] and ConsumerFalso.creados == [consumer]
+
+
+# ---------------------------------------------------------------------------
 # Estado
 # ---------------------------------------------------------------------------
 

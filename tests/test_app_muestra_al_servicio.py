@@ -745,14 +745,14 @@ def test_en_escritorio_al_desvincular_se_vuelve_a_vincular_y_se_detiene(armar):
 # ---------------------------------------------------------------------------
 
 def test_al_abrir_la_app_se_avisa_lo_que_puede_frenar_la_impresion(armar, android):
-    android.lectura = {**SANO, "sin_restriccion_de_bateria": False, "notificaciones": False}
+    android.lectura = {**SANO, "segundo_plano_restringido": True, "notificaciones": False}
     app, _, _ = armar(android=True)
 
     app.on_start()
     _esperar_a_android(app)
 
-    assert "batería" in app.salud_mensaje
-    assert app.salud_boton == "Permitir"
+    assert "Batería" in app.salud_mensaje
+    assert app.salud_boton == "Abrir ajustes"
     assert android.lecturas_en and android.lecturas_en[0] is not threading.current_thread()
 
 
@@ -942,9 +942,9 @@ def test_en_un_equipo_real_el_dialogo_de_permisos_se_abre(
     assert json.loads(marca.read_text()) == sorted([bluetooth, avisos])
 
 
-def test_el_permiso_de_bateria_solo_se_pide_cuando_tocan_el_boton(armar, android):
-    """Nada de diálogos del sistema encimados al abrir la app."""
-    android.lectura = {**SANO, "sin_restriccion_de_bateria": False}
+def test_los_ajustes_solo_se_abren_cuando_tocan_el_boton(armar, android):
+    """Nada de pantallas del sistema encimadas al abrir la app."""
+    android.lectura = {**SANO, "segundo_plano_restringido": True}
     app, _, _ = armar(android=True)
 
     app.on_start()
@@ -954,14 +954,13 @@ def test_el_permiso_de_bateria_solo_se_pide_cuando_tocan_el_boton(armar, android
     app.resolver_problema_de_salud()
     _esperar_a_android(app)
 
-    assert [problema for problema, _ in android.ajustes] == ["bateria"]
+    assert [problema for problema, _ in android.ajustes] == ["segundo_plano"]
     assert android.ajustes[0][1] is not threading.current_thread()
 
 
 def test_dos_toques_seguidos_en_el_aviso_abren_un_solo_ajuste(armar, android):
-    """Con dos pedidos quedaban dos pantallas de ajustes (o dos diálogos de
-    batería) una encima de la otra."""
-    android.lectura = {**SANO, "sin_restriccion_de_bateria": False}
+    """Con dos pedidos quedaban dos pantallas de ajustes una encima de la otra."""
+    android.lectura = {**SANO, "segundo_plano_restringido": True}
     android.abrir_espera_a = threading.Event()
     app, _, _ = armar(android=True)
     app.on_start()
@@ -1006,7 +1005,7 @@ def test_si_abrir_el_ajuste_falla_el_boton_no_queda_trabado(armar, android, monk
 
 
 def test_al_volver_de_los_ajustes_con_el_problema_resuelto_el_aviso_se_va(armar, android):
-    android.lectura = {**SANO, "sin_restriccion_de_bateria": False}
+    android.lectura = {**SANO, "segundo_plano_restringido": True}
     app, _, _ = armar(android=True)
     app.on_start()
     _esperar_a_android(app)
@@ -1057,7 +1056,7 @@ def test_cuando_el_servicio_logra_arrancar_el_aviso_de_rechazo_se_va(armar, andr
 
 def test_en_escritorio_no_hay_avisos_de_android(armar, android):
     app, servicio, _ = armar(android=False)
-    servicio.estado = _estado(salud={**SANO, "sin_restriccion_de_bateria": False})
+    servicio.estado = _estado(salud={**SANO, "segundo_plano_restringido": True})
 
     app.refresh_system_insets()
     app._sondear()

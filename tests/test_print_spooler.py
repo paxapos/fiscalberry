@@ -281,6 +281,40 @@ def test_stop_con_un_trabajo_que_no_termina_avisa_y_no_cierra_la_base(db_path, c
         con.close()
 
 
+def test_sin_despachador_revivirlo_saca_lo_que_quedo_pendiente(db_path):
+    """Lo revisa el bucle del servicio: un reintento pendiente no puede quedar
+    esperando a que entre un ticket nuevo."""
+    intentos = []
+
+    def print_fn(ticket):
+        intentos.append(ticket)
+        if len(intentos) == 1:
+            raise RuntimeError("impresora offline")
+
+    sp = DurablePrintSpooler(print_fn, db_path=db_path, base_delay=0.5, idle_wait=0.05)
+    try:
+        sp.enqueue("job-1", {"x": 1}, "printerA")
+        assert _wait_until(lambda: len(intentos) == 1 and sp.printing_count() == 0)
+        sp._parar.set()             # como si el despachador hubiera muerto solo
+        sp._worker.join(timeout=2)
+        assert not _wait_until(lambda: len(intentos) > 1, timeout=0.8)
+
+        sp.revivir_despachador()
+
+        assert _wait_until(lambda: len(intentos) == 2)
+    finally:
+        sp.stop(timeout=2.0)
+
+
+def test_revivir_no_reanuda_un_spooler_detenido(db_path):
+    sp = DurablePrintSpooler(lambda ticket: None, db_path=db_path, idle_wait=0.05)
+    sp.stop(timeout=2.0)
+
+    sp.revivir_despachador()
+
+    assert not sp._worker.is_alive()
+
+
 # ---------------------------------------------------------------------------
 # Regresión #166: discard_all() / retry_now() sin romper la dedup.
 # ---------------------------------------------------------------------------

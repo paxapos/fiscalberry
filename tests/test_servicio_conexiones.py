@@ -114,6 +114,7 @@ def controlador(monkeypatch):
     ctrl._reloj = reloj
     ctrl._reciclado_sin_start_rabbit = sc._Dosificador(30, 300, reloj=reloj)
     ctrl._reciclado_por_credenciales = sc._Dosificador(30, 300, reloj=reloj)
+    ctrl._revision_de_hilos = sc._Dosificador(10, 10, reloj=reloj)
     ctrl.reloj = reloj
     ctrl.hilos = []
 
@@ -227,6 +228,46 @@ def test_se_puede_volver_a_arrancar_despues_de_detener(controlador):
     controlador.arrancar()
 
     assert esperar_hasta(lambda: controlador.sio.intentos > intentos)
+
+
+# --- los hilos ------------------------------------------------------------------
+
+
+def test_revisa_cada_diez_segundos_que_sigan_los_hilos_de_mqtt_y_de_impresion(
+        controlador, monkeypatch):
+    impresion = []
+    monkeypatch.setattr("fiscalberry.common.ComandosHandler.revivir_print_spooler",
+                        lambda: impresion.append(True))
+    mqtt = controlador.sio.rabbit_handler
+
+    for _ in range(31):
+        controlador._dar_una_vuelta()
+        controlador.reloj.avanzar(1)
+
+    assert mqtt.revisiones == len(impresion) == 4
+
+
+@pytest.fixture
+def vueltas(monkeypatch):
+    avisos = []
+    monkeypatch.setattr(sc.ServiceController, "_aviso_de_vuelta", None)
+    sc.ServiceController.avisar_en_cada_vuelta(lambda: avisos.append(True))
+    return avisos
+
+
+def test_avisa_en_cada_vuelta_que_sigue_avanzando(controlador, vueltas):
+    controlador.arrancar()
+
+    assert esperar_hasta(lambda: len(vueltas) >= 5)
+
+
+def test_sin_conexion_tambien_avanza(controlador, vueltas):
+    """Reiniciar el proceso porque no hay red no arregla nada."""
+    controlador.sio.rabbit_handler.conectado = False
+
+    controlador._dar_una_vuelta()
+
+    assert len(vueltas) == 1
 
 
 # --- la red ---------------------------------------------------------------------

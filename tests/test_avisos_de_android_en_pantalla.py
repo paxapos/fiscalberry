@@ -34,7 +34,6 @@ def test_lo_que_no_se_sabe_no_se_muestra_como_problema():
 
 @pytest.mark.parametrize("cambio, problema", [
     ({"segundo_plano_restringido": True}, salud.SEGUNDO_PLANO),
-    ({"sin_restriccion_de_bateria": False}, salud.BATERIA),
     ({"arranque_rechazado": {"ts": 1.0, "origen": "vigia", "motivo": "x"}},
      salud.ARRANQUE_RECHAZADO),
     ({"notificaciones": False}, salud.NOTIFICACIONES),
@@ -53,15 +52,13 @@ def test_con_varios_problemas_se_muestra_el_mas_grave():
 
     assert salud_en_pantalla.aviso_para(todo_mal).problema == salud.SEGUNDO_PLANO
     sin_el_peor = {**todo_mal, "segundo_plano_restringido": False}
-    assert salud_en_pantalla.aviso_para(sin_el_peor).problema == salud.BATERIA
+    assert salud_en_pantalla.aviso_para(sin_el_peor).problema == salud.ARRANQUE_RECHAZADO
 
 
-def test_el_aviso_de_bateria_explica_para_que_es_antes_de_pedir_nada():
-    """Google Play pide que el usuario sepa por qué antes del diálogo del sistema."""
-    aviso = salud_en_pantalla.aviso_para({**SANO, "sin_restriccion_de_bateria": False})
+def test_no_se_le_pide_a_nadie_que_saque_el_ahorro_de_bateria():
+    recien_instalada = {**SANO, "sin_restriccion_de_bateria": False}
 
-    assert "batería" in aviso.mensaje
-    assert "imprim" in aviso.mensaje or "comandas" in aviso.mensaje
+    assert salud_en_pantalla.aviso_para(recien_instalada) == salud_en_pantalla.SIN_AVISO
 
 
 def test_los_textos_son_para_la_caja_no_para_un_programador():
@@ -101,15 +98,15 @@ def test_cada_aviso_sabe_que_pantalla_de_android_lo_arregla():
     """El permiso de Bluetooth se da en los datos de la app, la misma pantalla
     que arregla la batería restringida."""
     assert salud_en_pantalla.ajuste_de(salud_en_pantalla.BLUETOOTH) == salud.SEGUNDO_PLANO
-    for problema in (salud.SEGUNDO_PLANO, salud.BATERIA, salud.ARRANQUE_RECHAZADO,
-                     salud.NOTIFICACIONES):
+    for problema in (salud.SEGUNDO_PLANO, salud.ARRANQUE_RECHAZADO, salud.NOTIFICACIONES):
         assert salud_en_pantalla.ajuste_de(problema) == problema
 
 
 def test_un_problema_que_la_pantalla_no_conoce_no_rompe():
 
     assert salud_en_pantalla.aviso_de(["algo_nuevo"]) == salud_en_pantalla.SIN_AVISO
-    assert salud_en_pantalla.aviso_de(["algo_nuevo", salud.BATERIA]).problema == salud.BATERIA
+    aviso = salud_en_pantalla.aviso_de(["algo_nuevo", salud.NOTIFICACIONES])
+    assert aviso.problema == salud.NOTIFICACIONES
 
 
 # ---------------------------------------------------------------------------

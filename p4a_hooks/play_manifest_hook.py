@@ -92,6 +92,8 @@ PERMISOS_PROHIBIDOS = {
     "android.permission.ACCESS_COARSE_LOCATION":
         "solo se usan impresoras Bluetooth ya emparejadas; la ubicación hay que "
         "justificarla en Play",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS":
+        "Play lo acepta en muy pocos casos; el servicio vuelve solo sin él",
     "android.permission.QUERY_ALL_PACKAGES":
         "permiso restringido por política de Play",
 }
@@ -106,7 +108,6 @@ PERMISOS_NECESARIOS = (
     "android.permission.RECEIVE_BOOT_COMPLETED",
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.WAKE_LOCK",
-    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
     "android.permission.BLUETOOTH_CONNECT",
     # Requisito de un servicio connectedDevice: alguno de estos dos (son
     # permisos normales, se conceden al instalar).

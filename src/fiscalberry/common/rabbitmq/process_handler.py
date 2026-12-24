@@ -259,6 +259,19 @@ class RabbitMQProcessHandler:
         if consumer is not None:
             consumer.cortar(motivo)
 
+    def revivir(self) -> None:
+        """Vuelve a levantar el hilo de conexión si murió sin que nadie lo frenara.
+
+        `_atender` ataja los errores, así que no debería pasar; pero sin ese
+        hilo no se conecta más hasta que el servidor repita `start_rabbit`.
+        """
+        with self._estado_lock:
+            corrida = self._corrida
+            if corrida is None or corrida.hilo.is_alive():
+                return
+            logger.error("MQTT: el hilo de conexión no estaba corriendo; se lo vuelve a levantar")
+            self._abrir_corrida(corrida.config)
+
     def necesita_credenciales(self) -> bool:
         """True si el broker rechazó las credenciales en uso (CONNACK 4 o 5).
 

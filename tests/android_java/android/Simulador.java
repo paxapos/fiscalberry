@@ -30,9 +30,8 @@ public final class Simulador {
             Collections.synchronizedList(new ArrayList<String>());
 
     /**
-     * Android 12+: con la app en segundo plano y sin "sin restricciones de
-     * batería", ni startForegroundService() ni startForeground() están
-     * permitidos.
+     * Android 12+: con la app en segundo plano, ni startForegroundService() ni
+     * startForeground() están permitidos, salvo excepciones.
      */
     public static boolean dejaPasarAPrimerPlano = true;
 
@@ -89,7 +88,8 @@ public final class Simulador {
     /** Lo que lee el test: el diario, una cosa por línea, siempre en UTF-8. */
     public static void imprimirDiario() throws Exception {
         PrintStream salida = new PrintStream(new FileOutputStream(FileDescriptor.out), true, "UTF-8");
-        for (String linea : diario) {
+        // Una copia: puede haber hilos que siguen anotando.
+        for (String linea : diario.toArray(new String[0])) {
             salida.println(linea);
         }
     }

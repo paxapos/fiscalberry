@@ -22,21 +22,23 @@
 #   4. que vuelve solo después de una ACTUALIZACIÓN (MY_PACKAGE_REPLACED);
 #   5. que si el proceso del servicio muere con la app hace rato en segundo
 #      plano, vuelve solo y a primer plano, también la segunda y la tercera vez;
-#   6. que si justo después de actualizar alguien abre la app, la pantalla y
+#   6. que si el servicio se cuelga (el proceso vive y no avanza) se reinicia
+#      solo y deja en el log dónde se colgó;
+#   7. que si justo después de actualizar alguien abre la app, la pantalla y
 #      el servicio no desempaquetan el código Python los dos a la vez;
-#   7. que la pantalla abre con el servicio ya corriendo, y ninguno de los dos
+#   8. que la pantalla abre con el servicio ya corriendo, y ninguno de los dos
 #      procesos deja afuera al otro;
-#   8. que con la app abierta varios minutos, sin red, nada se cae ni Android
+#   9. que con la app abierta varios minutos, sin red, nada se cae ni Android
 #      se reinicia, y cuánta memoria, hilos y archivos abiertos usa cada proceso
 #      al empezar y al terminar (lo que crece sin parar es una pérdida);
-#   9. y que, ya con red, el servicio se conecta a Socket.IO y a MQTT, imprime,
+#  10. y que, ya con red, el servicio se conecta a Socket.IO y a MQTT, imprime,
 #      y vuelve solo de cada falla (servidor caído, red muda, proceso muerto,
 #      equipo en reposo): build_tools/probar_conexion_en_emulador.py, contra
 #      los servidores de build_tools/servidores_de_prueba levantados en esta
 #      máquina. Necesita python3 con python-socketio, aiohttp y paho-mqtt, y
 #      mosquitto. Con SIN_CONEXION=1 esa etapa no se corre.
 #
-# Todo corre sin el permiso "sin restricciones de batería".
+# Todo corre sin "sin restricciones de batería", como queda la app al instalarla.
 #
 # El emulador queda SIN red a propósito hasta la última etapa: la app no
 # vinculada intentaría registrarse contra el servidor de PaxaPos en cada
@@ -163,7 +165,7 @@ resumen_de() {
     grep -E "ActivityManager.*($PKG|ANR in)|ActivityTaskManager.*$PKG|FATAL EXCEPTION|Fatal signal|AndroidRuntime|WATCHDOG|Watchdog|Scheduling restart|ForegroundService|not allowed|system_server|lowmemorykiller|Zygote *:" \
         "$archivo" | grep -v "avc: " | tail -n 50
     echo "--- $1: la app ---"
-    grep -E " (python|fiscalberryservice|FiscalberryService|FiscalberryBoot|FiscalberryUnpack|FiscalberryVigia|FiscalberryDespertador|FiscalberryAvisos|FiscalberryEstado) *: " "$archivo" \
+    grep -E " (python|fiscalberryservice|FiscalberryService|FiscalberryBoot|FiscalberryUnpack|FiscalberryVigia|FiscalberryDespertador|FiscalberryAutocontrol|FiscalberryAvisos|FiscalberryEstado) *: " "$archivo" \
         | grep -v -E "DEBUG|Checking pattern|avc: " | tail -n 70
 }
 captura() { adb exec-out screencap -p > "$SALIDA/$1.png" 2>/dev/null || true; }
@@ -263,6 +265,12 @@ sistema_estable() {
     SISTEMA="$ahora"
 }
 
+# no_dormirse: que la CPU del emulador no se suspenda aunque ninguna app la
+# retenga. En la imagen de Android 7, después de suspenderse y despertar, adb no
+# contesta más (también sin Fiscalberry instalado) y la corrida no puede seguir.
+# Las imágenes más nuevas ya vienen con este mismo candado del kernel puesto.
+no_dormirse() { adb shell 'echo emulator_wake_lock > /sys/power/wake_lock' >/dev/null 2>&1 || true; }
+
 arranque_completo() { [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; }
 
 # instalar: instala el APK, también encima del que está, que para Android es una
@@ -300,7 +308,7 @@ terminar() {
     [ -n "$LOG_DE_LA_APP" ] && adb shell "cat '$LOG_DE_LA_APP' 2>/dev/null" > "$SALIDA/fiscalberry.log" 2>/dev/null
 
     paso "Errores en el registro"
-    local etapas="pantalla sin-vincular reinicio actualizacion segundo-plano abrir-al-actualizar abierta conexion"
+    local etapas="pantalla sin-vincular reinicio actualizacion segundo-plano colgado abrir-al-actualizar abierta conexion"
     local nombre archivo terminado trazas reinicios
     for nombre in $etapas; do
         archivo="$SALIDA/logcat-$nombre.txt"
@@ -318,7 +326,7 @@ terminar() {
         # Que Python termine es un error, salvo donde termina a propósito: sin
         # vincular; y donde la prueba mata o detiene el servicio.
         terminado="La pantalla de Fiscalberry no pudo abrir|Python for android ended"
-        case "$nombre" in sin-vincular|segundo-plano|conexion) terminado="La pantalla de Fiscalberry no pudo abrir" ;; esac
+        case "$nombre" in sin-vincular|segundo-plano|colgado|conexion) terminado="La pantalla de Fiscalberry no pudo abrir" ;; esac
         if grep -qE "$terminado" "$archivo"; then
             grep -B30 -E "$terminado" "$archivo" | grep python | tail -45
             falla "Python terminó con error en la etapa '$nombre'"
@@ -420,7 +428,7 @@ else
     exit 1
 fi
 # Toda la corrida va sin "sin restricciones de batería": la app tiene que andar
-# aunque nadie se lo haya dado. Desde Android 12 es además la situación en la que
+# sin que nadie toque un ajuste. Desde Android 12 es además la situación en la que
 # menos se le permite a una app en segundo plano.
 adb shell dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1 || true
 if adb shell dumpsys deviceidle whitelist 2>/dev/null | con -F ",$PKG,"; then
@@ -589,34 +597,10 @@ adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
 sleep 5
 adb shell input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true
 sleep 70
+no_dormirse
 adb logcat -c || true
 en_primer_plano() {
     adb shell dumpsys activity services "$PKG" 2>/dev/null | con "isForeground=true"
-}
-# Entre que el servicio muere y Android lo revive nadie retiene la CPU: donde el
-# emulador se duerme de verdad, adb no contesta hasta que suena la alarma de
-# Despertador.java (3 minutos, y Android la puede demorar un par más).
-LIMITE_ADB=360
-# Cuántos segundos durmió la CPU desde que prendió ("Total run time: 1h 2m 3s 4ms
-# realtime, 58m 1s 2ms uptime": lo que hay entre los dos). Vacío si no se sabe.
-durmio() {
-    adb shell dumpsys batterystats 2>/dev/null | tr -d '\r' | awk '
-        function segundos(texto,   i, n, partes, total) {
-            n = split(texto, partes, " ")
-            for (i = 1; i <= n; i++) {
-                if (partes[i] ~ /^[0-9]+d$/) total += partes[i] * 86400
-                else if (partes[i] ~ /^[0-9]+h$/) total += partes[i] * 3600
-                else if (partes[i] ~ /^[0-9]+m$/) total += partes[i] * 60
-                else if (partes[i] ~ /^[0-9]+s$/) total += partes[i]
-            }
-            return total + 0
-        }
-        /Total run time:/ {
-            sub(/.*Total run time: */, "")
-            split($0, tiempos, ",")
-            print segundos(tiempos[1]) - segundos(tiempos[2])
-            exit
-        }'
 }
 SONO_LA_ALARMA="FiscalberryDespertador: El servicio de impresión dejó de correr"
 veces_que_sono() { adb logcat -d 2>/dev/null | sed 's/FiscalberryDespertador *:/FiscalberryDespertador:/' | grep -cF -- "$SONO_LA_ALARMA"; }
@@ -625,7 +609,6 @@ veces_que_sono() { adb logcat -d 2>/dev/null | sed 's/FiscalberryDespertador *:/
 volvio() {
     proceso_vivo "$PROCESO_SERVICIO" && [ "$(veces "$ARRANQUE")" -gt "$antes" ]
 }
-durmio_antes_de_todo="$(durmio)"
 for muerte in 1 2 3; do
     antes="$(veces "$ARRANQUE")"
     sonaron="$(veces_que_sono)"
@@ -636,7 +619,7 @@ for muerte in 1 2 3; do
     fi
     desde=$SECONDS
     adb shell kill -9 "$PID_SERVICIO" >/dev/null 2>&1 || true
-    if esperar 400 volvio && esperar 20 en_primer_plano; then
+    if esperar 120 volvio && esperar 20 en_primer_plano; then
         tardo=$((SECONDS - desde))
         como="sin la alarma"
         [ "$(veces_que_sono)" -gt "$sonaron" ] && como="con la alarma"
@@ -648,22 +631,10 @@ for muerte in 1 2 3; do
     sleep 10
 done
 proceso_vivo "$PROCESO_SERVICIO" || falla "el servicio se cayó después de la última vez que volvió"
-if ! responde; then
-    # Desde afuera, como quien toca el botón de encendido: distingue un equipo
-    # dormido (vuelve) de un emulador colgado (no vuelve).
-    timeout 20 "$ADB" emu event send EV_KEY:KEY_POWER:1 EV_KEY:KEY_POWER:0 >/dev/null 2>&1 || true
-    sleep 5
-    if responde; then
-        echo "  aviso: el equipo estaba dormido, no colgado: volvió con el botón de encendido"
-    else
-        echo "  aviso: ni con el botón de encendido volvió: el emulador está colgado"
-    fi
-fi
-echo "  CPU dormida desde que prendió: ${durmio_antes_de_todo:-?} s antes de matarlo, $(durmio) s después"
 
-# Hay emuladores que no se duermen nunca, y ahí el servicio vuelve sin ayuda. La
-# alarma se prueba igual en todos: con el proceso detenido (no muerto) nadie la
-# pospone y tiene que sonar.
+# Con el emulador siempre despierto el servicio vuelve sin ayuda de la alarma. Se
+# la prueba aparte: con el proceso detenido (no muerto) nadie la pospone y tiene
+# que sonar.
 PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
 sonaron="$(veces_que_sono)"
 sono_otra_vez() { [ "$(veces_que_sono)" -gt "$sonaron" ]; }
@@ -678,7 +649,6 @@ if [ -n "$PID_SERVICIO" ] && adb shell kill -STOP "$PID_SERVICIO" >/dev/null 2>&
 else
     falla "no se pudo detener el proceso del servicio para probar la alarma que lo cuida"
 fi
-unset LIMITE_ADB
 guardar_logcat segundo-plano
 if grep -A3 "FATAL EXCEPTION" "$SALIDA/logcat-segundo-plano.txt" | con "$PKG"; then
     falla "al reiniciarse en segundo plano el servicio se cerró con error"
@@ -687,6 +657,50 @@ else
 fi
 resumen_de segundo-plano
 sistema_estable segundo-plano
+
+# ---------------------------------------------------------------------------
+etapa "Vinculado: el servicio se cuelga y se reinicia solo"
+# Colgado, no muerto: el proceso sigue y Android no se entera. Se lo cuelga de
+# verdad: donde el bucle del servicio busca un pedido de la pantalla encuentra un
+# caño que nadie escribe, y abrirlo no termina nunca. A los cinco minutos sin
+# avanzar, Autocontrol.java termina el proceso y Android lo levanta de nuevo.
+adb logcat -c || true
+PEDIDO="$(dirname "$CONFIG")/service_request.json"
+antes="$(veces "$ARRANQUE")"
+PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
+# Que siga estando system_server dice que adb contestó: sin eso, un comando que
+# falla parecería el proceso muerto.
+es_otro_proceso() { [ "$(pid_de "$PROCESO_SERVICIO")" != "$PID_SERVICIO" ] && proceso_vivo system_server; }
+if [ -z "$PID_SERVICIO" ]; then
+    falla "el servicio no estaba corriendo antes de colgarlo"
+elif ! adb shell "rm -f '$PEDIDO'; mknod '$PEDIDO' p && chmod 666 '$PEDIDO' && echo colgado" 2>&1 | tee /dev/stderr | con colgado; then
+    falla "no se pudo colgar el servicio"
+else
+    desde=$SECONDS
+    if esperar 420 es_otro_proceso; then
+        tardo=$((SECONDS - desde))
+        adb shell "rm -f '$PEDIDO'" >/dev/null 2>&1 || true
+        if [ "$tardo" -lt 240 ]; then
+            falla "el proceso del servicio terminó a los $tardo s de colgarse: no fue el autocontrol"
+        elif esperar 120 volvio && esperar 20 en_primer_plano; then
+            bien "el servicio colgado se terminó a los $tardo s y Android lo levantó en primer plano"
+        else
+            falla "el servicio colgado se terminó y no volvió a primer plano"
+        fi
+        # En qué estaba cada hilo tiene que llegar al log, que es lo que ve soporte.
+        if [ "$(veces "estaba colgado")" -gt 0 ] && [ "$(veces "in atender_pedido")" -gt 0 ]; then
+            bien "en el log de la app quedó dónde se colgó"
+        else
+            falla "en el log de la app no quedó dónde se colgó"
+        fi
+    else
+        falla "el servicio quedó colgado y nadie lo reinició"
+    fi
+fi
+adb shell "rm -f '$PEDIDO'" >/dev/null 2>&1 || true
+guardar_logcat colgado
+resumen_de colgado
+sistema_estable colgado
 desbloquear
 
 # ---------------------------------------------------------------------------

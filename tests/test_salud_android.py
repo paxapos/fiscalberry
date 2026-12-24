@@ -253,9 +253,15 @@ def test_los_problemas_salen_del_mas_grave_al_menos_grave():
     }
 
     assert salud.problemas(todo_mal) == [
-        "segundo_plano", "bateria", "arranque_rechazado", "notificaciones"]
+        "segundo_plano", "arranque_rechazado", "notificaciones"]
     assert salud.problemas(todo_mal) == [
-        salud.SEGUNDO_PLANO, salud.BATERIA, salud.ARRANQUE_RECHAZADO, salud.NOTIFICACIONES]
+        salud.SEGUNDO_PLANO, salud.ARRANQUE_RECHAZADO, salud.NOTIFICACIONES]
+
+
+def test_no_estar_sin_restricciones_de_bateria_no_es_un_problema():
+    """Es como queda la app recién instalada, y así funciona: no hay que pedirle
+    nada a nadie."""
+    assert salud.problemas({"sin_restriccion_de_bateria": False}) == []
 
 
 def test_lo_que_no_se_sabe_nunca_es_un_problema():
@@ -274,8 +280,7 @@ def test_problemas_tolera_lo_que_venga_del_archivo_de_estado(leida):
 
 
 def test_cada_problema_tiene_su_explicacion_para_el_log():
-    for problema in (salud.SEGUNDO_PLANO, salud.BATERIA, salud.ARRANQUE_RECHAZADO,
-                     salud.NOTIFICACIONES):
+    for problema in (salud.SEGUNDO_PLANO, salud.ARRANQUE_RECHAZADO, salud.NOTIFICACIONES):
         assert salud.EXPLICACIONES[problema]
 
 
@@ -318,38 +323,8 @@ def test_la_descripcion_tolera_un_rechazo_con_datos_raros():
 # abrir_ajuste
 # ---------------------------------------------------------------------------
 
-BATERIA_PEDIR = "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
-BATERIA_LISTA = "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"
 DETALLES = "android.settings.APPLICATION_DETAILS_SETTINGS"
 NOTIFICACIONES = "android.settings.APP_NOTIFICATION_SETTINGS"
-
-
-def test_la_bateria_se_arregla_con_el_pedido_directo_del_sistema(android):
-    android.contexto = _Contexto(bateria=False)
-
-    assert salud.abrir_ajuste(salud.BATERIA) is True
-
-    (pedido,) = android.contexto.abiertos
-    assert pedido.accion == BATERIA_PEDIR
-    assert pedido.datos == "package:" + PAQUETE
-
-
-def test_si_el_equipo_no_tiene_el_pedido_directo_abre_la_lista_de_bateria(android):
-    android.contexto.rechaza = {BATERIA_PEDIR}
-
-    assert salud.abrir_ajuste(salud.BATERIA) is True
-
-    assert [p.accion for p in android.contexto.abiertos] == [BATERIA_LISTA]
-
-
-def test_si_tampoco_abre_los_datos_de_la_app(android):
-    android.contexto.rechaza = {BATERIA_PEDIR, BATERIA_LISTA}
-
-    assert salud.abrir_ajuste(salud.BATERIA) is True
-
-    (pedido,) = android.contexto.abiertos
-    assert pedido.accion == DETALLES
-    assert pedido.datos == "package:" + PAQUETE
 
 
 def test_el_segundo_plano_restringido_se_arregla_en_los_datos_de_la_app(android):
@@ -377,19 +352,11 @@ def test_antes_de_android_8_las_notificaciones_estan_en_los_datos_de_la_app(andr
     assert [p.accion for p in android.contexto.abiertos] == [DETALLES]
 
 
-def test_un_arranque_rechazado_sin_permiso_de_bateria_pide_ese_permiso(android):
-    """Es la causa en Android 12+: sin ese permiso no se puede volver a
-    iniciar el servicio con la app cerrada."""
-    android.contexto = _Contexto(bateria=False)
-
-    assert salud.abrir_ajuste(salud.ARRANQUE_RECHAZADO) is True
-
-    assert [p.accion for p in android.contexto.abiertos] == [BATERIA_PEDIR]
-
-
-def test_un_arranque_rechazado_con_el_permiso_dado_abre_los_datos_de_la_app(android):
-    """Pedir de nuevo un permiso que ya está no muestra nada."""
-    android.contexto = _Contexto(bateria=True)
+@pytest.mark.parametrize("bateria", [True, False])
+def test_un_arranque_rechazado_abre_los_datos_de_la_app(android, bateria):
+    """Ahí se ve si la batería quedó en "Restringida". Nunca el pedido de la
+    exención, que es un permiso que la app ya no declara."""
+    android.contexto = _Contexto(bateria=bateria)
 
     assert salud.abrir_ajuste(salud.ARRANQUE_RECHAZADO) is True
 
@@ -408,4 +375,4 @@ def test_un_problema_desconocido_no_abre_nada(android):
 
 
 def test_fuera_de_android_abrir_un_ajuste_no_rompe():
-    assert salud.abrir_ajuste(salud.BATERIA) is False
+    assert salud.abrir_ajuste(salud.SEGUNDO_PLANO) is False

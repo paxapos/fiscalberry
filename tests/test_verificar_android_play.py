@@ -87,7 +87,6 @@ MANIFEST_COMPILADO = """<manifest xmlns:android="http://schemas.android.com/apk/
   <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
   <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
-  <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
   <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -222,7 +221,8 @@ def armar_paquete(ruta, libs, prefijo="lib", clases=True, reglas_de_copia=True,
                 b"Lcom/paxapos/fiscalberry/FiscalberryService;\0"
                 b"Lcom/paxapos/fiscalberry/Desempaquetado;\0"
                 b"Lcom/paxapos/fiscalberry/Vigia;\0"
-                b"Lcom/paxapos/fiscalberry/Despertador;\0")
+                b"Lcom/paxapos/fiscalberry/Despertador;\0"
+                b"Lcom/paxapos/fiscalberry/Autocontrol;\0")
     raiz = "" if prefijo == "lib" else "base/"
     with zipfile.ZipFile(ruta, "w") as z:
         z.writestr("classes.dex" if prefijo == "lib" else "base/dex/classes.dex", dex)
@@ -343,6 +343,7 @@ def test_sin_las_clases_java_el_servicio_no_arrancaria_solo(verificador, tmp_pat
     problemas, _ = verificador.verificar(aab)
 
     assert sorted(problemas) == [
+        "falta la clase Java com.paxapos.fiscalberry.Autocontrol",
         "falta la clase Java com.paxapos.fiscalberry.BootReceiver",
         "falta la clase Java com.paxapos.fiscalberry.Desempaquetado",
         "falta la clase Java com.paxapos.fiscalberry.Despertador",

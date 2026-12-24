@@ -240,16 +240,15 @@ cualquier hilo, y una clase ya encontrada queda recordada para todos. Por eso:
    cerró con el diálogo abierto, se vuelve a preguntar en el arranque
    siguiente. Al contestar se relee la salud, así el aviso de notificaciones
    se va enseguida.
-2. El permiso de batería **no se pide solo**. Si falta, la pantalla principal
-   (a la que se llega con el equipo vinculado) muestra arriba un aviso que
-   explica para qué es, con un botón; el diálogo del sistema aparece recién
-   cuando lo tocan. Así no hay dos diálogos encimados ni un pedido sin
-   explicación.
-3. El aviso sale de `salud.leer_salud()`, que se lee al abrir y en cada vuelta
+2. El permiso "sin restricciones de batería" **no se pide**: la app no lo
+   necesita (ver «La batería y el reposo» en
+   [android-arquitectura.md](android-arquitectura.md#la-batería-y-el-reposo)).
+3. Si hay un problema, la pantalla principal (a la que se llega con el equipo
+   vinculado) muestra arriba un aviso con un botón. Sale de `salud.leer_salud()`, que se lee al abrir y en cada vuelta
    al frente, y de la salud que publica el servicio en su estado. Muestra un
    problema por vez, el más grave: batería "Restringido", una impresora
-   Bluetooth sin permiso (este lo agrega la pantalla), falta el permiso de
-   batería, Android rechazó un arranque, notificaciones apagadas. El botón
+   Bluetooth sin permiso (este lo agrega la pantalla), Android rechazó un
+   arranque, notificaciones apagadas. El botón
    llama a `salud.abrir_ajuste(problema)`; mientras ese pedido está en curso,
    otro toque no hace nada.
 
@@ -366,12 +365,10 @@ Los logs de la app están en su carpeta privada
 
 - **Causa**: casi nunca es el reposo (Doze). En Android sin modificar, un
   servicio en primer plano conserva la red y la CPU que tenga retenida durante
-  el reposo, aunque la app no tenga la exención de batería. La documentación
-  oficial de Android solo lo garantiza con la exención, y algunos fabricantes
-  son más estrictos. Lo que suele pasar es que el proceso muere (falta de
-  memoria, un limpiador del fabricante, un error) y Android no lo deja volver
-  a primer plano sin "sin restricciones de batería"; o que la CPU o el WiFi se
-  duermen y las conexiones se caen
+  el reposo (algunos fabricantes son más estrictos). Lo que suele pasar es que
+  el proceso muere (falta de memoria, un limpiador del fabricante, un error) y
+  Android no lo reinicia; o que la CPU o el WiFi se duermen y las conexiones se
+  caen
 - **Solución**: ver "El servicio en segundo plano"
 
 ### 3. Bluetooth no funciona en Android 12+
@@ -539,8 +536,9 @@ con el servicio.
 
 Cada valor es `True`, `False` o `None` (no se pudo saber; nunca cuenta como
 problema). `problemas(salud)` devuelve los códigos de lo que está mal, del más
-grave al menos: `segundo_plano`, `bateria`, `arranque_rechazado`,
-`notificaciones`. `abrir_ajuste(problema)` abre la pantalla de Android donde
+grave al menos: `segundo_plano`, `arranque_rechazado`, `notificaciones`.
+`sin_restriccion_de_bateria` en `False` no es un problema: es como queda la app
+al instalarla, y así funciona; se publica solo como dato para soporte. `abrir_ajuste(problema)` abre la pantalla de Android donde
 se arregla (solo desde la pantalla de la app).
 
 - El servicio la publica en `service_status.json` (clave `salud`) y deja una
@@ -596,6 +594,9 @@ proyecto, que es justo lo que puede estar fallando.
 - **Excepciones de antes de tener log** (falla el import del que depende hasta
   la carpeta de los logs): van al mismo archivo y llegan al log igual, en el
   primer arranque que logre abrirlo.
+- **Cuando se cuelga**: antes de terminar el proceso, `Autocontrol.java` le pide
+  a `faulthandler` la pila de cada hilo. Llega al log igual que un error nativo,
+  después de la línea "El servicio estaba colgado y se lo reinició".
 - **Cuando lo mata Android** (Android 11+): al arrancar, el servicio le
   pregunta al sistema por qué terminó la vez anterior
   (`ActivityManager.getHistoricalProcessExitReasons`) y lo deja en el log: "La
@@ -620,7 +621,7 @@ Huawei, Oppo, Vivo, algunos Samsung), la batería "Restringida" y el bloqueo
 con PIN después de un corte de luz están explicados en
 [android-google-play.md](android-google-play.md) ("Lo que ningún código de la
 app resuelve"). La app solo puede avisar: la salud detecta la batería
-restringida y la falta de "sin restricciones"; los ajustes propios de cada
+restringida; los ajustes propios de cada
 fabricante (inicio automático, apps protegidas) no se pueden leer ni abrir de
 una forma que sirva en todos los equipos, y hay que configurarlos a mano al
 instalar.

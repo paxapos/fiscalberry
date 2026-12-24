@@ -15,12 +15,12 @@ equipo está vinculado y el servicio no da señales de vida, lo inicia igual que
 al prender el equipo. Tiene tres límites:
 
 - En un equipo sin vincular no inicia nada ni queda programado.
-- Nunca detiene ni mata al servicio: si está colgado pero vivo, iniciarlo de
-  nuevo no hace nada; matarlo sin el permiso de batería lo dejaría detenido.
-- Desde Android 12, sin "sin restricciones de batería" Android no deja iniciar
-  el servicio con la app en segundo plano. Ahí avisa con una notificación
-  ("Fiscalberry no está imprimiendo. Tocá para abrir.") y deja anotado el
-  rechazo para que la app lo pueda explicar.
+- Nunca detiene ni mata al servicio: de uno colgado pero vivo se ocupa su
+  propio proceso (ver test_autocontrol_android.py).
+- Desde Android 12 no se puede iniciar el servicio con la app en segundo
+  plano. Ahí avisa con una notificación ("Fiscalberry no está imprimiendo"),
+  que trae el botón «Reanudar», y deja anotado el rechazo para que la app lo
+  pueda explicar.
 
 Es Java: se prueba con las clases reales contra dobles de Android
 (ver soporte_java_android.py).
@@ -273,7 +273,7 @@ def test_vinculado_el_vigia_sigue_programado(equipo):
 
 
 # ---------------------------------------------------------------------------
-# Android no deja iniciar el servicio (12+, sin el permiso de batería)
+# Android no deja iniciar el servicio (12+, en segundo plano)
 # ---------------------------------------------------------------------------
 
 def test_si_android_no_deja_iniciarlo_avisa_con_una_notificacion(equipo):
@@ -284,7 +284,7 @@ def test_si_android_no_deja_iniciarlo_avisa_con_una_notificacion(equipo):
     assert _arranques(diario) == []
     avisos = _avisos(diario)
     assert len(avisos) == 1
-    assert "texto=Fiscalberry no está imprimiendo / Tocá para abrir." in avisos[0]
+    assert "texto=Fiscalberry no está imprimiendo / Tocá «Reanudar» para volver a imprimir." in avisos[0]
     # Tocarla abre la app, y ahí Android sí deja iniciar el servicio.
     assert "abre=com.paxapos.fiscalberry" in avisos[0]
     assert "inmutable=true" in avisos[0], "Android 12+ exige declararlo"
@@ -293,6 +293,18 @@ def test_si_android_no_deja_iniciarlo_avisa_con_una_notificacion(equipo):
     assert "id=2 " in avisos[0] and "fija=false" in avisos[0]
     assert "seVaAlTocarla=true" in avisos[0]
     assert "el trabajo terminó" in diario
+
+
+@pytest.mark.parametrize("api, como", [(24, "startService"), (36, "startForegroundService")])
+def test_el_aviso_trae_el_boton_reanudar_que_inicia_el_servicio(equipo, api, como):
+    """Sin abrir la app: que alguien toque el botón de una notificación es de
+    los pocos casos en que Android 12+ deja iniciarlo en segundo plano."""
+    equipo.vincular()
+
+    aviso, = _avisos(soporte.correr("PruebaVigia", equipo.archivos, api, "denegado",
+                                    "aviso-a-mano"))
+
+    assert "boton=Reanudar(%s argumento=arranque-del-sistema inmutable=true)" % como in aviso
 
 
 def test_el_aviso_va_por_un_canal_que_se_hace_notar(equipo):
@@ -359,9 +371,8 @@ def test_cuando_el_servicio_vuelve_a_arrancar_se_va_el_aviso(equipo):
 
 
 def test_el_vigia_nunca_detiene_ni_mata_al_servicio():
-    """Un servicio colgado pero vivo sigue teniendo permiso para estar en
-    primer plano. Si se lo mata sin "sin restricciones de batería", Android no
-    lo deja volver: de andar mal pasaría a no andar."""
+    """Corren en otro proceso y no saben si está colgado o solo ocupado. Y a un
+    servicio detenido Android no lo reinicia."""
     for archivo in ("Vigia.java", "Arranque.java"):
         fuente = soporte.fuente(archivo)
         assert "stopService" not in fuente, archivo
@@ -455,7 +466,7 @@ def test_si_al_prender_android_no_deja_iniciarlo_tambien_se_avisa(equipo):
 # El trabajo del vigía quedó vencido mientras el equipo estaba apagado, así que
 # Android lo corre apenas prende, y no dice si antes o después de avisarle a la
 # app que el equipo arrancó. Al receptor Android le deja iniciar el servicio;
-# al vigía, sin el permiso de batería, no.
+# al vigía, desde Android 12, no.
 
 def test_si_al_prender_el_vigia_llega_antes_que_el_receptor_no_da_una_falsa_alarma(equipo):
     """Sonaba "Fiscalberry no está imprimiendo" en cada encendido, segundos
@@ -577,6 +588,17 @@ def test_un_pedido_descartado_en_un_equipo_sin_vincular_no_avisa_nada(equipo):
 
     assert _avisos(diario) == []
     assert equipo.rechazo() is None
+
+
+def test_con_la_bateria_restringida_el_aviso_manda_a_abrir_la_app(equipo):
+    """«Reanudar» no alcanza: Android cerraría el servicio al rato. El ajuste
+    que hay que cambiar lo explica la pantalla."""
+    equipo.vincular()
+
+    aviso, = _avisos(android(equipo, "bateria-restringida", "boot"))
+
+    assert "Tocá para abrir." in aviso
+    assert "Reanudar" not in aviso
 
 
 def test_con_la_bateria_restringida_abrir_la_app_no_quita_el_aviso(equipo):

@@ -36,7 +36,6 @@ MANIFEST_P4A = """<?xml version="1.0" encoding="utf-8"?>
         <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
         <uses-permission android:name="android.permission.WAKE_LOCK" />
         <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-        <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
         <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
         <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
         <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -366,7 +365,6 @@ def test_buscar_bluetooth_tiene_que_declarar_que_no_es_para_ubicar(hook, marca, 
     "POST_NOTIFICATIONS",
     "INTERNET",
     "ACCESS_NETWORK_STATE",                 # sin él no se entera de que volvió la red
-    "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
     "BLUETOOTH_CONNECT",
 ])
 def test_si_falta_un_permiso_necesario_se_frena_el_build(hook, permiso):

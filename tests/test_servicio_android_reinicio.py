@@ -14,11 +14,11 @@ ocupa FiscalberryService.java:
    marca como iniciado por el sistema.
 
 2. Desde Android 12 una app en segundo plano no puede pasar un servicio a
-   primer plano, salvo que el usuario le haya dado "sin restricciones de
-   batería". Sin ese permiso, el reinicio terminaba en una excepción sin
-   atender: la app se cerraba con error, Android reintentaba y se volvía a
-   cerrar. El servicio se detiene sin error y no arranca Python. Pero no en
-   silencio: muestra "Fiscalberry no está imprimiendo. Tocá para abrir." y deja
+   primer plano, salvo excepciones (el reinicio de Android tras morir el
+   proceso es una). Si dice que no, terminaba en una excepción sin atender: la
+   app se cerraba con error, Android reintentaba y se volvía a cerrar. El
+   servicio se detiene sin error y no arranca Python. Pero no en silencio:
+   muestra "Fiscalberry no está imprimiendo", con el botón «Reanudar», y deja
    anotado el rechazo, para que la app pueda explicar qué pasó.
 
 Y de la notificación del servicio: la arma Java desde el primer momento, por
@@ -210,9 +210,28 @@ def test_si_android_no_lo_deja_avisa_que_no_esta_imprimiendo(equipo):
 
     aviso, = _avisos(pasos)
     assert "id=2 canal=fiscalberry_avisos " in aviso
-    assert "texto=Fiscalberry no está imprimiendo / Tocá para abrir." in aviso
+    assert "texto=Fiscalberry no está imprimiendo / Tocá «Reanudar» para volver a imprimir." in aviso
     assert "abre=com.paxapos.fiscalberry" in aviso
     assert "stopSelf" in pasos
+
+
+def test_volver_a_pedirlo_con_el_servicio_en_primer_plano_no_toca_la_notificacion(equipo):
+    """Python ya le cambió el texto: publicarla de nuevo diría "Iniciando…"."""
+    pasos = _servicio(equipo, "app-dos-veces")
+
+    assert len(_primer_plano(pasos[:pasos.index("-- otra vez")])) == 1
+    assert _primer_plano(pasos[pasos.index("-- otra vez"):]) == []
+
+
+def test_volver_a_pedirlo_sin_el_primer_plano_lo_pide_de_nuevo(equipo):
+    """Con «Reanudar», por ejemplo. Android cierra con error al servicio que no
+    contesta el pedido; y si ya le sacaron la restricción, queda bien."""
+    equipo.vincular()
+
+    pasos = _servicio(equipo, "app-restringida-y-se-arregla")
+
+    assert len(_primer_plano(pasos[pasos.index("-- otra vez"):])) == 1
+    assert pasos.count("python") == 1
 
 
 def test_si_android_no_lo_deja_queda_anotado_al_lado_del_estado(equipo):

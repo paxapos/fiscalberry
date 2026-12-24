@@ -24,6 +24,7 @@ import faulthandler
 import logging
 import os
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -96,6 +97,7 @@ def registrar_caidas(carpeta=None):
       archivo de caídas.
     - Error nativo (señal fatal): faulthandler deja la pila de cada hilo en el
       archivo de caídas. El próximo arranque lo copia al log.
+    - Servicio colgado: lo mismo, cuando lo pide Autocontrol.java.
     """
     global _archivo_de_caidas
     try:
@@ -107,6 +109,9 @@ def registrar_caidas(carpeta=None):
                                 and os.path.getsize(ruta) > TOPE_DEL_ARCHIVO_DE_CAIDAS)
             _archivo_de_caidas = open(ruta, "w" if crecio_demasiado else "a", encoding="utf-8")
             faulthandler.enable(file=_archivo_de_caidas, all_threads=True)
+            # La manda Autocontrol.java antes de reiniciar un servicio colgado.
+            if hasattr(faulthandler, "register"):
+                faulthandler.register(signal.SIGUSR2, file=_archivo_de_caidas, all_threads=True)
     except Exception as e:
         print(f"No se pudo activar el registro de caídas: {e}")
 
@@ -349,6 +354,35 @@ def detener_servicio():
         logger.error(f"No se pudo detener el servicio: {e}")
 
 
+# --- autocontrol ---------------------------------------------------------------
+
+_autocontrol = None
+
+
+def iniciar_autocontrol():
+    """
+    Desde acá, si este proceso deja de llamar a latir() cinco minutos, el Java
+    lo termina y Android lo reinicia (Autocontrol.java). En el APK de GitHub,
+    que no trae ese Java, no hay autocontrol.
+    """
+    global _autocontrol
+    try:
+        servicio = _servicio()
+        if servicio is None:
+            return
+        autocontrol = autoclass("com.paxapos.fiscalberry.Autocontrol")
+        autocontrol.vigilar(servicio)
+        _autocontrol = autocontrol
+    except Exception as e:
+        logger.warning(f"El servicio no se va a reiniciar solo si se cuelga: {e}")
+
+
+def latir():
+    """El servicio avanza. La llama cada bucle por el que puede estar pasando."""
+    if _autocontrol is not None:
+        _autocontrol.latir()
+
+
 # --- CPU y WiFi ----------------------------------------------------------------
 
 def retener_cpu():
@@ -549,6 +583,7 @@ def esperar_a_saber_si_esta_vinculado(vinculacion, al_no_saber):
     nunca = threading.Event()
     avisado = False
     while True:
+        latir()
         vinculado = vinculacion.consultar()
         if vinculado is not None:
             return vinculado
@@ -649,9 +684,15 @@ class Notificacion:
             return None
 
     def mostrar(self, titulo, texto):
-        """Cambia el texto de la notificación, si es distinto del que tiene."""
+        """
+        Cambia el texto de la notificación, si es distinto del que tiene. Si
+        Android sacó al servicio del primer plano también se llevó la
+        notificación: al recuperarlo el Java publica la de arranque.
+        """
         with self._candado:
-            if self._quitada or (titulo, texto) == self._mostrado:
+            if self._quitada:
+                return
+            if (titulo, texto) == self._mostrado and en_primer_plano(self._servicio) is not False:
                 return
             try:
                 self._publicar(titulo, texto)
@@ -840,6 +881,9 @@ def _detener_publicando(controlador):
     Detiene los servicios y, mientras tanto, publica que no hay conexión: lo
     último que publicó la corrida puede ser "conectado". Detener puede llevar
     más de lo que la pantalla espera antes de dar al servicio por caído.
+
+    Acá no se late: lo que se detiene tiene plazo, y si no termina nunca es un
+    cuelgue.
     """
     def detener():
         try:
@@ -906,6 +950,7 @@ def _esperar_publicando(segundos, motivo, reloj, dormir):
         falta = vence - reloj()
         if falta <= 0:
             return
+        latir()
         _publicar_espera(motivo, falta, desde)
         dormir(min(falta, ServiceController.STATUS_WRITE_INTERVAL_SECONDS))
 
@@ -933,8 +978,10 @@ def mantener_servicios(vinculacion, salud_del_servicio, al_terminar=lambda: None
     # Antes de armar el primer controlador: si no se llega a armar, la espera
     # para volver a intentarlo también la publica.
     ServiceController.agregar_al_estado("salud", salud_del_servicio.leer)
+    ServiceController.avisar_en_cada_vuelta(latir)
 
     while vinculacion.consultar() is not False:
+        latir()
         inicio = reloj()
         error = None
         try:
@@ -988,6 +1035,7 @@ def run_service_logic():
     logger.info(f"Android API {api}; iniciado por "
                 + ("el sistema" if _lo_inicio_el_sistema() else "la app"))
     informar_salida_anterior(api)
+    iniciar_autocontrol()
 
     seguimiento = None
     notificacion = None

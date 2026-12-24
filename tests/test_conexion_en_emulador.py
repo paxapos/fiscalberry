@@ -501,13 +501,30 @@ RECHAZADO_COMO_ROOT = ("Exception: java.lang.SecurityException: Uid 0 not permit
                        "scheduled jobs\n")
 
 
+def _pantalla(plegada):
+    """La bandeja de notificaciones según `uiautomator dump`, con otra antes."""
+    nodos = [("Depuración por USB", "android:id/title", "[100,0][600,40]"),
+             ("", "android:id/expand_button", "[880,0][920,40]"),
+             (prueba.TITULO_NO_ESTA_IMPRIMIENDO, "android:id/title", "[100,200][600,240]"),
+             ("", "android:id/expand_button", "[880,190][920,230]")]
+    if not plegada:
+        nodos.append(("REANUDAR", "android:id/action0", "[100,400][300,440]"))
+    return "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy>" + "".join(
+        f'<node text="{texto}" resource-id="{cual}" bounds="{donde}" />'
+        for texto, cual, donde in nodos) + "</hierarchy>"
+
+
 class EquipoConVigia:
     """Lo que contesta un equipo al que se le corre el vigía a mano."""
 
     def __init__(self, como_root="Running job [FORCED]\n", como_shell="Running job [FORCED]\n",
-                 inicia_el_servicio=False, anota_el_rechazo=True, avisa=True):
+                 inicia_el_servicio=False, anota_el_rechazo=True, avisa=True,
+                 reanuda=True):
         self._como_root, self._como_shell = como_root, como_shell
         self._inicia, self._anota, self._avisa = inicia_el_servicio, anota_el_rechazo, avisa
+        self._reanuda = reanuda
+        self.plegada = True
+        self.abrieron_la_app = False
         self.ps = PS_CON_SERVICIO
         self.vistazos = []
         self.archivos = ""
@@ -519,13 +536,28 @@ class EquipoConVigia:
                 (prueba._PS, lambda _: self.vistazos.pop() if self.vistazos else self.ps),
                 ("ls '", lambda _: self.archivos),
                 ("logcat -d", "I FiscalberryVigia: El servicio de impresión no da señales de vida\n"),
-                ("dumpsys notification", _notificaciones(*([(PKG, 2)] if self._avisa else [])))]
+                ("dumpsys activity services", lambda _: "isForeground=true"
+                 if self.ps == PS_CON_SERVICIO else ""),
+                ("cat " + prueba.VOLCADO_DE_PANTALLA, lambda _: _pantalla(self.plegada)),
+                ("input tap 900 210", self._desplegar), ("input tap 200 420", self._reanudar),
+                ("dumpsys notification", lambda _: _notificaciones(
+                    *([(PKG, 2)] if self._avisa else [])))]
+
+    def _desplegar(self, _):
+        self.plegada = False
+        return ""
+
+    def _reanudar(self, _):
+        if self._reanuda:
+            self.ps, self.archivos, self._avisa = PS_CON_SERVICIO, "", False
+        return ""
 
     def _detener(self, _):
         self.ps = PS_SIN_LA_APP
         return "Service stopped\n"
 
     def _abrir(self, _):
+        self.abrieron_la_app = True
         self.ps, self.archivos = PS_CON_SERVICIO, ""
         return ""
 
@@ -581,8 +613,24 @@ def test_un_vigia_que_no_esta_programado_es_una_falla_tambien_en_android_7(armar
 
 
 def test_si_android_no_deja_iniciar_el_servicio_tiene_que_quedar_el_aviso(armar_etapa, capsys):
-    _correr_el_vigia(armar_etapa, EquipoConVigia())
-    assert "quedó el aviso de 'no está imprimiendo'" in capsys.readouterr().out
+    equipo = EquipoConVigia()
+    _correr_el_vigia(armar_etapa, equipo)
+
+    salida = capsys.readouterr().out
+    assert "quedó el aviso de 'no está imprimiendo'" in salida
+    assert "«Reanudar» inició el servicio sin abrir la app" in salida
+    assert not equipo.abrieron_la_app
+
+
+def test_un_boton_reanudar_que_no_inicia_el_servicio_es_una_falla(armar_etapa):
+    with pytest.raises(prueba.Falla, match="«Reanudar» el servicio arranque"):
+        _correr_el_vigia(armar_etapa, EquipoConVigia(reanuda=False))
+
+
+def test_sin_el_boton_reanudar_se_dice_que_habia_a_la_vista(armar_etapa):
+    etapa = armar_etapa(("cat " + prueba.VOLCADO_DE_PANTALLA, _pantalla(plegada=True)))
+    with pytest.raises(prueba.Falla, match="Reanudar.*Depuración por USB"):
+        etapa.equipo.tocar_en_las_notificaciones("Reanudar", prueba.TITULO_NO_ESTA_IMPRIMIENDO)
 
 
 @pytest.mark.parametrize("api", [24, 36])

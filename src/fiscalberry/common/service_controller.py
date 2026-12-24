@@ -92,6 +92,8 @@ class ServiceController:
     # servidor vuelva a mandar la configuración del broker.
     RECICLADO_MINIMO_SECONDS = 30
     RECICLADO_MAXIMO_SECONDS = 300
+    # Cada cuánto se mira que sigan corriendo los hilos de MQTT y de impresión.
+    REVISION_DE_HILOS_SECONDS = 10
 
     # Del proceso y no de la instancia: el servicio de Android rearma el
     # controlador en cada reinicio de los servicios, y ni el pedido de reinicio
@@ -100,6 +102,7 @@ class ServiceController:
     _reinicio_lock = threading.Lock()
     _reinicio_solicitado = False
     _proveedores_de_estado = {}
+    _aviso_de_vuelta = None
     # Publicar y borrar el estado no se pueden cruzar: lo último que queda al
     # detener el servicio es el archivo borrado. `_estado_cerrado` es para
     # siempre: el proceso está terminando y nadie más lo escribe.
@@ -200,6 +203,8 @@ class ServiceController:
             self.RECICLADO_MINIMO_SECONDS, self.RECICLADO_MAXIMO_SECONDS)
         self._reciclado_por_credenciales = _Dosificador(
             self.RECICLADO_MINIMO_SECONDS, self.RECICLADO_MAXIMO_SECONDS)
+        self._revision_de_hilos = _Dosificador(
+            self.REVISION_DE_HILOS_SECONDS, self.REVISION_DE_HILOS_SECONDS)
         # La última vuelta en la que a MQTT no le faltaba la configuración.
         self._config_del_broker_al_dia = None
         # start() y stop() corren en hilos distintos: sin esto, un intento de
@@ -252,6 +257,16 @@ class ServiceController:
         misma clave la reemplaza.
         """
         ServiceController._proveedores_de_estado[clave] = proveedor
+
+    @classmethod
+    def avisar_en_cada_vuelta(cls, aviso):
+        """
+        `aviso()` se llama en cada vuelta de start(), una por segundo, mientras
+        el servicio avance: si deja de llamarse, está colgado. Es para quien
+        puede reiniciar el proceso desde afuera. Vale para todo el proceso,
+        como `agregar_al_estado`.
+        """
+        ServiceController._aviso_de_vuelta = staticmethod(aviso)
 
     def estado(self):
         """
@@ -514,6 +529,7 @@ class ServiceController:
         logger.debug("Hilo de reconexión de Socket.IO terminado.")
 
     def _dar_una_vuelta(self):
+        self._dar_paso(self._avisar_que_sigue)
         self._dar_paso(self._atender_pedido_de_la_pantalla)
         estado = None
         try:
@@ -526,6 +542,18 @@ class ServiceController:
             self._dar_paso(self._publicar_estado, estado)
         self._dar_paso(self._atender_la_red)
         self._dar_paso(self._vigilar_la_config_del_broker)
+        if self._revision_de_hilos.permite():
+            self._dar_paso(self.sio.rabbit_handler.revivir)
+            self._dar_paso(self._revivir_la_impresion)
+
+    def _avisar_que_sigue(self):
+        if self._aviso_de_vuelta is not None:
+            self._aviso_de_vuelta()
+
+    @staticmethod
+    def _revivir_la_impresion():
+        from fiscalberry.common.ComandosHandler import revivir_print_spooler
+        revivir_print_spooler()
 
     def _dar_paso(self, paso, *args):
         """Un paso que falla no puede frenar a los demás ni al servicio."""

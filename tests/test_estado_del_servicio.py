@@ -379,7 +379,7 @@ def test_con_el_proceso_terminando_nadie_vuelve_a_escribir_el_estado(servicio, m
     salidas = []
     monkeypatch.setattr(sc.os, "_exit", salidas.append)
     servicio.arrancar()
-    assert esperar_hasta(lambda: servicio.ruta.exists())
+    assert esperar_hasta(lambda: servicio.ruta.exists() and servicio.sio.intentos == 1)
 
     servicio._cerrar_por_senal()
     sc.ServiceController.publicar_espera("los servicios se detuvieron", 12, desde=1.0)

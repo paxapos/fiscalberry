@@ -138,7 +138,7 @@ def test_una_impresora_con_problemas_va_antes_que_todo():
     estado = _estado(printer_problems=[{"impresora": "cocina", "titulo": "No responde",
                                         "mensaje": "Revisá que esté prendida."}])
 
-    titulo, texto = service.aviso_para(estado, ["bateria"], 0)
+    titulo, texto = service.aviso_para(estado, ["segundo_plano"], 0)
 
     assert titulo == "No está imprimiendo"
     assert "cocina" in texto
@@ -149,7 +149,7 @@ def test_una_impresora_con_problemas_va_antes_que_todo():
 def test_si_falta_un_permiso_el_texto_invita_a_abrir_la_app(estado):
     titulo_sin, _ = service.aviso_para(estado, [], 0)
 
-    titulo, texto = service.aviso_para(estado, ["bateria", "notificaciones"], 0)
+    titulo, texto = service.aviso_para(estado, ["segundo_plano", "notificaciones"], 0)
 
     assert titulo == titulo_sin, "el estado de la conexión se sigue viendo"
     assert texto == "Falta un permiso: tocá para abrir"
@@ -468,6 +468,18 @@ def test_cuando_vuelve_al_primer_plano_publica_lo_que_habia_que_decir(android):
         "Listo para imprimir"]
 
 
+def test_si_pierde_y_recupera_el_primer_plano_vuelve_a_publicar_el_mismo_texto(android):
+    """Al recuperarlo el Java publica "Iniciando el servicio de impresión…":
+    aunque el estado no haya cambiado, hay que reemplazarla."""
+    servicio = _con_canal()
+    notificacion = service.Notificacion(servicio, api=36)
+    for en_primer_plano in (True, True, False, True, True):
+        android.primer_plano = en_primer_plano
+        notificacion.mostrar("Listo para imprimir", "")
+
+    assert len(servicio.gestor.publicadas) == 2
+
+
 def test_al_terminar_el_servicio_saca_la_notificacion_y_no_publica_mas(android):
     servicio = _con_canal()
     notificacion = service.Notificacion(servicio, api=36)
@@ -716,7 +728,7 @@ def test_cuando_los_servicios_se_detienen_deja_de_decir_que_esta_listo(seguimien
 
 def test_los_problemas_de_salud_salen_de_la_ultima_lectura_del_servicio(seguimiento):
     seguimiento.estado = _estado()
-    seguimiento.salud.ultima = {"sin_restriccion_de_bateria": False}
+    seguimiento.salud.ultima = {"notificaciones": False}
 
     seguimiento.seguimiento.dar_una_vuelta()
 

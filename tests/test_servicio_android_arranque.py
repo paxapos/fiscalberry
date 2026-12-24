@@ -75,6 +75,10 @@ def servicio(monkeypatch):
             pasos.append("estado:" + clave)
 
         @staticmethod
+        def avisar_en_cada_vuelta(aviso):
+            pass
+
+        @staticmethod
         def publicar_espera(motivo, segundos, desde):
             pass
 

@@ -1,11 +1,13 @@
 package com.paxapos.fiscalberry;
 
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.util.Log;
 
@@ -63,9 +65,13 @@ final class Avisos {
     }
 
     /**
-     * Avisa que el equipo debería estar imprimiendo y no lo está, y que hay
-     * que abrir la app: con la pantalla a la vista Android sí deja iniciar el
-     * servicio. Tiene que notarse (suena y se asoma), y se puede descartar.
+     * Avisa que el equipo debería estar imprimiendo y no lo está. «Reanudar»
+     * inicia el servicio sin abrir la app: que alguien toque el botón de una
+     * notificación es de los pocos casos en que Android 12+ lo deja iniciar en
+     * segundo plano. Con la batería de la app en "Restringida" no alcanza:
+     * Android cerraría el servicio al rato, y lo que hay que hacer lo explica la
+     * pantalla. El aviso se va recién cuando el servicio arrancó. Tiene que
+     * notarse (suena y se asoma), y se puede descartar.
      */
     static void noEstaImprimiendo(Context contexto) {
         NotificationManager gestor = administrador(contexto);
@@ -73,21 +79,35 @@ final class Avisos {
             NotificationChannel canal = new NotificationChannel(
                     CANAL_DE_AVISOS, "Impresión detenida",
                     NotificationManager.IMPORTANCE_HIGH);
-            canal.setDescription("Avisa cuando Fiscalberry dejó de imprimir y hay que abrir la app.");
+            canal.setDescription("Avisa cuando Fiscalberry dejó de imprimir.");
             gestor.createNotificationChannel(canal);
         }
         // setDefaults: el sonido en Android 7; desde Android 8 lo decide el canal.
-        gestor.notify(ID_NO_ESTA_IMPRIMIENDO,
-                armar(contexto, CANAL_DE_AVISOS, Notification.PRIORITY_HIGH)
-                        .setContentTitle("Fiscalberry no está imprimiendo")
-                        .setContentText("Tocá para abrir.")
-                        .setDefaults(Notification.DEFAULT_ALL)
-                        .setAutoCancel(true)
-                        .build());
+        Notification.Builder aviso = armar(contexto, CANAL_DE_AVISOS, Notification.PRIORITY_HIGH)
+                .setContentTitle("Fiscalberry no está imprimiendo")
+                .setDefaults(Notification.DEFAULT_ALL)
+                .setAutoCancel(true);
+        PendingIntent reanudar =
+                bateriaRestringida(contexto) ? null : iniciarElServicio(contexto);
+        if (reanudar != null) {
+            aviso.setContentText("Tocá «Reanudar» para volver a imprimir.")
+                    .addAction(new Notification.Action.Builder(
+                            Icon.createWithResource(contexto, contexto.getApplicationInfo().icon),
+                            "Reanudar", reanudar).build());
+        } else {
+            aviso.setContentText("Tocá para abrir.");
+        }
+        gestor.notify(ID_NO_ESTA_IMPRIMIENDO, aviso.build());
     }
 
     static void quitarNoEstaImprimiendo(Context contexto) {
         administrador(contexto).cancel(ID_NO_ESTA_IMPRIMIENDO);
+    }
+
+    private static boolean bateriaRestringida(Context contexto) {
+        return Build.VERSION.SDK_INT >= 28
+                && ((ActivityManager) contexto.getSystemService(Context.ACTIVITY_SERVICE))
+                        .isBackgroundRestricted();
     }
 
     private static NotificationManager administrador(Context contexto) {
@@ -108,6 +128,20 @@ final class Avisos {
             notificacion.setContentIntent(abrir);
         }
         return notificacion;
+    }
+
+    private static PendingIntent iniciarElServicio(Context contexto) {
+        try {
+            Intent servicio = Arranque.pedido(contexto);
+            int banderas = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+            return Build.VERSION.SDK_INT >= 26
+                    ? PendingIntent.getForegroundService(contexto, 0, servicio, banderas)
+                    : PendingIntent.getService(contexto, 0, servicio, banderas);
+        } catch (RuntimeException e) {
+            // Sin el botón, el aviso sigue sirviendo: tocarlo abre la app.
+            Log.w(TAG, "No se pudo armar el botón «Reanudar»", e);
+            return null;
+        }
     }
 
     /**

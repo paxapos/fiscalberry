@@ -26,12 +26,14 @@ que no depende de nada de lo que puede fallar al arrancar; nunca en /sdcard.
 
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
 
 import pytest
 
+from fiscalberry.android import salud
 from fiscalberry.android.app import service
 
 
@@ -46,6 +48,7 @@ def caidas(tmp_path, monkeypatch):
     monkeypatch.setattr(service.faulthandler, "enable",
                         lambda file, all_threads: activado.update(
                             archivo=file, todos_los_hilos=all_threads))
+    monkeypatch.setattr(service.faulthandler, "register", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(sys, "excepthook", lambda *a: activado.setdefault("previo", a))
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
     monkeypatch.setattr(service, "_archivo_de_caidas", None)
@@ -81,10 +84,31 @@ def test_el_archivo_de_caidas_va_en_la_carpeta_privada_de_la_app(monkeypatch, tm
     assert service._carpeta_de_caidas() is None
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="no hay señales como las de Android")
+def test_a_un_servicio_colgado_se_le_puede_pedir_en_que_estaba(tmp_path):
+    """Lo hace Autocontrol.java antes de reiniciarlo, con Python sin avanzar:
+    acá, con el hilo principal adentro de una espera que no termina."""
+    programa = (
+        "import os, signal, sys, threading\n"
+        "from fiscalberry.android.app import service\n"
+        "service.registrar_caidas(sys.argv[1])\n"
+        "def colgado_guardando():\n"
+        "    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGUSR2)).start()\n"
+        "    threading.Timer(1.0, os._exit, (0,)).start()\n"
+        "    threading.Lock().acquire() and threading.Event().wait()\n"
+        "colgado_guardando()\n")
+
+    subprocess.run([sys.executable, "-c", programa, str(tmp_path)], check=True, timeout=60,
+                   env=_entorno_con_src())
+
+    assert "colgado_guardando" in (tmp_path / service.ARCHIVO_DE_CAIDAS).read_text()
+
+
 def test_un_archivo_de_caidas_que_crecio_demasiado_se_empieza_de_nuevo(tmp_path, monkeypatch):
     """Si el servicio falla en cada arranque antes de tener log, cada intento
     agrega su traza y nadie lo vacía."""
     monkeypatch.setattr(service.faulthandler, "enable", lambda **k: None)
+    monkeypatch.setattr(service.faulthandler, "register", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
     monkeypatch.setattr(service, "_archivo_de_caidas", None)
@@ -165,6 +189,7 @@ def test_un_hilo_que_termina_con_sys_exit_no_es_una_caida(caidas, caplog):
 def test_si_no_se_puede_abrir_el_archivo_los_ganchos_se_instalan_igual(tmp_path, monkeypatch):
     activado = []
     monkeypatch.setattr(service.faulthandler, "enable", lambda **k: activado.append(k))
+    monkeypatch.setattr(service.faulthandler, "register", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
     monkeypatch.setattr(service, "_archivo_de_caidas", None)
@@ -542,14 +567,14 @@ def test_al_arrancar_la_salud_queda_en_el_log(lecturas, caplog):
 
 
 def test_un_problema_queda_explicado_en_el_log(lecturas, caplog):
-    lecturas.actual["sin_restriccion_de_bateria"] = False
+    lecturas.actual["segundo_plano_restringido"] = True
 
     with caplog.at_level(logging.INFO, logger="AndroidService"):
         service.SaludDelServicio().leer()
 
     (linea,) = _de_salud(caplog)
     assert "Android puede cortar el servicio" in linea
-    assert "sin restricciones de batería" in linea
+    assert salud.EXPLICACIONES[salud.SEGUNDO_PLANO] in linea
 
 
 def test_mientras_no_cambia_no_se_repite(lecturas, caplog):

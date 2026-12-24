@@ -24,7 +24,6 @@ logger = getLogger("SaludAndroid")
 
 # Los problemas, del más grave al menos grave.
 SEGUNDO_PLANO = "segundo_plano"
-BATERIA = "bateria"
 ARRANQUE_RECHAZADO = "arranque_rechazado"
 NOTIFICACIONES = "notificaciones"
 
@@ -32,8 +31,6 @@ NOTIFICACIONES = "notificaciones"
 EXPLICACIONES = {
     SEGUNDO_PLANO: ("la batería de la app está en \"Restringido\": Android no deja que el "
                     "servicio pase a primer plano, ni siquiera con la app abierta, y lo cierra"),
-    BATERIA: ("falta el permiso \"sin restricciones de batería\": si el servicio se cae con "
-              "la app cerrada, desde Android 12 el sistema no deja volver a iniciarlo"),
     ARRANQUE_RECHAZADO: "Android no dejó iniciar el servicio de impresión con la app cerrada",
     NOTIFICACIONES: ("las notificaciones de la app están apagadas: no se ve la del servicio "
                      "ni el aviso de que dejó de imprimir"),
@@ -44,8 +41,6 @@ EXPLICACIONES = {
 ARCHIVO_DE_RECHAZO = "arranque_rechazado.json"
 
 # android.provider.Settings
-_PEDIR_PERMISO_DE_BATERIA = "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
-_LISTA_DE_BATERIA = "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"
 _DATOS_DE_LA_APP = "android.settings.APPLICATION_DETAILS_SETTINGS"
 _NOTIFICACIONES_DE_LA_APP = "android.settings.APP_NOTIFICATION_SETTINGS"
 _EXTRA_PAQUETE = "android.provider.extra.APP_PACKAGE"
@@ -99,8 +94,10 @@ def leer_salud():
     """
     Cómo está el equipo para que el servicio siga vivo:
 
-    - `sin_restriccion_de_bateria`: la app tiene el permiso "sin restricciones
-      de batería" (PowerManager.isIgnoringBatteryOptimizations).
+    - `sin_restriccion_de_bateria`: el usuario dejó a la app "sin restricciones
+      de batería" (PowerManager.isIgnoringBatteryOptimizations). Queda en el
+      log y en el diagnóstico; que no lo esté no es un problema: el servicio
+      no lo necesita y la app no lo pide.
     - `segundo_plano_restringido`: el usuario puso la batería de la app en
       "Restringido" (ActivityManager.isBackgroundRestricted, Android 9+; antes
       no existe y es False).
@@ -141,8 +138,6 @@ def problemas(salud):
     encontrados = []
     if salud.get("segundo_plano_restringido") is True:
         encontrados.append(SEGUNDO_PLANO)
-    if salud.get("sin_restriccion_de_bateria") is False:
-        encontrados.append(BATERIA)
     if salud.get("arranque_rechazado"):
         encontrados.append(ARRANQUE_RECHAZADO)
     if salud.get("notificaciones") is False:
@@ -225,16 +220,7 @@ def _pedidos_para(problema, contexto):
         pedido.setData(Uri.parse("package:" + paquete))
         return pedido
 
-    if problema == ARRANQUE_RECHAZADO:
-        # Casi siempre es por el permiso de batería. Si ya está dado, pedirlo
-        # de nuevo no muestra nada: lo que queda por revisar está en los datos
-        # de la app.
-        problema = SEGUNDO_PLANO if leer_salud()["sin_restriccion_de_bateria"] else BATERIA
-
-    if problema == BATERIA:
-        return [de_la_app(_PEDIR_PERMISO_DE_BATERIA), Intent(_LISTA_DE_BATERIA),
-                de_la_app(_DATOS_DE_LA_APP)]
-    if problema == SEGUNDO_PLANO:
+    if problema in (SEGUNDO_PLANO, ARRANQUE_RECHAZADO):
         return [de_la_app(_DATOS_DE_LA_APP)]
     if problema == NOTIFICACIONES:
         pedidos = []

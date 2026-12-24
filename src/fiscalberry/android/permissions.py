@@ -4,8 +4,8 @@ Permisos de Android que Fiscalberry le pide al usuario desde la pantalla.
 
 Tres funciones: qué permisos le corresponden a este equipo
 (`get_required_permissions`), cuáles faltan (`check_all_permissions`) y pedir
-los que faltan (`request_all_permissions`). El permiso de batería y el de
-notificaciones como ajuste del sistema no pasan por acá: ver
+los que faltan (`request_all_permissions`). La batería y las
+notificaciones como ajustes del sistema no pasan por acá: ver
 `fiscalberry/android/salud.py`.
 """
 

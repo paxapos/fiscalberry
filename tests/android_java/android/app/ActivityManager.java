@@ -19,6 +19,11 @@ public class ActivityManager {
         public boolean foreground;
     }
 
+    /** Android 9+: el usuario dejó la batería de la app en "Restringida". */
+    public boolean isBackgroundRestricted() {
+        return Simulador.bateriaRestringida;
+    }
+
     /** Desde Android 8 solo informa los servicios de la propia app. */
     public List<RunningServiceInfo> getRunningServices(int cuantos) {
         List<RunningServiceInfo> servicios = new ArrayList<RunningServiceInfo>();
