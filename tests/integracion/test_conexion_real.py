@@ -181,6 +181,9 @@ def test_se_cae_el_broker_y_vuelve(banco, medir):
     presentaciones = len(banco.conexiones_mqtt_del_equipo())
     conexiones = len(banco.pasarela.eventos("sio_conexion"))
 
+    # El broker de prueba guarda las sesiones una vez por segundo: si lo matan
+    # antes, se olvida del equipo y de lo que le publiquen después.
+    time.sleep(2.5)
     banco.broker.matar()
     medir("nota la caída de MQTT", _esperar(
         banco, "notar la caída del broker", lambda: _mqtt_caido(banco), AVISO_DE_CAIDA))
