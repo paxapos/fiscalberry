@@ -103,19 +103,14 @@ class FiscalberrySio:
                 self.server_url, self.uuid, self.namespaces,
                 registrar=self._registrar_eventos,
                 al_conectar=self._al_conectar,
+                al_terminar=lambda: self._al_terminar(conexion),
             )
             self._conexion = conexion
-            hilo = threading.Thread(target=self._run, args=(conexion,),
+            hilo = threading.Thread(target=conexion.correr,
                                     daemon=True, name="socketio")
             FiscalberrySio._hilo = hilo
             hilo.start()
             return hilo
-
-    def _run(self, conexion):
-        try:
-            conexion.correr()
-        finally:
-            self._al_terminar(conexion)
 
     def _al_conectar(self):
         ahora = time.monotonic()
@@ -199,7 +194,7 @@ class FiscalberrySio:
                 "desde": self._desde,
                 "transporte": conexion.transporte if conectado else None,
                 "reconexiones": max(0, FiscalberrySio._conexiones_logradas - 1),
-                "ultimo_error": self._ultimo_error,
+                "ultimo_error": None if conectado else self._ultimo_error,
             }
 
     def duracion_de_la_ultima_conexion(self):

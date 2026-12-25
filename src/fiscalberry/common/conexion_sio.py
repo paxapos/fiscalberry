@@ -104,7 +104,9 @@ def _resumir(error):
 class ConexionSio:
     """
     `registrar(cliente, conexion)` agrega los eventos de quien la usa.
-    `al_conectar()` se llama cuando la conexión quedó establecida.
+    `al_conectar()` se llama cuando la conexión quedó establecida y
+    `al_terminar()`, una sola vez, cuando terminó: antes de despedir al
+    servidor, que con la red muerta tarda.
 
     Después de `correr()`: `error` dice por qué terminó (None si la cerraron a
     propósito) y `duracion` cuántos segundos estuvo conectada.
@@ -116,12 +118,14 @@ class ConexionSio:
     lo único que `correr()` espera. Así `cerrar()` corta en cualquier momento.
     """
 
-    def __init__(self, url, uuid, namespace, registrar=None, al_conectar=None):
+    def __init__(self, url, uuid, namespace, registrar=None, al_conectar=None,
+                 al_terminar=None):
         self.url = url
         self.uuid = uuid
         self.namespace = namespace
         self._registrar = registrar
         self._al_conectar = al_conectar
+        self._al_terminar = al_terminar
 
         self._cambio = threading.Condition()
         # Nada de esto vuelve atrás: una conexión terminada no revive.
@@ -157,6 +161,12 @@ class ConexionSio:
 
     def correr(self):
         """Conecta y espera a que la conexión termine. Nunca lanza."""
+        try:
+            self._conectar_y_esperar()
+        finally:
+            self._avisar_que_termino()
+
+    def _conectar_y_esperar(self):
         if self.cerrada:
             return
         cliente = self._crear_cliente()
@@ -169,6 +179,9 @@ class ConexionSio:
             if self._esperar_el_namespace(cliente):
                 self._quedar_conectada(cliente)
         finally:
+            # Antes de darla por desconectada: quien pregunta por el estado no
+            # puede verla caída sin el motivo.
+            self._avisar_que_termino()
             self._terminar()
             self._despedir(cliente)
 
@@ -227,7 +240,6 @@ class ConexionSio:
         with self._cambio:
             self.conectada = not (self._cerrada or self._cortada)
             self._cambio.wait_for(lambda: self._cerrada or self._cortada)
-            self.conectada = False
             self.duracion = time.monotonic() - inicio
             if not self._cerrada:
                 self.error = self._error_del_corte()
@@ -362,6 +374,15 @@ class ConexionSio:
             self._al_conectar()
         except Exception as e:
             logger.error(f"Socket.IO: error al avisar de la conexión: {e}", exc_info=True)
+
+    def _avisar_que_termino(self):
+        avisar, self._al_terminar = self._al_terminar, None
+        if avisar is None:
+            return
+        try:
+            avisar()
+        except Exception as e:
+            logger.error(f"Socket.IO: error al avisar del fin de la conexión: {e}", exc_info=True)
 
     @staticmethod
     def _desconectar(cliente):

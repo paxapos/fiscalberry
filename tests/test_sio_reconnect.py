@@ -203,6 +203,21 @@ def test_estado_tras_la_caida_guarda_el_motivo_y_el_momento(sio):
     assert estado["desde"] > conectado_desde
 
 
+def test_la_caida_se_ve_con_su_motivo_aunque_la_despedida_tarde(sio):
+    """Con la red muerta, despedir al servidor tarda. Mientras tanto la pantalla
+    ya muestra al equipo sin conexión, y tiene que poder decir por qué."""
+    _, cliente = _conectar(sio)
+    conectado_desde = sio.estado()["desde"]
+    ClienteFalso.desconexion_colgada = threading.Event()
+
+    cliente.cortar()
+    assert esperar_hasta(lambda: not sio.estado()["conectado"])
+
+    estado = sio.estado()
+    assert "transport error" in (estado["ultimo_error"] or "")
+    assert estado["desde"] > conectado_desde
+
+
 def test_estado_cuenta_las_reconexiones_y_limpia_el_error_al_volver(sio):
     hilo, cliente = _conectar(sio)
     cliente.cortar()
