@@ -563,7 +563,7 @@ def equipos(monkeypatch):
         return nd.NetworkSearchResult(printers=list(hay["red"]))
     monkeypatch.setattr(nd, "search_network", red)
     monkeypatch.setattr(usb_discovery, "search_usb", lambda: hay["usb"])
-    monkeypatch.setattr(printer_detector, "listar_impresoras", lambda: hay["sistema"])
+    monkeypatch.setattr(printer_detector, "listar_impresoras", lambda fallas=None: hay["sistema"])
     return hay
 
 
@@ -654,7 +654,7 @@ def test_impresoras_de_android(pedir, servidor, equipos, config):
 
 
 def test_si_falla_la_lista_del_sistema_queda_lo_demas(pedir, servidor, equipos, monkeypatch):
-    def rota():
+    def rota(fallas=None):
         raise RuntimeError("lpstat")
     monkeypatch.setattr(printer_detector, "listar_impresoras", rota)
     equipos["red"] = [nd.NetworkPrinter(host="192.168.1.50")]
@@ -683,6 +683,17 @@ def test_en_android_sin_bluetooth_dice_que_revisar(pedir, servidor, equipos, mon
     equipos["sistema"] = [{"name": "BT-58", "mac_address": "00:11:22:AA:BB:CC",
                            "connection": "Bluetooth"}]
     assert _buscar(pedir, servidor)["avisos"] == []
+
+
+def test_si_no_se_pudo_revisar_el_bluetooth_lo_dice(pedir, servidor, equipos, monkeypatch):
+    def sin_permiso(fallas):
+        fallas.append("No se pudo revisar el Bluetooth.")
+        return []
+    monkeypatch.setattr(printer_detector, "ANDROID", True)
+    monkeypatch.setattr(printer_detector, "listar_impresoras", sin_permiso)
+    r = _buscar(pedir, servidor)
+    # sin el consejo de prenderlo: puede estar prendido
+    assert (r["ok"], r["parcial"], r["avisos"]) == (True, True, ["No se pudo revisar el Bluetooth."])
 
 
 def test_la_busqueda_se_corta_a_tiempo_con_lo_encontrado(pedir, servidor, equipos, monkeypatch):

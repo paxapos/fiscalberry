@@ -289,7 +289,7 @@ def merge(network=None, usb=None, queues=None, service=None):
         for p in usb.serial:
             item = _de_com(p)
             cola = puertos_de_cola.get(p.device.upper())
-            if cola and not item.hidden:
+            if cola:
                 item = replace(item, hidden=True,
                                hidden_reason=f"Es la misma impresora que \"{cola}\", instalada en Windows")
             encontradas.append(item)
@@ -320,17 +320,17 @@ def merge(network=None, usb=None, queues=None, service=None):
         encontradas = marcadas
 
     encontradas = _numerar(encontradas)
-    # Nada usable en ningún lado: lo más probable es la que Windows da por apagada;
-    # si no hay, y la PC sí tiene red, una impresora de red en otro rango. Si ya
-    # apareció alguna, es ruido.
-    if not any(f.selectable and not f.hidden for f in encontradas):
-        apagadas = [c.nombre for c in colas if c.fuera_de_linea and not c.virtual]
-        if apagadas:
-            avisos.append(f"Windows dice que está apagada o desenchufada: {', '.join(apagadas[:3])}. "
-                          "Prendela, revisá el cable y buscá de nuevo.")
-        elif (network is not None and not network.error and not network.cancelled
-              and network.usable_adapters):
-            avisos.append(OTRO_RANGO)
+    # Si ya apareció alguna, estos dos avisos son ruido: la que Windows da por
+    # apagada y, si la PC tiene red, una impresora de red en otro rango.
+    apagadas = [c.nombre for c in colas if c.fuera_de_linea and not c.virtual]
+    if (apagadas and network is not None and usb is not None
+            and not any(f.candidate is not None and not f.hidden for f in encontradas)):
+        avisos.append(f"Windows dice que está apagada o desenchufada: {', '.join(apagadas[:3])}. "
+                      "Prendela, revisá el cable y buscá de nuevo.")
+    if (not any(f.selectable and not f.hidden for f in encontradas)
+            and network is not None and not network.error and not network.cancelled
+            and network.usable_adapters):
+        avisos.append(OTRO_RANGO)
     encontradas.sort(key=lambda f: (f.hidden, bool(f.configured_as), f.rank, f.title.casefold(),
                                     f.key))
     return encontradas, list(dict.fromkeys(a for a in avisos if a))

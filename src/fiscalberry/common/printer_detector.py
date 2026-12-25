@@ -12,6 +12,10 @@ import sys
 from fiscalberry.common.fiscalberry_logger import getLogger
 logger = getLogger("PrinterDetector")
 
+SIN_PERMISO_BLUETOOTH = (
+    "No se pudo revisar el Bluetooth. En los ajustes de ese celular o tablet, dale a Fiscalberry "
+    "el permiso \"Dispositivos cercanos\" y buscá de nuevo.")
+
 # Detectar si estamos en Android
 ANDROID = False
 try:
@@ -176,9 +180,12 @@ def request_android_usb_permission(device_name=None):
         return False
 
 
-def listar_impresoras():
+def listar_impresoras(fallas=None):
     """
     Lista todas las impresoras disponibles según la plataforma.
+    
+    Args:
+        fallas (list): Si se pasa, se le agrega qué no se pudo revisar, para la persona.
     
     Returns:
         list: Lista de nombres de impresoras o diccionarios con info (Android)
@@ -197,7 +204,7 @@ def listar_impresoras():
         try:
             from fiscalberry.common.bluetooth_printer import scan_bluetooth_printers
             logger.debug("Escaneando impresoras Bluetooth...")
-            bt_printers = scan_bluetooth_printers(timeout=5)
+            bt_printers = scan_bluetooth_printers(timeout=5, lanzar=fallas is not None)
             
             if bt_printers:
                 logger.debug(f"Encontradas {len(bt_printers)} impresoras Bluetooth")
@@ -205,6 +212,9 @@ def listar_impresoras():
         except Exception as e:
             logger.error(f"Error escaneando Bluetooth: {e}")
             bt_printers = []
+            if fallas is not None:
+                fallas.append(SIN_PERMISO_BLUETOOTH if "BLUETOOTH_CONNECT" in str(e)
+                              else "No se pudo revisar el Bluetooth.")
         
         if usb_printers:
             logger.debug(f"Encontradas {len(usb_printers)} impresoras USB")

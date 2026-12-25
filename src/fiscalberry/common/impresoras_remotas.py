@@ -164,7 +164,7 @@ def _buscar():
 
     def del_sistema():
         try:
-            otras.extend(_del_sistema(service))
+            otras.extend(_del_sistema(service, fallas))
         except Exception as e:
             logger.warning("No se pudieron listar las impresoras del sistema: %s", e)
             fallas.append("No se pudieron revisar las impresoras instaladas.")
@@ -189,7 +189,8 @@ def _buscar():
     impresoras.sort(key=lambda i: i["oculta"])
     avisos = [OTRO_RANGO if a == printer_search.OTRO_RANGO else sanear_texto(a, 300)
               for a in resultado.notes[:10]] + fallas
-    if printer_detector.ANDROID and not any(i["origen"] == "bluetooth" for i in impresoras):
+    if (printer_detector.ANDROID and not fallas
+            and not any(i["origen"] == "bluetooth" for i in impresoras)):
         avisos.append(SIN_BLUETOOTH)
     return _acotar({"ok": True,
                     "parcial": (resultado.cancelled or resultado.incomplete or hilo.is_alive()
@@ -220,13 +221,13 @@ def _impresora(clave, origen, titulo, subtitulo, detalles=(), nota="", conexion=
     }
 
 
-def _del_sistema(service):
+def _del_sistema(service, fallas):
     """Lo que PrinterSearch no mira: colas de CUPS (Linux) y USB y Bluetooth (Android)."""
     if sys.platform == "win32":
         return []           # las colas de Windows ya las trae PrinterSearch
     from fiscalberry.common.printer_detector import listar_impresoras
     return [_de_cups(p, service) if isinstance(p, str) else _de_android(p, service)
-            for p in listar_impresoras()]
+            for p in listar_impresoras(fallas)]
 
 
 def _de_cups(nombre, service):

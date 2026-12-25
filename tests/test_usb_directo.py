@@ -746,3 +746,12 @@ def test_id_invalido_en_el_config_es_un_error_claro(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     with pytest.raises(DriverError, match="idVendor"):
         build_driver(dict(CONFIG_GUARDADA, idVendor="epson"))
+
+
+def test_en_android_no_se_buscan_puertos_com(monkeypatch):
+    """pyserial no conoce Android: daba error en todas las búsquedas (#184)."""
+    def no_conoce_la_plataforma():
+        raise ImportError("Sorry: no implementation for your platform")
+    monkeypatch.setattr(ud, "list_serial_ports", no_conoce_la_plataforma)
+    r = ud.search_usb(platform="android", usbprint=lambda: [])
+    assert (r.serial, r.errors) == ([], [])

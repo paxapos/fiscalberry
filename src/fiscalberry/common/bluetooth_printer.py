@@ -319,12 +319,13 @@ class BluetoothPrinter(Escpos):
 # FUNCIONES DE UTILIDAD PARA ESCANEO Y EMPAREJAMIENTO
 # =============================================================================
 
-def scan_bluetooth_printers(timeout=10):
+def scan_bluetooth_printers(timeout=10, lanzar=False):
     """
     Lista las impresoras Bluetooth ya emparejadas con el equipo.
     
     Args:
         timeout (int): Sin efecto; queda por compatibilidad con quien lo pasa.
+        lanzar (bool): Si no se pudieron leer, lanza en vez de devolver [].
         
     Returns:
         list: Lista de diccionarios con información de impresoras encontradas
@@ -399,6 +400,8 @@ def scan_bluetooth_printers(timeout=10):
         
     except Exception as e:
         logger.error(f"Error escaneando Bluetooth: {e}", exc_info=True)
+        if lanzar:
+            raise
         return []
 
 

@@ -559,7 +559,9 @@ def search_usb(platform=None, usbprint=None, serial=None, usb_devices=None):
         logger.warning(f"No se pudieron listar las impresoras USB: {e}")
         resultado.errors.append("No se pudieron revisar las impresoras USB.")
     try:
-        resultado.serial = serial() if serial else list_serial_ports()
+        # pyserial no conoce Android, y ahí no hay puertos COM.
+        if serial or platform != "android":
+            resultado.serial = (serial or list_serial_ports)()
     except Exception as e:
         logger.warning(f"No se pudieron listar los puertos COM: {e}")
         resultado.errors.append("No se pudieron revisar todas las impresoras conectadas por cable.")

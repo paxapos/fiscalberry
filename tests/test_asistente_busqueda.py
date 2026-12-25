@@ -176,15 +176,34 @@ def test_avisos_de_cada_fuente():
     assert avisos[-1] == ps.OTRO_RANGO     # no se encontró nada usable
 
 
-def test_si_windows_la_da_por_apagada_se_dice_eso_y_no_que_escriba_una_direccion():
+def test_si_windows_la_da_por_apagada_se_dice_cual():
     encontradas, avisos = ps.merge(red(), usb(), colas(COLA_OFFLINE, COLA_PDF))
-    aviso, = avisos
+    aviso, otra_red = avisos
+    assert otra_red == ps.OTRO_RANGO     # la apagada puede ser una vieja, y no la que se busca
     assert "POS-58" in aviso and "PDF" not in aviso
     assert "apagada" in aviso and "buscá de nuevo" in aviso
     apagada = next(f for f in encontradas if f.title == "POS-58")
     assert apagada.hidden and "Prendela" in apagada.hidden_reason
     # Con otra que se puede usar, no hace falta.
     assert ps.merge(red(), usb([GENERICA_USB]), colas(COLA_OFFLINE))[1] == []
+    # Mientras busca todavía no se sabe.
+    assert ps.merge(None, None, colas(COLA_OFFLINE))[1] == []
+
+
+def test_la_que_contesta_por_la_red_no_esta_apagada_aunque_windows_lo_diga():
+    """Ya cargada en la PC, y con una cola de Windows que figura sin conexión."""
+    cola_vieja = cola("Cocina", "IP_192.168.1.50", atributos=0x40 | 0x400)
+    service = PrinterSetupService(config=ConfigFalso(
+        {"Cocina": {"driver": "Network", "host": "192.168.1.50", "port": "9100"}}))
+    encontradas, avisos = ps.merge(red(de_red("192.168.1.50")), usb(), colas(cola_vieja), service)
+    assert encontradas[0].configured_as == "Cocina"
+    assert not any("apagada" in a for a in avisos)
+
+
+def test_el_puerto_de_una_impresora_instalada_no_invita_a_cargarla_dos_veces():
+    encontradas, _ = ps.merge(red(), usb(serial=[COM_PLACA]), colas(cola("POS-80", COM_PLACA.device + ":")))
+    puerto = next(f for f in encontradas if COM_PLACA.device in f.title + f.subtitle)
+    assert puerto.hidden and "POS-80" in puerto.hidden_reason
 
 
 @pytest.mark.parametrize("texto", [

@@ -182,3 +182,20 @@ def test_en_un_equipo_sin_bluetooth_listar_no_es_un_error(monkeypatch):
 
     assert bt.scan_bluetooth_printers() == []
     assert errores == []
+
+
+def test_sin_el_permiso_se_puede_saber_que_no_se_reviso(android, monkeypatch):
+    """Sin esto, "Buscar impresoras" decía que no había ninguna emparejada."""
+    from fiscalberry.common import printer_detector
+
+    def sin_permiso():
+        raise Exception("java.lang.SecurityException: Need android.permission.BLUETOOTH_CONNECT")
+    android.getBondedDevices = sin_permiso
+    monkeypatch.setattr(printer_detector, "ANDROID", True)
+    monkeypatch.setattr(printer_detector, "get_android_usb_printers", lambda: [])
+
+    assert printer_detector.listar_impresoras() == []       # al vincular la PC, como siempre
+    fallas = []
+    assert printer_detector.listar_impresoras(fallas) == []
+    falla, = fallas
+    assert "Dispositivos cercanos" in falla and "buscá de nuevo" in falla
