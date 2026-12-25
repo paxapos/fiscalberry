@@ -1,12 +1,18 @@
 import threading
 import requests
 import json
+from fiscalberry.common import found_printers
 from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.printer_detector import listar_impresoras
 from fiscalberry.version import VERSION
 
 configberry = Configberry()
+
+# Lo último que encontró la búsqueda de impresoras; None hasta que termina algo.
+_encontradas = None
+_busqueda = None
+_busqueda_lock = threading.Lock()
 
 def send_discover():
     """
@@ -48,6 +54,9 @@ def send_discover():
         logger.error(f"DISCOVER:: falló la detección de impresoras ({e}); "
                      "se registra el dispositivo sin lista de impresoras.")
         data["installed_printers"] = []
+
+    if _encontradas is not None:
+        data["found_printers"] = _encontradas
 
     senddata = {
         "uuid": uuidval,
@@ -152,6 +161,42 @@ def send_discover_hasta_registrar(stop_event=None, on_intento_fallido=None, espe
     return False
 
 
+def _informar_encontradas(encontradas):
+    global _encontradas
+    _encontradas = encontradas
+    send_discover()
+
+
+def actualizar_encontradas(cambios):
+    """Reemplaza las claves de `found_printers` que se volvieron a buscar (#207)."""
+    _informar_encontradas(dict(_encontradas or found_printers.vacio(), **cambios))
+
+
+def _buscar_e_informar():
+    try:
+        found_printers.buscar(_informar_encontradas)
+    except Exception as e:
+        getLogger().error(f"DISCOVER:: falló la búsqueda de impresoras: {e}")
+
+
+def buscar_impresoras_en_segundo_plano():
+    """Una sola vez por arranque, sin demorar a quien llama."""
+    global _busqueda
+    with _busqueda_lock:
+        if _busqueda is None:
+            _busqueda = threading.Thread(target=_buscar_e_informar, daemon=True,
+                                         name="fiscalberry-found-printers")
+            _busqueda.start()
+    return _busqueda
+
+
+def _registrar_y_buscar():
+    # La búsqueda va después del registro y en otro hilo: SocketIO espera a
+    # este, y dos discover a la vez sobre un equipo nuevo lo duplican.
+    if send_discover():
+        buscar_impresoras_en_segundo_plano()
+
+
 def send_discover_in_thread():
-    thread = threading.Thread(target=send_discover, daemon=True)
+    thread = threading.Thread(target=_registrar_y_buscar, daemon=True)
     return thread

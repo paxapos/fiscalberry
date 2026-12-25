@@ -338,7 +338,8 @@ class ResultadoPrueba:
         return False
 
 
-def contenido_del_ticket(candidato, alias, comercio, codigo, ahora):
+def contenido_del_ticket(candidato, alias, comercio, codigo, ahora,
+                         confirmar_en="la pantalla de Fiscalberry"):
     """Las líneas del ticket, para imprimir y para los tests."""
     tipo = TIPOS_DE_CONEXION.get(candidato.connection, candidato.connection)
     if candidato.detail:
@@ -353,7 +354,7 @@ def contenido_del_ticket(candidato, alias, comercio, codigo, ahora):
         ],
         "codigo": codigo,
         "pie": "Si podés leer este ticket, la impresora funciona. "
-               "Confirmalo en la pantalla de Fiscalberry.",
+               f"Confirmalo en {confirmar_en}.",
     }
 
 
@@ -486,7 +487,7 @@ def detectar_velocidad(candidato, crear_driver, velocidades=VELOCIDADES_SERIE,
 
 def probar(candidato, alias, comercio="", codigo=None, ahora=None,
            crear_driver=None, win32print=None, espera_cola=ESPERA_COLA_WINDOWS,
-           espera_estado=ESPERA_ESTADO):
+           espera_estado=ESPERA_ESTADO, confirmar_en="la pantalla de Fiscalberry"):
     """
     Imprime el ticket de prueba de un candidato todavía sin guardar.
 
@@ -503,7 +504,8 @@ def probar(candidato, alias, comercio="", codigo=None, ahora=None,
         detectado = detectar_velocidad(candidato, crear_driver)
         if detectado is not candidato:
             candidato = resultado.candidato = detectado
-    contenido = contenido_del_ticket(candidato, alias, comercio, codigo, ahora)
+    contenido = contenido_del_ticket(candidato, alias, comercio, codigo, ahora,
+                                     confirmar_en)
 
     try:
         driver = crear_driver(candidato.driver_config)[0]
