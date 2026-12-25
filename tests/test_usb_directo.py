@@ -381,7 +381,7 @@ def test_busqueda_usb_no_revienta_si_falla_una_parte():
     assert len(r.incompatible) == 1
 
     r = ud.search_usb(platform="linux", usbprint=lambda: [], serial=roto)
-    assert r.errors == ["No se pudieron revisar los puertos COM."]
+    assert r.errors == ["No se pudieron revisar todas las impresoras conectadas por cable."]
     assert r.incompatible == []
 
 

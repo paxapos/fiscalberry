@@ -660,6 +660,29 @@ def test_si_falla_la_lista_del_sistema_queda_lo_demas(pedir, servidor, equipos, 
     equipos["red"] = [nd.NetworkPrinter(host="192.168.1.50")]
     r = _buscar(pedir, servidor)
     assert r["ok"] is True and len(r["impresoras"]) == 1
+    assert r["parcial"] is True
+
+
+@pytest.mark.parametrize("falla", ["red", "usb"])
+def test_si_no_se_pudo_revisar_todo_no_se_da_por_completa(pedir, servidor, equipos, monkeypatch,
+                                                           falla):
+    if falla == "red":
+        monkeypatch.setattr(nd, "search_network", lambda cancel=None: nd.NetworkSearchResult(
+            error="No se pudo revisar la red."))
+    else:
+        equipos["usb"].errors = ["No se pudieron revisar las impresoras USB."]
+    r = _buscar(pedir, servidor)
+    assert (r["ok"], r["parcial"], len(r["avisos"])) == (True, True, 1)
+
+
+def test_en_android_sin_bluetooth_dice_que_revisar(pedir, servidor, equipos, monkeypatch):
+    assert _buscar(pedir, servidor)["avisos"] == []     # en una PC no
+    monkeypatch.setattr(printer_detector, "ANDROID", True)
+    aviso, = _buscar(pedir, servidor)["avisos"]
+    assert "Bluetooth prendido" in aviso and "buscá de nuevo" in aviso
+    equipos["sistema"] = [{"name": "BT-58", "mac_address": "00:11:22:AA:BB:CC",
+                           "connection": "Bluetooth"}]
+    assert _buscar(pedir, servidor)["avisos"] == []
 
 
 def test_la_busqueda_se_corta_a_tiempo_con_lo_encontrado(pedir, servidor, equipos, monkeypatch):
@@ -801,6 +824,7 @@ def test_el_aviso_de_otro_rango_no_nombra_botones_de_fiscalberry(pedir, servidor
     aviso, = _buscar(pedir, servidor)["avisos"]
     assert "hoja de configuración" in aviso
     assert "Sé la dirección" not in aviso
+    assert "llamá a soporte" in aviso
 
 
 # --------------------------------------------------------------------------

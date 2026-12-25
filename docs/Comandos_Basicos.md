@@ -182,7 +182,8 @@ formato de `respuesta` está en el
   demás salen después, en orden. Si en 10 segundos no terminó, una de red contesta `en_curso` (o
   por qué no se llega a ella, si no está) y las demás `problema: "timeout"`. Si la prueba se
   cuelga, al minuto las comandas salen igual.
-- La búsqueda se corta a los 25 segundos con lo que encontró (`parcial: true`).
+- La búsqueda se corta a los 25 segundos con lo que encontró. `parcial: true` quiere decir que no se pudo revisar
+  todo: se cortó, o falló la red, el USB o la lista de impresoras del sistema.
 - La prueba no se reintenta, no queda en la cola de impresión y no toca el `config.ini`. Si en
   una cola de Windows no sale, se borra para que no salga sola más tarde.
 - Se pueden probar los drivers que devuelve la búsqueda: `Network`, `Win32Raw`, `UsbPrint`,

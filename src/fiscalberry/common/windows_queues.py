@@ -78,21 +78,19 @@ ERROR_SPOOLER = "spooler"
 ERROR_NO_WINDOWS = "no_windows"
 
 AVISO_SOLO_LOCALES = (
-    "Hay una impresora compartida de otra computadora que no responde (puede "
-    "estar apagada): se muestran solo las impresoras instaladas en esta "
-    "computadora."
+    "Hay una impresora compartida de otra computadora que no contesta. Si es la "
+    "que buscás, prendé esa computadora y buscá de nuevo."
 )
 
 EXPLICACIONES = {
     ERROR_TIMEOUT: (
         "Windows tardó demasiado en mostrar sus impresoras. Suele pasar cuando "
-        "hay una impresora compartida de otra computadora que está apagada. "
-        "Probá de nuevo; la impresora también se puede buscar por red o USB."
+        "hay una impresora compartida de otra computadora que está apagada: "
+        "prendela y buscá de nuevo."
     ),
     ERROR_SPOOLER: (
-        "Windows no pudo mostrar sus impresoras: el servicio de impresión "
-        "(Cola de impresión) puede estar detenido. Reiniciar la computadora "
-        "suele resolverlo."
+        "Windows no pudo mostrar las impresoras instaladas en la PC. Reiniciá "
+        "la PC y buscá de nuevo."
     ),
     ERROR_NO_WINDOWS: "Las colas de impresión solo existen en Windows.",
     ERROR_CANCELADO: "",

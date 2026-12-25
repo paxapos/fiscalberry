@@ -90,6 +90,13 @@ class SearchResult:
         return [f for f in self.found if show_all or not f.hidden]
 
     @property
+    def incomplete(self):
+        """Algo no se pudo revisar: que una impresora no aparezca no quiere decir que no esté."""
+        from fiscalberry.common.windows_queues import ERROR_NO_WINDOWS
+        return bool(None in (self.network, self.usb, self.queues) or self.network.error
+                    or self.usb.errors or self.queues.error not in (None, ERROR_NO_WINDOWS))
+
+    @property
     def hidden_count(self):
         return sum(1 for f in self.found if f.hidden)
 
@@ -174,7 +181,7 @@ def _de_usbprint(d):
 
 
 _RAZON_COM = {"bluetooth": "Es un puerto de Bluetooth", "modem": "Es un módem",
-              "placa": "Es un puerto de la computadora, sin nada USB"}
+              "placa": "Si tu impresora usa el cable ancho con tornillos, puede ser esta: probala."}
 
 
 def _de_com(p):
@@ -217,8 +224,10 @@ def _de_cola(c):
     if c.virtual:
         razon = "No es una impresora de tickets (PDF, XPS, OneNote o fax)"
     elif c.fuera_de_linea:
-        razon = "Windows la marca fuera de línea"
-    nota = "Windows avisa un problema con esta impresora" if not c.oculta and not c.lista else ""
+        razon = ("Windows dice que está apagada o desenchufada. Prendela, revisá el cable y "
+                 "buscá de nuevo.")
+    nota = ("Windows avisa un problema con esta impresora. Fijate que tenga papel, la tapa cerrada "
+            "y ninguna luz roja, y probala." if not c.oculta and not c.lista else "")
     candidato = c.candidato()
     return FoundPrinter(key=candidato.stable_id, title=c.nombre, subtitle=subtitulo,
                         source=SOURCE_WINDOWS, candidate=candidato, details=tuple(detalles),
@@ -230,10 +239,11 @@ def _de_cola(c):
 def _de_incompatible(i):
     from fiscalberry.common.usb_discovery import INCOMPATIBLE_WINUSB
     if i.reason == INCOMPATIBLE_WINUSB:
-        nota = ("Tiene instalado un driver especial que Fiscalberry no puede usar. "
-                "No se cambia nada.")
+        nota = ("Está instalada de una forma que Fiscalberry no puede usar. "
+                "Llamá a soporte.")
     else:
-        nota = "Windows no la reconoce: hace falta instalar el driver del fabricante."
+        nota = ("Windows no reconoce esta impresora: falta instalar el programa que trae. "
+                "Si no sabés cómo, llamá a soporte.")
     detalles = [f"USB {i.ids}"]
     if i.service:
         detalles.append(f"Driver actual: {i.service}")
@@ -310,12 +320,17 @@ def merge(network=None, usb=None, queues=None, service=None):
         encontradas = marcadas
 
     encontradas = _numerar(encontradas)
-    # Nada usable en ningún lado y la PC sí tiene red: lo más probable es una
-    # impresora de red en otro rango. Si ya apareció alguna, es ruido.
-    if (network is not None and not network.error and not network.cancelled
-            and network.usable_adapters
-            and not any(f.selectable and not f.hidden for f in encontradas)):
-        avisos.append(OTRO_RANGO)
+    # Nada usable en ningún lado: lo más probable es la que Windows da por apagada;
+    # si no hay, y la PC sí tiene red, una impresora de red en otro rango. Si ya
+    # apareció alguna, es ruido.
+    if not any(f.selectable and not f.hidden for f in encontradas):
+        apagadas = [c.nombre for c in colas if c.fuera_de_linea and not c.virtual]
+        if apagadas:
+            avisos.append(f"Windows dice que está apagada o desenchufada: {', '.join(apagadas[:3])}. "
+                          "Prendela, revisá el cable y buscá de nuevo.")
+        elif (network is not None and not network.error and not network.cancelled
+              and network.usable_adapters):
+            avisos.append(OTRO_RANGO)
     encontradas.sort(key=lambda f: (f.hidden, bool(f.configured_as), f.rank, f.title.casefold(),
                                     f.key))
     return encontradas, list(dict.fromkeys(a for a in avisos if a))

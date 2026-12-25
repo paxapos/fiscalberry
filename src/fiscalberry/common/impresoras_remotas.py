@@ -148,17 +148,28 @@ def _conexion(driver_config):
 OTRO_RANGO = (
     "Si la impresora está conectada al router y no aparece, puede tener una dirección "
     "de otra red. Imprimí su hoja de configuración (prendela con el botón FEED "
-    "apretado) y escribí a mano la dirección que figura ahí.")
+    "apretado) y escribí a mano la dirección que figura ahí, o llamá a soporte.")
+
+SIN_BLUETOOTH = (
+    "Si la impresora es Bluetooth, fijate que el celular o la tablet con Fiscalberry tenga el "
+    "Bluetooth prendido y la impresora vinculada en Ajustes, y buscá de nuevo.")
 
 
 def _buscar():
-    from fiscalberry.common import printer_search
+    from fiscalberry.common import printer_detector, printer_search
 
     limite = time.monotonic() + TOPE_BUSQUEDA
     service = ps.PrinterSetupService(Configberry())
-    otras = []
-    hilo = threading.Thread(target=lambda: otras.extend(_del_sistema(service)), daemon=True,
-                            name="fiscalberry-busqueda-sistema")
+    otras, fallas = [], []
+
+    def del_sistema():
+        try:
+            otras.extend(_del_sistema(service))
+        except Exception as e:
+            logger.warning("No se pudieron listar las impresoras del sistema: %s", e)
+            fallas.append("No se pudieron revisar las impresoras instaladas.")
+
+    hilo = threading.Thread(target=del_sistema, daemon=True, name="fiscalberry-busqueda-sistema")
     hilo.start()
     cancelar = threading.Event()
     corte = threading.Timer(TOPE_BUSQUEDA, cancelar.set)
@@ -177,8 +188,12 @@ def _buscar():
         for f in resultado.found] + list(otras)
     impresoras.sort(key=lambda i: i["oculta"])
     avisos = [OTRO_RANGO if a == printer_search.OTRO_RANGO else sanear_texto(a, 300)
-              for a in resultado.notes[:10]]
-    return _acotar({"ok": True, "parcial": resultado.cancelled or hilo.is_alive(),
+              for a in resultado.notes[:10]] + fallas
+    if printer_detector.ANDROID and not any(i["origen"] == "bluetooth" for i in impresoras):
+        avisos.append(SIN_BLUETOOTH)
+    return _acotar({"ok": True,
+                    "parcial": (resultado.cancelled or resultado.incomplete or hilo.is_alive()
+                                or bool(fallas)),
                     "impresoras": impresoras, "avisos": avisos})
 
 
@@ -210,12 +225,8 @@ def _del_sistema(service):
     if sys.platform == "win32":
         return []           # las colas de Windows ya las trae PrinterSearch
     from fiscalberry.common.printer_detector import listar_impresoras
-    try:
-        return [_de_cups(p, service) if isinstance(p, str) else _de_android(p, service)
-                for p in listar_impresoras()]
-    except Exception as e:
-        logger.warning("No se pudieron listar las impresoras del sistema: %s", e)
-        return []
+    return [_de_cups(p, service) if isinstance(p, str) else _de_android(p, service)
+            for p in listar_impresoras()]
 
 
 def _de_cups(nombre, service):
@@ -227,8 +238,7 @@ def _de_cups(nombre, service):
     virtual = clasificar({"nombre": nombre}).virtual
     return _impresora(
         f"cups:{nombre}", "cups", nombre, "Instalada en Linux",
-        nota="" if se_puede else "Fiscalberry no puede usarla en esta computadora: "
-                                 "le falta un componente. Llamá a soporte.",
+        nota="" if se_puede else "Fiscalberry no puede usar esta impresora. Llamá a soporte.",
         conexion=conexion if se_puede else None,
         configurada_como=_nombre_en_config(conexion, service), oculta=virtual,
         motivo_oculta="No es una impresora de tickets (PDF o fax)" if virtual else "")

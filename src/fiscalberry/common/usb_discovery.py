@@ -562,7 +562,7 @@ def search_usb(platform=None, usbprint=None, serial=None, usb_devices=None):
         resultado.serial = serial() if serial else list_serial_ports()
     except Exception as e:
         logger.warning(f"No se pudieron listar los puertos COM: {e}")
-        resultado.errors.append("No se pudieron revisar los puertos COM.")
+        resultado.errors.append("No se pudieron revisar todas las impresoras conectadas por cable.")
     if usb_devices is not None or platform == "win32":
         try:
             dispositivos = (usb_devices or windows_usb_devices)()

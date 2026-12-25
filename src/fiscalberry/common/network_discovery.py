@@ -484,9 +484,9 @@ def plan_sweep(adapter, max_hosts=MAX_SWEEP_HOSTS):
     """Las direcciones a barrer de un adaptador, con la máscara real."""
     if adapter.link_local:
         return SweepPlan(adapter, unsupported=(
-            f"\"{adapter.label}\" no recibió dirección de red: la "
-            "computadora no encontró el router. Si la impresora está conectada "
-            "directo a la computadora, sin router, usá un router o switch entre la impresora y la computadora."))
+            "Una de las conexiones de red de la PC no encontró el router. Si la impresora está "
+            "enchufada directo a la PC, enchufala al router (el aparato que da internet) y buscá "
+            "de nuevo."))
     if adapter.prefix is None:
         return SweepPlan(adapter, unsupported=(
             f"\"{adapter.label}\" tiene una máscara que no se puede usar "
@@ -1019,7 +1019,7 @@ def search_network(cancel=None, adapters=None, list_adapters_fn=list_adapters,
         resultado.adapters = list(adapters) if adapters is not None else list(list_adapters_fn())
     except Exception as e:
         logger.warning(f"No se pudieron leer los adaptadores de red: {e}")
-        resultado.error = "No se pudo leer la configuración de red de la computadora."
+        resultado.error = "No se pudo revisar la red."
         resultado.seconds = clock() - inicio
         return resultado
 
@@ -1031,7 +1031,8 @@ def search_network(cancel=None, adapters=None, list_adapters_fn=list_adapters,
 
     fisicos = [a for a in resultado.adapters if a.kind == ADAPTER_PHYSICAL and a.up]
     if not fisicos:
-        resultado.notes.append("La computadora no está conectada a ninguna red por cable o Wi-Fi.")
+        resultado.notes.append("La PC o tablet con Fiscalberry no está conectada a la red del local. "
+                               "Conectala al mismo Wi-Fi o router que la impresora y buscá de nuevo.")
 
     # La PC misma no se barre: un programa que escuche en el 9100 (un
     # servidor de impresión, otro sistema POS) aparecería como impresora y

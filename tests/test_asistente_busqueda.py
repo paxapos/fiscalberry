@@ -10,6 +10,7 @@ Las fuentes son falsas pero devuelven los mismos objetos que las reales
 
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -17,10 +18,12 @@ from fiscalberry.common import network_discovery as nd
 from fiscalberry.common import printer_search as ps
 from fiscalberry.common import printer_wizard as pw
 from fiscalberry.common import ticket_prueba as tp
+from fiscalberry.common import windows_queues as wq
 from fiscalberry.common.printer_setup import (
     PrinterSetupService, TCP_OK, TCP_RECHAZADO, TCP_SIN_RESPUESTA)
 from fiscalberry.common.usb_discovery import (
-    INCOMPATIBLE_NO_DRIVER, IncompatibleUsb, SerialPort, UsbPrintDevice, UsbSearchResult)
+    INCOMPATIBLE_NO_DRIVER, INCOMPATIBLE_WINUSB, IncompatibleUsb, SerialPort, UsbPrintDevice,
+    UsbSearchResult)
 from fiscalberry.common.windows_queues import (
     ERROR_NO_WINDOWS, ERROR_TIMEOUT, ColaWindows, ResultadoListado, clasificar)
 
@@ -154,20 +157,60 @@ def test_ya_configuradas_se_marcan_y_no_se_pueden_elegir():
 
 def test_incompatibles_se_explican_y_no_tienen_candidato():
     encontradas, _ = ps.merge(None, usb(incompatibles=[
-        IncompatibleUsb(0x04B8, 0x0202, INCOMPATIBLE_NO_DRIVER)]), None)
-    f = encontradas[0]
-    assert f.candidate is None and not f.selectable
-    assert "driver del fabricante" in f.note
+        IncompatibleUsb(0x04B8, 0x0202, INCOMPATIBLE_NO_DRIVER),
+        IncompatibleUsb(0x04B8, 0x0203, INCOMPATIBLE_WINUSB)]), None)
+    assert "falta instalar el programa" in encontradas[0].note
+    for f in encontradas:
+        assert f.candidate is None and not f.selectable
+        # La lee quien atiende el local: sin palabras técnicas y con qué hacer.
+        assert "driver" not in f.note.lower() and "llamá a soporte" in f.note.lower()
 
 
 def test_avisos_de_cada_fuente():
     _, avisos = ps.merge(red(notas=["Se ignoró la conexión VPN \"Oficina\"."]),
-                         UsbSearchResult(errors=["No se pudieron revisar los puertos COM."]),
+                         UsbSearchResult(errors=["No se pudieron revisar todas las impresoras conectadas por cable."]),
                          colas(error=ERROR_TIMEOUT))
     assert avisos[:2] == ["Se ignoró la conexión VPN \"Oficina\".",
-                          "No se pudieron revisar los puertos COM."]
+                          "No se pudieron revisar todas las impresoras conectadas por cable."]
     assert "tardó demasiado" in avisos[2]
     assert avisos[-1] == ps.OTRO_RANGO     # no se encontró nada usable
+
+
+def test_si_windows_la_da_por_apagada_se_dice_eso_y_no_que_escriba_una_direccion():
+    encontradas, avisos = ps.merge(red(), usb(), colas(COLA_OFFLINE, COLA_PDF))
+    aviso, = avisos
+    assert "POS-58" in aviso and "PDF" not in aviso
+    assert "apagada" in aviso and "buscá de nuevo" in aviso
+    apagada = next(f for f in encontradas if f.title == "POS-58")
+    assert apagada.hidden and "Prendela" in apagada.hidden_reason
+    # Con otra que se puede usar, no hace falta.
+    assert ps.merge(red(), usb([GENERICA_USB]), colas(COLA_OFFLINE))[1] == []
+
+
+@pytest.mark.parametrize("texto", [
+    *ps.FALLA_DE_FUENTE.values(), ps.OTRO_RANGO,
+    nd.plan_sweep(replace(PC, address="169.254.1.2", prefix=16)).note,
+    *nd.search_network(adapters=[], sweep=lambda *a, **kw: {}).notes,
+    nd.search_network(list_adapters_fn=lambda: 1 / 0).error,
+    wq.AVISO_SOLO_LOCALES, wq.EXPLICACIONES[ERROR_TIMEOUT], wq.EXPLICACIONES[wq.ERROR_SPOOLER],
+    ps._de_cola(cola("Etiquetas", "USB009", estado=0x10)).note,
+    ps._de_com(COM_PLACA).hidden_reason,
+])
+def test_lo_que_lee_la_persona_no_tiene_palabras_tecnicas(texto):
+    assert texto
+    for palabra in ("driver", "switch", "servicio", "cola de", "fuera de línea", "adaptador",
+                    "configuración de red", "dirección de red", "esta computadora"):
+        assert palabra not in texto.lower()
+
+
+def test_una_fuente_que_no_se_pudo_revisar_deja_la_busqueda_incompleta():
+    bien = dict(network=red(), usb=usb(), queues=colas(error=ERROR_NO_WINDOWS))
+    assert not ps.SearchResult(**bien).incomplete
+    for falla in (dict(network=None), dict(usb=None), dict(queues=None),
+                  dict(network=nd.NetworkSearchResult(error="No se pudo revisar la red.")),
+                  dict(usb=UsbSearchResult(errors=["No se pudieron revisar las impresoras USB."])),
+                  dict(queues=colas(error=wq.ERROR_SPOOLER))):
+        assert ps.SearchResult(**{**bien, **falla}).incomplete, falla
 
 
 def test_fuera_de_windows_no_se_avisa_que_no_hay_colas():
@@ -340,7 +383,7 @@ def test_una_incompatible_se_explica_y_no_se_prueba():
         IncompatibleUsb(0x04B8, 0x0202, INCOMPATIBLE_NO_DRIVER)])), impresora)
     w.search()
     w.choose_found("incompatible:04B8:0202")
-    assert w.step == pw.STEP_PROBLEM and "driver del fabricante" in w.message
+    assert w.step == pw.STEP_PROBLEM and "falta instalar el programa" in w.message
     assert impresora.pruebas == []
 
 
