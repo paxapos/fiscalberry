@@ -163,8 +163,8 @@ def test_en_escritorio_el_boton_de_detener_se_ve_y_se_puede_tocar(pantalla_princ
     assert boton.width == pytest.approx(botones["Ver Logs"].width, abs=1)
 
 
-def test_en_linux_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
-    """Sin asistente de impresoras (Linux) no queda un hueco a la derecha."""
+def test_en_escritorio_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
+    """Donde estaba el botón "Impresoras" no queda un hueco ni nada que tocar."""
     app, pantalla = pantalla_principal
 
     app.service_toggle_available = True
@@ -177,9 +177,11 @@ def test_en_linux_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
     assert detener.x == pytest.approx(botonera.x, abs=0.5)
     assert logs.right == pytest.approx(botonera.right, abs=0.5)
     assert logs.x - detener.right == pytest.approx(14, abs=1)
+    impresoras = botones["Impresoras"]
+    assert (impresoras.width, impresoras.opacity, impresoras.disabled) == (0, 0, True)
 
 
-def test_en_windows_los_tres_botones_se_reparten_la_fila(pantalla_principal):
+def test_con_el_asistente_pedido_los_tres_botones_se_reparten_la_fila(pantalla_principal):
     app, pantalla = pantalla_principal
 
     app.service_toggle_available = True
