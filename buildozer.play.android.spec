@@ -29,7 +29,7 @@ package.domain = com.paxapos
 source.dir = src
 source.main_py = main.py
 source.include_exts = py,png,jpg,kv,atlas,json,svg,pem,crt,ico
-source.include_patterns = assets/*, capabilities.json
+source.include_patterns = assets/*
 
 version.regex = VERSION = ['"](.*)['"]
 version.filename = %(source.dir)s/fiscalberry/version.py
@@ -66,20 +66,23 @@ services = fiscalberryservice:fiscalberry/android/app/service.py:foreground:stic
 # actualización). Ver android_src/.
 android.service_class_name = com.paxapos.fiscalberry.FiscalberryService
 
-# Java propio: FiscalberryService y BootReceiver.
+# Java propio: el servicio (FiscalberryService), el arranque al prender el
+# equipo (BootReceiver) y el vigía que lo vuelve a iniciar si deja de correr
+# (Vigia). Los dos últimos los declara play_manifest_hook.py en el manifest.
 android.add_src = android_src
 
-# Permisos. Respecto del APK de GitHub Releases NO están:
+# Permisos. A propósito NO están:
 #   REQUEST_INSTALL_PACKAGES            (auto-instalación: prohibida en Play)
 #   USE_EXACT_ALARM, SCHEDULE_EXACT_ALARM   (no se usan)
 #   READ/WRITE_EXTERNAL_STORAGE         (todo va al almacenamiento privado)
 #   FOREGROUND_SERVICE_DATA_SYNC        (el servicio es connectedDevice)
 #   ACCESS_COARSE/FINE_LOCATION         (solo se usan impresoras Bluetooth ya
 #                                        emparejadas: no se descubre nada)
+#   REQUEST_IGNORE_BATTERY_OPTIMIZATIONS    (Play lo acepta en muy pocos casos)
 # Bluetooth clásico solo hasta Android 11 (maxSdkVersion=30): desde Android 12
 # se usan BLUETOOTH_CONNECT/SCAN.
 # play_manifest_hook.py aborta el build si reaparece alguno de los prohibidos.
-android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,CHANGE_WIFI_STATE,CHANGE_NETWORK_STATE,WAKE_LOCK,FOREGROUND_SERVICE,FOREGROUND_SERVICE_CONNECTED_DEVICE,POST_NOTIFICATIONS,RECEIVE_BOOT_COMPLETED,REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,BLUETOOTH_CONNECT,(name=android.permission.BLUETOOTH_SCAN;usesPermissionFlags=neverForLocation),(name=android.permission.BLUETOOTH;maxSdkVersion=30),(name=android.permission.BLUETOOTH_ADMIN;maxSdkVersion=30)
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,CHANGE_WIFI_STATE,CHANGE_NETWORK_STATE,WAKE_LOCK,FOREGROUND_SERVICE,FOREGROUND_SERVICE_CONNECTED_DEVICE,POST_NOTIFICATIONS,RECEIVE_BOOT_COMPLETED,BLUETOOTH_CONNECT,(name=android.permission.BLUETOOTH_SCAN;usesPermissionFlags=neverForLocation),(name=android.permission.BLUETOOTH;maxSdkVersion=30),(name=android.permission.BLUETOOTH_ADMIN;maxSdkVersion=30)
 
 android.api = 36
 android.minapi = 24

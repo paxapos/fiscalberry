@@ -195,11 +195,9 @@ def new_staging(prefijo="fb-update-"):
     return tempfile.mkdtemp(prefix=prefijo, dir=staging_dir())
 
 
-# Los descargables se borran al terminar cada ciclo, salvo en Android: ahí el
-# APK tiene que sobrevivir a la función porque lo lee el instalador del sistema
-# después. Si el usuario no acepta la instalación, ese APK (~44 MB) queda
-# huérfano y el siguiente chequeo baja otro. Sin esta limpieza, un usuario que
-# posterga la actualización llena el teléfono en pocos días.
+# Los descargables se borran al terminar cada ciclo. Si el proceso muere en el
+# medio (en Android pasa: el sistema mata el servicio cuando quiere) queda una
+# descarga huérfana de decenas de MB, y unas cuantas llenan un teléfono.
 MAX_STAGING_AGE_SECONDS = 24 * 3600
 
 

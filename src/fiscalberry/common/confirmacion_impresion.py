@@ -35,6 +35,8 @@ Garantías:
     4xx (400 inválido) = se descarta solo ese envío. Red/timeout/5xx = hasta 3
     reintentos con backoff 2, 4, 8 s y después se descarta con un warning.
   - Un solo worker serializa los envíos, uno detrás de otro y sin pausas artificiales.
+    Sin nada que confirmar duerme (no sondea la cola), y reusa la conexión con el
+    servidor de una confirmación a la otra.
 
 Las funciones puras (`job_id_del_ticket`, `errores_en_resultado`, `armar_payload`,
 `url_confirmacion`, ...) no tocan la red ni el config: se testean sin mocks.
@@ -174,6 +176,10 @@ def url_confirmacion(host, tenant):
 # Envío en segundo plano
 # ---------------------------------------------------------------------------
 
+# Lo que detener() pone en la cola para despertar al worker dormido.
+_PARAR = object()
+
+
 class ConfirmadorImpresion:
     """Cola acotada + hilo daemon que envía las confirmaciones al servidor.
 
@@ -203,6 +209,10 @@ class ConfirmadorImpresion:
         self._cola = queue.Queue(maxsize=max_cola)
         self._lock = threading.Lock()
         self._worker = None
+        # Conexión con el servidor que queda abierta entre confirmaciones, y
+        # con qué verificación TLS se abrió. Solo la toca quien envía.
+        self._sesion = None
+        self._sesion_verify = None
         # job_id -> instante del último aviso de fallo no final (orden = recencia).
         self._ultimo_fallo = {}
 
@@ -322,6 +332,8 @@ class ConfirmadorImpresion:
 
     def _encolar(self, payload):
         """Pone el payload en la cola acotada (descarta el más viejo si está llena)."""
+        if self._detenido.is_set():
+            return False
         try:
             self._cola.put_nowait(payload)
         except queue.Full:
@@ -353,17 +365,19 @@ class ConfirmadorImpresion:
             self._worker.start()
 
     def _run(self):
-        while not self._detenido.is_set():
-            try:
-                payload = self._cola.get(timeout=1.0)
-            except queue.Empty:
-                continue
-            try:
-                self._enviar(payload)
-            except Exception as e:  # el worker nunca puede morir
-                logger.warning("CONFIRMACION:: error inesperado enviando: %s", e)
-            finally:
-                self._cola.task_done()
+        try:
+            while True:
+                payload = self._cola.get()
+                try:
+                    if payload is _PARAR or self._detenido.is_set():
+                        return
+                    self._enviar(payload)
+                except Exception as e:  # el worker nunca puede morir
+                    logger.warning("CONFIRMACION:: error inesperado enviando: %s", e)
+                finally:
+                    self._cola.task_done()
+        finally:
+            self._cerrar_sesion()
 
     def procesar_pendientes(self):
         """Envía en el hilo actual todo lo encolado (para tests sin worker)."""
@@ -373,15 +387,40 @@ class ConfirmadorImpresion:
             except queue.Empty:
                 return
             try:
-                self._enviar(payload)
+                if payload is not _PARAR:
+                    self._enviar(payload)
             finally:
                 self._cola.task_done()
 
     def detener(self):
         """Detiene el worker (no espera lo pendiente: es best-effort)."""
         self._detenido.set()
+        try:
+            self._cola.put_nowait(_PARAR)
+        except queue.Full:
+            pass  # con trabajos en la cola el worker ya se despierta solo
 
     # -- HTTP -----------------------------------------------------------------
+
+    def _post_con_sesion(self, verify):
+        """El `post` de una sesión de requests que se conserva entre envíos:
+        una comanda con varias copias son varias confirmaciones seguidas, y
+        cada una abría su conexión (con su saludo TLS)."""
+        if self._sesion is None or self._sesion_verify != verify:
+            # Una conexión abierta sin verificar el certificado no puede
+            # quedar para un envío que sí lo exige.
+            self._cerrar_sesion()
+            self._sesion = requests.Session()
+            self._sesion_verify = verify
+        return self._sesion.post
+
+    def _cerrar_sesion(self):
+        sesion, self._sesion = self._sesion, None
+        if sesion is not None:
+            try:
+                sesion.close()
+            except Exception:
+                pass
 
     def _cfg(self):
         if self._configberry is None:
@@ -416,12 +455,12 @@ class ConfirmadorImpresion:
                 pass
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         cuerpo = json.dumps(payload, default=str)
-        post = self._post or requests.post
 
         intentos_max = len(self._esperas) + 1
         for n in range(1, intentos_max + 1):
             motivo = None
             try:
+                post = self._post or self._post_con_sesion(verify)
                 ret = post(url, headers=headers, data=cuerpo, timeout=TIMEOUT_ENVIO, verify=verify)
                 status = ret.status_code
                 if 200 <= status < 300:
@@ -441,6 +480,9 @@ class ConfirmadorImpresion:
                 motivo = "el servidor contestó %s" % status
             except Exception as e:
                 motivo = sanear_texto("%s: %s" % (type(e).__name__, e), 200)
+                # La conexión guardada puede ser la que falló (cambió la red
+                # del equipo): el reintento arranca con una nueva.
+                self._cerrar_sesion()
             if n < intentos_max:
                 logger.debug("CONFIRMACION:: job %s intento %d/%d falló (%s); reintenta en %ss",
                              jid, n, intentos_max, motivo, self._esperas[n - 1])

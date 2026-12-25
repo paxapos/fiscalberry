@@ -8,16 +8,27 @@ pantalla; en Android vive en el del servicio y se le pide por archivo.
 
 import json
 import os
+import threading
 import time
+import types
 
 import pytest
 
 from fiscalberry.common import ComandosHandler as ch
 from fiscalberry.common import service_status
+from fiscalberry.common.print_spooler import DurablePrintSpooler
 from fiscalberry.common.printer_health import resumen_para_pantalla
+from fiscalberry.ui.estado_en_pantalla import resumir
+
+CONECTADO = {"fase": "conectado", "sio": {"conectado": True}, "mqtt": {"estado": "conectado"}}
 
 
 class SpoolerFalso:
+    cerrado = False
+
+    def reanudar(self):
+        pass
+
     def __init__(self, pendientes=3, fallidos=1):
         self.pendientes = pendientes
         self.fallidos = fallidos
@@ -88,6 +99,48 @@ def test_el_servicio_atiende_el_pedido_una_sola_vez(spooler, carpeta):
     assert service_status.leer_respuesta("otro") is None
 
 
+def test_imprimir_todos_y_descartar_con_la_cola_de_verdad(carpeta, monkeypatch):
+    anda = threading.Event()
+    impresos = []
+
+    def imprimir(ticket):
+        if not anda.is_set():
+            raise RuntimeError("sin papel")
+        impresos.append(ticket["n"])
+
+    cola = DurablePrintSpooler(imprimir, db_path=str(carpeta / "s.db"), max_attempts=1,
+                               base_delay=0.01, idle_wait=0.05)
+    monkeypatch.setattr(ch, "_print_spooler", cola)
+
+    def pedir(comando):
+        pedido = service_status.pedir_al_servicio(comando)
+        assert service_status.atender_pedido(ch.ejecutar_comando_de_cola)
+        return service_status.leer_respuesta(pedido)
+
+    def esperar(condicion):
+        limite = time.monotonic() + 10
+        while not condicion() and time.monotonic() < limite:
+            time.sleep(0.02)
+        assert condicion()
+
+    try:
+        cola.enqueue("a", {"n": 1}, printer_name="cocina")
+        esperar(lambda: ch.print_status_snapshot()["failed_jobs"] == 1)
+        anda.set()
+        assert pedir({"imprimirPendientes": True})["rta"]["requeued_failed"] == 1
+        esperar(lambda: impresos == [1])
+
+        anda.clear()
+        cola.enqueue("b", {"n": 2}, printer_name="cocina")
+        esperar(lambda: cola.failed_count() == 1)
+        respuesta = pedir({"descartarPendientes": True, "hasta": int(time.time()) + 1})
+        assert respuesta["rta"]["job_ids"] == ["b"]
+        assert ch.print_status_snapshot()["pending_jobs"] == 0
+        assert impresos == [1]
+    finally:
+        cola.stop()
+
+
 def test_un_pedido_viejo_no_se_ejecuta(spooler, carpeta):
     (carpeta / "service_request.json").write_text(json.dumps(
         {"id": "x", "ts": time.time() - 600, "comando": {"imprimirPendientes": True}}))
@@ -104,6 +157,39 @@ def test_un_pedido_que_falla_responde_el_error(carpeta):
     pedido = service_status.pedir_al_servicio({"imprimirPendientes": True})
     service_status.atender_pedido(rompe)
     assert "base bloqueada" in service_status.leer_respuesta(pedido)["err"]
+
+
+def test_el_bucle_del_servicio_atiende_el_pedido_y_publica_enseguida(spooler, carpeta):
+    from fiscalberry.common.service_controller import ServiceController
+
+    controlador = types.SimpleNamespace(_ultima_publicacion=123.0)
+    atender = ServiceController._atender_pedido_de_la_pantalla
+
+    atender(controlador)
+    assert controlador._ultima_publicacion == 123.0
+
+    pedido = service_status.pedir_al_servicio({"imprimirPendientes": True})
+    atender(controlador)
+
+    assert spooler.reintentos == 1
+    assert service_status.leer_respuesta(pedido)["action"] == "imprimirPendientes"
+    assert controlador._ultima_publicacion is None
+
+
+def test_con_un_problema_de_impresora_manda_el_problema():
+    problema = {"impresora": "Caja", "titulo": "Sin papel", "mensaje": "Poné un rollo."}
+    pantalla = resumir(dict(CONECTADO, printer_problems=[problema], failed_jobs=2, pending_jobs=2))
+
+    assert (pantalla.nivel, pantalla.mensaje) == ("error", "No está imprimiendo")
+    assert "Caja" in pantalla.problema_titulo
+    assert pantalla.pendientes == 2
+
+
+def test_sin_conexion_se_ve_la_falta_de_conexion_y_tambien_los_tickets():
+    pantalla = resumir({"red": False, "failed_jobs": 1, "pending_jobs": 1})
+
+    assert (pantalla.nivel, pantalla.mensaje) == ("error", "Sin internet")
+    assert pantalla.problema_titulo == "Hay tickets sin imprimir"
 
 
 # ── Pantalla ────────────────────────────────────────────────────────────────
@@ -127,23 +213,16 @@ def _app(modulo, android=False):
         _accion_sobre_la_cola = Real._accion_sobre_la_cola
         _esperar_respuesta_del_servicio = Real._esperar_respuesta_del_servicio
         _terminar_accion_de_cola = Real._terminar_accion_de_cola
-        _check_printer_status = Real._check_printer_status
-        _recompute_status = Real._recompute_status
+        _mostrar = Real._mostrar
 
         def __init__(self):
             self._is_android = android
             self.queue_busy = False
             self.queued_jobs = 0
-            self.printer_has_problem = False
-            self.printer_problem_title = ""
-            self.printer_problem_message = ""
-            self.printer_problem_hint = ""
-            self.sioConnected = self.rabbitMqConnected = True
-            self.snap = {}
             self.avisos = []
 
-        def _service_status_snapshot(self):
-            return self.snap or ch.print_status_snapshot()
+        def _sondear(self, *_):
+            self._mostrar(resumir(dict(ch.print_status_snapshot(), **CONECTADO)))
 
         def _mostrar_aviso_de_cola(self, texto):
             self.avisos.append(texto)
@@ -229,7 +308,7 @@ def test_descartar_pide_confirmacion(modulo, spooler, monkeypatch):
 
 def test_la_pantalla_cuenta_los_trabajos(modulo, spooler):
     app = _app(modulo)
-    app._check_printer_status(0)
+    app._sondear()
 
     assert app.queued_jobs == 4
     assert app.printer_problem_title == "Hay tickets sin imprimir"
@@ -245,6 +324,14 @@ def test_botones_de_la_pantalla_principal(monkeypatch):
     from fiscalberry.ui import main_screen
 
     class AppMinima(App):
+        deteniendo_servicio = BooleanProperty(False)
+        status_detail = StringProperty("")
+        servidor_texto = StringProperty("")
+        servidor_nivel = StringProperty("warn")
+        impresion_texto = StringProperty("")
+        impresion_nivel = StringProperty("warn")
+        salud_mensaje = StringProperty("")
+        salud_boton = StringProperty("")
         inset_top = NumericProperty(0)
         inset_bottom = NumericProperty(0)
         siteName = StringProperty("")
@@ -260,8 +347,6 @@ def test_botones_de_la_pantalla_principal(monkeypatch):
         printer_problem_title = StringProperty("")
         printer_problem_message = StringProperty("")
         printer_problem_hint = StringProperty("")
-        sioConnected = BooleanProperty(True)
-        rabbitMqConnected = BooleanProperty(True)
         serviceRunning = BooleanProperty(True)
         printer_wizard_available = BooleanProperty(False)
         service_toggle_available = BooleanProperty(True)

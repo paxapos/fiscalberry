@@ -42,8 +42,10 @@ Para verificar la descarga:
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-Una vez instalado **no hace falta volver a descargar nada**: Fiscalberry se
-actualiza solo. Ver [Actualización automática](#actualización-automática).
+Una vez instalado en Windows o Linux **no hace falta volver a descargar nada**:
+Fiscalberry se actualiza solo. En Android no: el APK de esta página se actualiza
+a mano, instalando el APK nuevo encima. Ver
+[Actualización automática](#actualización-automática).
 
 Los binarios de Linux se compilan en Ubuntu 22.04, así que corren en esa
 versión y en cualquiera más nueva.
@@ -72,15 +74,19 @@ python3 -m venv .venv.kivy
 python3 -m venv .venv.cli
 
 luego activar el enviroment que se desea usar, por ejemplo modo solo consola:
-source venv.cli/bin/activate
+source .venv.cli/bin/activate
 
 instalar requerimientos de modo consola
 pip install -r requirements.cli.txt
 
-ahora ya puede ejecutar:
-python src/cli.py
+instalar el proyecto y ejecutarlo:
+pip install -e .
+fiscalberry_cli
 
-lo mismo si se desea trabajar con interfaz kivy...
+lo mismo si se desea trabajar con interfaz kivy, con requirements.kivy.txt y
+fiscalberry_gui
+
+Se necesita Python 3 (la CI y los binarios usan 3.11).
 
 
 # Cómo publicar una nueva versión (release)
@@ -134,8 +140,8 @@ Action**, no hace falta crearlo a mano.
   Release Fiscalberry → Run workflow** (`workflow_dispatch`). Si la versión ya
   está publicada, compila todo pero no publica nada: sirve para probar el build.
 - **Si falla el build de Android, el release se publica igual sin el APK**, con
-  un aviso arriba de las notas. Mientras tanto los equipos Android no se
-  actualizan y el link de descarga del APK da 404. Arreglado el build, se
+  un aviso arriba de las notas. Mientras tanto el link de descarga del APK da
+  404. Arreglado el build, se
   completa con **Run workflow** sobre `v3.0.x` poniendo en `completar_tag` el
   tag del release (ej. `v3.6.7`): compila Android con el código de ese tag, sube
   el APK, agrega su línea a `SHA256SUMS` y saca el aviso. No toca los binarios
@@ -173,56 +179,10 @@ La idea original fue pensada para que funcione en una raspberry pi, cuyo fin es 
 
 Para los desarrolladores que desean enviar a imprimir mediante JSON (es decir, desde algún lugar de la red, internet, intranet, etc, etc) de una forma "estándar" y que funcione en cualquier impresora, marca y modelo.
 
-## PROBALO
+## Probarlo
 
-### Descargar
-
-usando git
-
-```sh
-git clone https://github.com/paxapos/fiscalberry.git
-```
-
-o directamente el ZIP: <https://github.com/paxapos/fiscalberry/archive/master.zip>
-
-### Instalar Dependencias
-
-ATENCIÓN: Funciona con Python 2.7.* NO en Python 3!
-
-probado bajo python 2.7.6 en Linux, Raspian, Ubuntu, Open Suse y Windows
-
-Se necesitan varias dependencias:
-
-```sh
-sudo pip install -r requirements.txt
-
-```
-
-Si te encontras con el error "socket.gaierror:  Name or service not known"
-
-A veces, en Linux (Open Suse), ser necesario poner el nombre del equipo (hostname) en el archivo /etc/hosts, si es que aún no lo tenías.
-Generalmente el archivo hosts viene solo con la dirección "127.0.0.1 localhost",
-
-para solucionarlo debés ejecutar el comando
-
-```bash
-hostname
-```
-
-y ver cuál es el nombre de la máquina para agregarlo al archivo /etc/hosts
-127.0.0.1 nombre-PC localhost
-
-### Iniciar el programa
-
-```sh
-sudo python server.py
-
-# o iniciar como demonio linux
-sudo python rundaemon.py
-```
-
-Ahora ya puedes conectarte en el puerto 12000
-entrando a un browser y la dirección <http://localhost:12000>
+Con los binarios de [Descargas](#descargas), o desde el código como se explica en
+[Como comenzar](#como-comenzar-solo-developers-del-proyecto).
 
 ## Conceptos básicos ¿Cómo funciona?
 
@@ -294,8 +254,10 @@ el extra `[all]` y usá el driver `LP` en su lugar.
 
 # Actualización automática
 
-Desde la 3.5.0 Fiscalberry se actualiza solo. Funciona en Linux, Windows,
-Raspberry (instalación desde código) y Android.
+Desde la 3.5.0 Fiscalberry se actualiza solo en Linux, Windows y Raspberry
+(instalación desde código). En Android depende de cómo se instaló: el APK de
+GitHub Releases se actualiza a mano y la versión de Google Play la actualiza la
+tienda (ver [docs/android-google-play.md](docs/android-google-play.md)).
 
 ## Cómo decide qué versión instalar
 
@@ -303,6 +265,7 @@ La regla no es "actualizar si hay algo más nuevo" sino **tener instalado
 exactamente lo que dice el último release** de GitHub. La diferencia importa:
 si una versión sale mala, **borrar ese release en GitHub hace que toda la flota
 vuelva sola a la anterior**, sin tocar ningún dispositivo. Es el botón de pánico.
+No alcanza a los equipos Android, que no se actualizan por esta vía.
 
 Los *prereleases* quedan afuera automáticamente, así que se pueden publicar
 builds de prueba sin que los dispositivos los agarren.
@@ -329,10 +292,12 @@ binario que funcionaba. El local no queda sin imprimir.
 | --- | --- | --- |
 | Linux / Raspberry | Reemplazo atómico del binario, reinicia systemd | Sí |
 | Windows | El binario nuevo hace de ayudante y se reemplaza tras cerrarse | Sí |
-| Android | Abre el instalador del sistema | Requiere un toque del usuario |
+| Android, APK de GitHub | Se descarga e instala el APK nuevo encima, equipo por equipo | No |
+| Android, Google Play | La actualiza la tienda | Sí, por la tienda |
 
-En Android **no existe** la instalación silenciosa fuera de Play Store, ni la
-reversión automática: son límites del sistema operativo.
+El APK de GitHub no baja las versiones nuevas ni avisa que salieron: un arreglo
+publicado en un release no llega a esos equipos hasta que alguien instala el APK.
+En Android tampoco hay reversión automática.
 
 ## Configuración
 

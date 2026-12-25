@@ -42,6 +42,8 @@ CONEXION_PERDIDA = "CONEXION_PERDIDA"
 NO_ENCONTRADA = "NO_ENCONTRADA"
 COLA_PAUSADA = "COLA_PAUSADA"
 NO_IMPRIME = "NO_IMPRIME"
+BLUETOOTH_APAGADO = "BLUETOOTH_APAGADO"
+SIN_PERMISO_BLUETOOTH = "SIN_PERMISO_BLUETOOTH"
 DESCONOCIDO = "DESCONOCIDO"
 
 MENSAJES = {
@@ -69,6 +71,12 @@ MENSAJES = {
     NO_IMPRIME: (ORIGEN_IMPRESORA,
                  "La impresora no está imprimiendo. Fijate que esté prendida "
                  "y con el cable bien enchufado. Si sigue igual, reiniciá la computadora."),
+    BLUETOOTH_APAGADO: (ORIGEN_COMPUTADORA,
+                        "El Bluetooth de este equipo está apagado. "
+                        "Prendelo para que la impresora vuelva a imprimir."),
+    SIN_PERMISO_BLUETOOTH: (ORIGEN_COMPUTADORA,
+                            "Fiscalberry no tiene permiso para usar el Bluetooth. "
+                            "Abrí la app y aceptá el permiso de dispositivos cercanos."),
     DESCONOCIDO: (ORIGEN_IMPRESORA,
                   "No se pudo imprimir. Apagá y prendé la impresora. "
                   "Si sigue igual, llamá a soporte."),

@@ -9,6 +9,16 @@ on:
   pull_request:
   workflow_call:
 
+# El push a una rama con un PR abierto dispara dos corridas: con una alcanza, y
+# un commit nuevo reemplaza a la del anterior. Las de v3.0.x, y las que llama el
+# release, van cada una en su grupo: esas tienen que terminar siempre.
+concurrency:
+  group: tests-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v3.0.x') && github.run_id || format('{0}-{1}', github.event.pull_request.head.repo.full_name || github.repository, github.event.pull_request.head.ref || github.ref_name) }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   pytest:
     runs-on: ubuntu-22.04
@@ -31,7 +41,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcups2-dev xvfb
+          sudo apt-get install -y libcups2-dev xvfb mosquitto
 
       - name: Install Python dependencies
         run: |
@@ -46,3 +56,74 @@ jobs:
           KIVY_NO_ARGS: 1
           KIVY_GL_BACKEND: mock
         run: xvfb-run -a python -m pytest tests -q
+
+      # Un Fiscalberry de verdad contra una pasarela Socket.IO y un broker MQTT
+      # (mosquitto) levantados en el runner: se le caen los servidores, se le
+      # corta la red sin avisar y se lo mata a mitad de una impresión. Va
+      # aparte porque tarda unos minutos (hay que esperar keepalives), y corre
+      # aunque haya fallado un test de arriba: son dos noticias distintas.
+      - name: Conexiones contra servidores de verdad
+        if: ${{ !cancelled() }}
+        timeout-minutes: 12
+        env:
+          KIVY_NO_CONSOLELOG: 1
+          KIVY_NO_ARGS: 1
+          KIVY_GL_BACKEND: mock
+          FISCALBERRY_CARPETA_DE_INTEGRACION: /tmp/fb-integracion
+        run: xvfb-run -a python -m pytest tests/integracion -m integracion -q
+
+      - name: Guardar los logs de los servidores de prueba
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conexiones-contra-servidores-de-verdad
+          path: /tmp/fb-integracion
+          if-no-files-found: ignore
+
+  # El APK de Google Play lleva Python 3.14 (python-for-android) y el resto de
+  # la CI corre en 3.11. Acá corre en 3.14 todo lo que no es pantalla: las
+  # conexiones, el servicio y la impresión, que es el código que comparte el
+  # APK. Sin Kivy, que para 3.14 todavía no se instala con pip: los tests que
+  # lo necesitan se saltean (tests/soporte_sin_kivy.py).
+  pytest-python-del-apk:
+    name: pytest (Python 3.14, el del APK de Android)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcups2-dev xvfb mosquitto
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements.dev.txt
+
+      - name: Run tests
+        env:
+          PYTHONPATH: tests
+        run: xvfb-run -a python -m pytest tests -p soporte_sin_kivy -q
+
+      - name: Conexiones contra servidores de verdad
+        if: ${{ !cancelled() }}
+        timeout-minutes: 12
+        env:
+          PYTHONPATH: tests
+          FISCALBERRY_CARPETA_DE_INTEGRACION: /tmp/fb-integracion
+        run: python -m pytest tests/integracion -m integracion -p soporte_sin_kivy -q
+
+      - name: Guardar los logs de los servidores de prueba
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conexiones-contra-servidores-de-verdad-python-3.14
+          path: /tmp/fb-integracion
+          if-no-files-found: ignore

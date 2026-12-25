@@ -13,6 +13,7 @@ pytest.importorskip("paho")
 
 from fiscalberry.common import heartbeat as hb
 from fiscalberry.common import service_controller as sc
+from soporte_sio import SioFalso, esperar_hasta
 
 
 class FakeConfig:
@@ -24,19 +25,6 @@ class FakeConfig:
 
     def is_comercio_adoptado(self):
         return True
-
-
-class FakeSio:
-    rabbit_handler = object()
-
-    def isSioConnected(self):
-        return False
-
-    def isRabbitMQRunning(self):
-        return False
-
-    def stop(self):
-        pass
 
 
 @pytest.fixture
@@ -68,40 +56,40 @@ def servicio(monkeypatch):
     monkeypatch.setattr(sc, "send_discover_in_thread",
                         lambda: threading.Thread(target=lambda: None))
     monkeypatch.setattr(sc, "clear_status", lambda: None)
+    monkeypatch.setattr(sc, "write_status", lambda **k: None)
     for nombre in ("_start_updater", "_start_print_spooler", "_stop_updater",
-                   "_stop_print_spooler", "_esperar_discover"):
+                   "_stop_print_spooler"):
         monkeypatch.setattr(sc.ServiceController, nombre, lambda self: None)
-
-    def sio_instancia_termina(self):
-        self._stop_event.set()
-
-    monkeypatch.setattr(sc.ServiceController, "_run_sio_instance", sio_instancia_termina)
+    monkeypatch.setattr(sc.ServiceController, "PASO_SECONDS", 0.01)
 
     def crear(config):
         s = object.__new__(sc.ServiceController)
+        s._estado_inicial()
         s.configberry = FakeConfig(config)
-        s.sio = FakeSio()
-        s.socketio_thread = None
-        s.discover_thread = None
-        s.updater = None
-        s.heartbeat = None
-        s._zombie_reconnects = 0
+        s.sio = SioFalso()
         s._update_confirmed = True
-        s._stop_event = threading.Event()
-        s.initial_retries = 0
         return s
 
     return crear, creados
 
 
+def _arrancar(s):
+    """start() no retorna hasta que lo detienen: corre en un hilo."""
+    hilo = threading.Thread(target=s.start, daemon=True)
+    hilo.start()
+    assert esperar_hasta(lambda: s.socketio_thread is not None)
+    return hilo
+
+
 def test_arranca_el_heartbeat_si_esta_habilitado(servicio):
     crear, creados = servicio
     s = crear({("Heartbeat", "enabled"): "true"})
-    s.start()
+    hilo = _arrancar(s)
     assert len(creados) == 1 and creados[0].arrancado
     assert creados[0]._process_handler is s.sio.rabbit_handler
 
     s._stop_services_only()
+    hilo.join(timeout=3)
     assert creados[0].detenido
     assert s.heartbeat is None
 
@@ -109,5 +97,8 @@ def test_arranca_el_heartbeat_si_esta_habilitado(servicio):
 def test_no_arranca_si_esta_deshabilitado(servicio):
     crear, creados = servicio
     s = crear({})
-    s.start()
+    hilo = _arrancar(s)
     assert all(not c.arrancado for c in creados)
+
+    s._stop_services_only()
+    hilo.join(timeout=3)

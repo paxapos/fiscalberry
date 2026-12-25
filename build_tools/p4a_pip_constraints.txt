@@ -1,5 +1,10 @@
-# pip dentro del entorno de compilación de python-for-android (variante Google
-# Play). Lo usa .github/workflows/android-play.yml con PIP_CONSTRAINT.
+# Versiones fijas para el entorno de compilación de python-for-android (variante
+# Google Play). Lo usa .github/workflows/android-play.yml con PIP_CONSTRAINT.
+#
+# Las bibliotecas de conexión (Socket.IO, MQTT, AMQP), las mismas que en la PC:
+-c versiones_de_conexion.txt
+
+# pip.
 #
 # p4a crea un entorno virtual, le actualiza pip ("pip install -U pip") y lo
 # vuelve a crear encima para cada arquitectura. El Python con el que compila

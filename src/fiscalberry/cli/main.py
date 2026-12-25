@@ -22,8 +22,8 @@ def wait_for_adoption(uuid_value, host):
     Espera a que el comercio sea adoptado, manteniendo la conexión con el servidor.
     Retorna True si la adopción fue exitosa, False si el usuario cancela.
     """
-    # Import lazy de FiscalberrySio (solo cuando se necesita)
-    from fiscalberry.common.fiscalberry_sio import FiscalberrySio
+    # Import lazy (solo cuando se necesita)
+    from fiscalberry.common.escucha_de_adopcion import EscuchaDeAdopcion
     
     adoption_url = f"{host}/adopt/{uuid_value}"
     
@@ -57,8 +57,7 @@ def wait_for_adoption(uuid_value, host):
     print("Conectado al servidor, esperando adopcion...")
     print("(Presiona Ctrl+C para cancelar)")
     
-    # Crear instancia de SocketIO con los parámetros requeridos
-    sio_client = FiscalberrySio(server_url=host, uuid=uuid_value)
+    escucha = EscuchaDeAdopcion(servidor=host, uuid=uuid_value)
     
     # Variable para controlar cuándo se completa la adopción
     adoption_completed = threading.Event()
@@ -87,9 +86,8 @@ def wait_for_adoption(uuid_value, host):
     monitor_thread.start()
     
     try:
-        # Iniciar SocketIO (esto mantendrá la conexión activa)
-        sio_thread = threading.Thread(target=sio_client.start, daemon=True)
-        sio_thread.start()
+        # Escucha el aviso de adopción del servidor (reintenta si se cae)
+        escucha.iniciar()
         
         # Esperar a que se complete la adopción o se cancele
         while not adoption_completed.is_set():
@@ -109,6 +107,8 @@ def wait_for_adoption(uuid_value, host):
         print(f"Error: {e}")
         adoption_completed.set()
         return False
+    finally:
+        escucha.detener()
 
 def main():
     """Función principal que ejecuta el controlador de servicios."""

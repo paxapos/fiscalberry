@@ -17,9 +17,9 @@
 
 ### Entry Points (3 Modes)
 
-- **GUI Mode**: `src/fiscalberry/gui.py` → `FiscalberryApp` (Kivy-based, cross-platform)
-- **CLI Mode**: `src/fiscalberry/cli.py` → `ServiceController` (headless servers/Raspberry Pi)
-- **Android Service**: `src/fiscalberryservice/android.py` (background service)
+- **GUI Mode**: `src/fiscalberry/desktop/main.py` → `FiscalberryApp` (Kivy-based, cross-platform)
+- **CLI Mode**: `src/fiscalberry/cli/main.py` → `ServiceController` (headless servers/Raspberry Pi)
+- **Android Service**: `src/fiscalberry/android/app/service.py` (foreground service; owns Socket.IO and MQTT, see `docs/android-arquitectura.md`)
 
 ### Core Services (Singleton Pattern)
 
@@ -35,7 +35,7 @@ ServiceController  # Orchestrates SocketIO + MQTT lifecycle
 ### Configuration System (`Configberry`)
 
 - **File**: `config.ini` (INI format, environment-aware)
-- **Priority Logic**: Local `config.ini` > SocketIO-provided config > Defaults
+- **Priority Logic** (broker): environment (`FISCALBERRY_MQTT_HOST`/`PORT`) > server (`start_rabbit`) > `config.ini`, only for `host` and only if the server sent none. See `docs/logica_prioridad_rabbitmq.md`
 - **Adoption Flow**: App starts "unadopted" → SocketIO `start_rabbit` event → writes `[Paxaprinter]` section → becomes "adopted"
 - **Listener Pattern**: Components register with `configberry.add_listener()` to react to config changes
 
@@ -61,7 +61,7 @@ JSON Command (SocketIO/RabbitMQ)
 ### Permission System (Android 12+ Critical)
 
 - **Runtime Permissions**: Bluetooth requires explicit user grant via `ActivityCompat.requestPermissions()`
-- **Code Location**: `src/fiscalberry/common/android_permissions.py`
+- **Code Location**: `src/fiscalberry/android/permissions.py`
 - **Pattern**: Always use dual-method approach (p4a + ActivityCompat fallback)
 
 ### Android Service Pattern
@@ -115,8 +115,8 @@ source venv.kivy/bin/activate
 pip install -r requirements.kivy.txt
 
 # Run modes
-python src/fiscalberry/cli.py          # CLI mode
-python src/fiscalberry/gui.py          # GUI mode
+fiscalberry_cli                        # CLI mode
+fiscalberry_gui                        # GUI mode
 ```
 
 ### Android Build & Deploy
@@ -292,8 +292,8 @@ except Exception as e:
 ## Critical Gotchas & Anti-Patterns
 
 1. **NEVER block the main thread** in Kivy GUI - use `@mainthread` decorator for UI updates from background threads
-2. **Android permissions**: Must request at runtime for API 23+, use `android_permissions.py` helper
-3. **Config priority**: ALWAYS respect `config.ini` values over SocketIO (see `rabbitmq/process_handler.py` priority logic)
+2. **Android permissions**: Must request at runtime for API 23+, use the `android/permissions.py` helper
+3. **Broker config**: the server wins over `config.ini`; never restore the old priority (see `rabbitmq/config_del_servidor.py`)
 4. **Service lifecycle**: Call `_stop_services_only()` not `stop()` to avoid recursive shutdown in GUI
 5. **Python version**: Project uses Python 3.x (NOT 2.7 despite old README mentions)
 6. **Buildozer caching**: Run `buildozer android clean` when changing `requirements` or `buildozer.spec`
@@ -303,7 +303,7 @@ except Exception as e:
 
 - **Architecture**: `service_controller.py`, `fiscalberry_sio.py`, `rabbitmq/consumer.py`
 - **Printer Core**: `ComandosHandler.py`, `EscPComandos.py`, `FiscalberryComandos.py`
-- **Android**: `android_permissions.py`, `bluetooth_printer.py`, `fiscalberryservice/android.py`
+- **Android**: `android/permissions.py`, `bluetooth_printer.py`, `android/app/service.py`
 - **Config**: `Configberry.py`, `config.ini.sample`
 - **Diagnostics**: `diagnostics/rabbitmq_check.py` (connection testing tool)
 - **Build**: `buildozer.spec`, `setup.py`, `requirements*.txt`
@@ -311,7 +311,7 @@ except Exception as e:
 ## When Making Changes
 
 - **Adding printer support**: Extend `ComandosHandler` driver switch + add translator class
-- **New Android permissions**: Update `buildozer.spec` + `android_permissions.py` + request at runtime
+- **New Android permissions**: Update `buildozer.play.android.spec` + `p4a_hooks/play_manifest_hook.py` + `android/permissions.py` + request at runtime
 - **Config changes**: Update `Configberry` + trigger listeners + test adoption flow
 - **API changes**: Update both SocketIO handlers (`fiscalberry_sio.py`) AND RabbitMQ consumers
 - **UI changes**: Edit `.kv` files + corresponding screen Python class + test on Android + Desktop
@@ -413,10 +413,7 @@ rabbitmq-plugins enable rabbitmq_mqtt
 
 ```ini
 [RabbitMq]
-host = your-server.com
-port = 1883              # MQTT port (NOT 5672 AMQP)
-user = fiscalberry
-password = your_password
+host = your-server.com   # only used if the server sends none; credentials never go here
 
 [SERVIDOR]
 uuid = 12345678-1234-1234-1234-123456789abc  # Topic for this device

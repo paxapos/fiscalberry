@@ -10,6 +10,13 @@ necesita una app publicada en Play con target API 36:
    prender el equipo y después de cada actualización. La plantilla de p4a no
    tiene dónde declarar un <receiver>, así que se inserta acá.
 
+   Y el vigía (Vigia.java): el trabajo periódico que vuelve a iniciar el
+   servicio si dejó de correr. Es un <service> que solo Android puede usar
+   (android.permission.BIND_JOB_SERVICE); no agrega ningún permiso a la app.
+
+   Y el despertador (Despertador.java): el receptor de la alarma que despierta
+   al equipo si el servicio muere con la pantalla apagada.
+
 2. android:enableOnBackInvokedCallback="false": con target 36, Android 16 deja
    de entregarle a la app el botón/gesto "atrás" salvo que la app use la API
    nueva (OnBackInvokedCallback). SDL2 —sobre el que corre Kivy— no la usa: sin
@@ -51,6 +58,15 @@ ACCIONES_ARRANQUE = (
     "android.intent.action.MY_PACKAGE_REPLACED",
 )
 TIPO_SERVICIO = "connectedDevice"
+VIGIA = "com.paxapos.fiscalberry.Vigia"
+DESPERTADOR = "com.paxapos.fiscalberry.Despertador"
+# El vigía reconoce al servicio por su proceso (Vigia.java). El nombre lo arma
+# p4a a partir de `services =` del spec.
+PROCESO_DEL_SERVICIO = ":service_fiscalberryservice"
+# Android no programa un trabajo cuyo servicio no exija este permiso.
+PERMISO_DE_TRABAJOS = "android.permission.BIND_JOB_SERVICE"
+# Lo que Android corre en un proceso de la app.
+_COMPONENTES = ("activity", "service", "receiver", "provider")
 
 # Permisos que NO pueden estar en el build de Play, con el motivo.
 PERMISOS_PROHIBIDOS = {
@@ -76,6 +92,8 @@ PERMISOS_PROHIBIDOS = {
     "android.permission.ACCESS_COARSE_LOCATION":
         "solo se usan impresoras Bluetooth ya emparejadas; la ubicación hay que "
         "justificarla en Play",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS":
+        "Play lo acepta en muy pocos casos; el servicio vuelve solo sin él",
     "android.permission.QUERY_ALL_PACKAGES":
         "permiso restringido por política de Play",
 }
@@ -83,11 +101,14 @@ PERMISOS_PROHIBIDOS = {
 # Permisos sin los cuales la app no funciona.
 PERMISOS_NECESARIOS = (
     "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.ACCESS_WIFI_STATE",
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
     "android.permission.RECEIVE_BOOT_COMPLETED",
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.WAKE_LOCK",
+    "android.permission.BLUETOOTH_CONNECT",
     # Requisito de un servicio connectedDevice: alguno de estos dos (son
     # permisos normales, se conceden al instalar).
     "android.permission.CHANGE_NETWORK_STATE",
@@ -128,14 +149,29 @@ RECEIVER_XML = """
     "\n".join('                <action android:name="%s" />' % a for a in ACCIONES_ARRANQUE),
 )
 
+VIGIA_XML = """
+        <!-- Vuelve a iniciar el servicio de impresión si dejó de correr
+             (android_src, Vigia.java). Solo Android puede usarlo. -->
+        <service android:name="%s"
+                 android:permission="%s"
+                 android:exported="false" />
+""" % (VIGIA, PERMISO_DE_TRABAJOS)
+
+DESPERTADOR_XML = """
+        <!-- Despierta al equipo si el servicio de impresión muere con la
+             pantalla apagada (android_src, Despertador.java). -->
+        <receiver android:name="%s"
+                  android:exported="false" />
+""" % DESPERTADOR
+
 
 # ---------------------------------------------------------------------------
 # Texto → texto
 # ---------------------------------------------------------------------------
 
 def parchear_manifest_play(contenido):
-    """Devuelve el manifest con el receptor de arranque, el opt-out de "atrás"
-    y las reglas de copia de datos.
+    """Devuelve el manifest con el receptor de arranque, el vigía, el despertador, el opt-out
+    de "atrás" y las reglas de copia de datos.
 
     Idempotente: aplicarlo dos veces da lo mismo que aplicarlo una.
     """
@@ -148,11 +184,14 @@ def parchear_manifest_play(contenido):
         if not n:
             raise ValueError("el manifest no tiene <application>")
 
-    if BOOT_RECEIVER not in contenido:
+    for clase, declaracion in ((BOOT_RECEIVER, RECEIVER_XML), (VIGIA, VIGIA_XML),
+                               (DESPERTADOR, DESPERTADOR_XML)):
+        if clase in contenido:
+            continue
         pos = contenido.rfind("</application>")
         if pos < 0:
             raise ValueError("el manifest no tiene </application>")
-        contenido = contenido[:pos] + RECEIVER_XML.lstrip("\n") + "    " + contenido[pos:]
+        contenido = contenido[:pos] + declaracion.lstrip("\n") + "    " + contenido[pos:]
 
     return contenido
 
@@ -206,6 +245,14 @@ def _tipo_de_servicio(valor):
     return "|".join(nombres) or valor
 
 
+def _sin_ubicacion(valor):
+    """¿El permiso lleva neverForLocation? Como texto o compilado ('0x10000')."""
+    try:
+        return bool(int(valor or "0", 0) & 0x10000)
+    except ValueError:
+        return "neverForLocation" in valor.split("|")
+
+
 def problemas_del_manifest(contenido):
     """Lista de problemas (texto) del manifest para Play. Vacía si está bien."""
     try:
@@ -226,6 +273,11 @@ def problemas_del_manifest(contenido):
     for permiso in PERMISOS_NECESARIOS:
         if permiso not in permisos:
             problemas.append("falta el permiso %s" % permiso.split(".")[-1])
+    for permiso in raiz.findall("uses-permission"):
+        if (permiso.get(A + "name") == "android.permission.BLUETOOTH_SCAN"
+                and not _sin_ubicacion(permiso.get(A + "usesPermissionFlags"))):
+            problemas.append("BLUETOOTH_SCAN sin neverForLocation (Android exigiría "
+                             "el permiso de ubicación)")
 
     # --- "atrás" ------------------------------------------------------------
     if app.get(A + "enableOnBackInvokedCallback") != "false":
@@ -248,6 +300,23 @@ def problemas_del_manifest(contenido):
             problemas.append(
                 "el servicio %s tiene foregroundServiceType=%r y debe ser %r"
                 % (servicio.get(A + "name"), tipo, TIPO_SERVICIO))
+        proceso = servicio.get(A + "process")
+        if proceso != PROCESO_DEL_SERVICIO:
+            problemas.append(
+                "el servicio %s corre en el proceso %r y el vigía lo busca en %r"
+                % (servicio.get(A + "name"), proceso, PROCESO_DEL_SERVICIO))
+
+    # El vigía da al servicio por vivo mientras exista su proceso: ahí no puede
+    # correr nada más, o existiría siempre.
+    for componente in app:
+        if componente.tag not in _COMPONENTES or componente in servicios:
+            continue
+        proceso = componente.get(A + "process") or app.get(A + "process") or ""
+        if proceso.endswith(PROCESO_DEL_SERVICIO):
+            problemas.append(
+                "<%s> %s corre en el proceso %r, que tiene que ser solo del servicio de "
+                "impresión: el vigía lo daría siempre por vivo"
+                % (componente.tag, componente.get(A + "name"), proceso))
 
     # --- receptor de arranque ------------------------------------------------
     receptores = [r for r in app.findall("receiver") if r.get(A + "name") == BOOT_RECEIVER]
@@ -261,6 +330,40 @@ def problemas_del_manifest(contenido):
         for accion in ACCIONES_ARRANQUE:
             if accion not in acciones:
                 problemas.append("el <receiver> no escucha %s" % accion.split(".")[-1])
+
+    # --- vigía del servicio --------------------------------------------------
+    vigias = [v for v in app.findall("service") if v.get(A + "name") == VIGIA]
+    if len(vigias) != 1:
+        problemas.append("tiene que haber exactamente un <service> %s (hay %d)"
+                         % (VIGIA, len(vigias)))
+    for vigia in vigias:
+        if vigia.get(A + "permission") != PERMISO_DE_TRABAJOS:
+            problemas.append("el <service> del vigía necesita android:permission=\"%s\": "
+                             "sin él Android no lo programa" % PERMISO_DE_TRABAJOS)
+        if vigia.get(A + "exported") != "false":
+            problemas.append("el <service> del vigía no puede estar exportado "
+                             '(android:exported="false")')
+
+    # --- despertador ------------------------------------------------------------
+    despertadores = [r for r in app.findall("receiver") if r.get(A + "name") == DESPERTADOR]
+    if len(despertadores) != 1:
+        problemas.append("tiene que haber exactamente un <receiver> %s (hay %d)"
+                         % (DESPERTADOR, len(despertadores)))
+    for despertador in despertadores:
+        if despertador.get(A + "exported") != "false":
+            problemas.append("el <receiver> del despertador no puede estar exportado "
+                             '(android:exported="false")')
+
+    # --- nada apagado ----------------------------------------------------------
+    # Una declaración con android:enabled="false" está, pero Android no la usa.
+    # Tampoco sirve un valor que recién se resuelve en el equipo (@bool/...).
+    for elemento in [app] + servicios + receptores + vigias + despertadores:
+        encendido = elemento.get(A + "enabled")
+        if encendido not in (None, "true"):
+            problemas.append(
+                "%s tiene android:enabled=%r: Android no lo usaría (tiene que ser "
+                '"true" o no estar)'
+                % (elemento.get(A + "name") or "<%s>" % elemento.tag, encendido))
 
     return problemas
 

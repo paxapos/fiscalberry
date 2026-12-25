@@ -1,4 +1,4 @@
-# Mejoras en el manejo de errores de RabbitMQ
+# Conexión con RabbitMQ (MQTT) y manejo de errores
 
 > ♻️ **Actualizado a MQTT + spooler durable (v3.0.x).** El transporte principal es
 > **MQTT/Paho**; `pika`/AMQP quedó como binding legacy opcional
@@ -9,9 +9,46 @@
 >   (WAL), dedup por `job_id` (`INSERT OR IGNORE`), reintentos con backoff y
 >   recuperación al reiniciar (`_recover_on_start`). El ACK MQTT se hace al
 >   **persistir**, no al imprimir → no se pierden tickets por impresora caída.
-> - **Circuit breaker por impresora** (`common/printer_circuit_breaker.py`):
->   estados `closed/open/half_open`; tras N fallos consecutivos deja de martillar
->   el driver y reintenta pasado un cooldown.
+> - **Impresora caída: la espera es de la impresora, no del ticket**
+>   (`common/print_spooler.py`). Con una impresora que no imprime se prueba con
+>   un solo ticket por espera (10 s, 20 s y después cada 30 s), haya los
+>   que haya en su cola, y el log lo dice una vez y después cada 5 minutos. Tras
+>   el primer fallo se prueba enseguida con otro ticket, por si el problema era
+>   de ese ticket y no de la impresora; las pruebas van rotando entre los
+>   tickets que esperan. Cuando la impresora vuelve, sale todo sin más espera.
+>   Las esperas usan el reloj monotónico: un cambio de hora del equipo no las
+>   altera. Reemplaza al circuit breaker por impresora, que ya no existe.
+>   Un ticket se da por perdido (`failed`) tras `max_attempts × max_delay` de
+>   impresora caída (1000 × 30 s ≈ 8,3 h), tarde lo que tarde cada intento en
+>   rendirse: ese tiempo cuenta como espera. Los `failed` vuelven a la cola al
+>   reiniciar o con "imprimir pendientes".
+> - **Tickets que fallan por lo suyo: se apartan** (`common/print_spooler.py`,
+>   `_registrar_fallo`). Un ticket que ya había fallado y vuelve a fallar justo
+>   después de que la impresora imprimió otro tiene un problema propio (un
+>   alias mal configurado, un error del Fiscalberry remoto en modo proxy): no
+>   cuenta como impresora caída. Se lo sigue reintentando, de a uno por espera
+>   entre todos los apartados y solo cuando no hay otra cosa para esa
+>   impresora, y se da por perdido al mismo tiempo que cualquier otro.
+>   "Imprimir pendientes" los devuelve a su lugar en la fila.
+> - **Envío colgado: la impresora no queda muda** (`common/print_spooler.py`,
+>   `_soltar_colgados`). Si el envío de un ticket lleva más de 5 minutos sin
+>   volver (driver sin plazo de escritura, llamada nativa trabada), la pantalla
+>   muestra "La impresora no responde", el servidor recibe un fallo no final y
+>   la impresora sigue con los demás tickets. Ese ticket **no se manda otra
+>   vez** mientras su envío siga vivo: si la impresora reacciona sale una sola
+>   vez, y si el envío termina con error se reintenta como cualquier otro. Con
+>   3 envíos colgados a la vez, a esa impresora no se le manda nada más hasta
+>   que alguno vuelva. Reiniciar los servicios no cambia nada de esto: el
+>   spooler queda en pausa y se reanuda el mismo.
+> - **Impresoras de red: plazo por avance y cierre al conectar**
+>   (`ComandosHandler.NetworkPorTandas`). El `timeout` de la sección (10 s si no
+>   se indica) vale para conectar y para cada tanda de 4 KB del envío, no para
+>   el ticket entero: un ticket largo en una impresora lenta no se corta
+>   mientras siga avanzando. En modo JSON, recién conectada se esperan 50 ms a
+>   ver si la impresora cierra (es lo que hace una ocupada): si cerró no salió
+>   nada y el ticket se reintenta. Si el corte llega con el envío ya empezado
+>   no se puede saber cuánto se imprimió: sigue siendo "impreso con errores",
+>   sin reintento, y la impresora queda con problema en pantalla.
 > - **ErrorPublisher no bloqueante** (`common/rabbitmq/error_publisher.py`):
 >   `publish_error()` encola y retorna de inmediato; un worker de fondo publica a
 >   `fiscalberry/errors/{tenant}`. Nunca bloquea impresión, **sanea** datos
@@ -25,88 +62,147 @@
 >   IP por ráfaga de rechazos.
 > - **Compatibilidad paho 1.x/2.x** vía `common/rabbitmq/mqtt_compat.py`.
 >
-> Las secciones de abajo describen el manejo de red original (DNS, backoff,
-> timeouts) que sigue vigente en `process_handler.py`/`consumer.py`.
->
 > ---
 
-## Problemas identificados
+## Conexión MQTT: quién reconecta y cuándo
 
-El error original mostraba:
+Un solo lugar decide los reintentos: `RabbitMQProcessHandler`
+(`common/rabbitmq/process_handler.py`). paho no reconecta por su cuenta; cada
+intento es un `RabbitMQConsumer` nuevo (`common/rabbitmq/consumer.py`).
+
+### Estados
+
+| Estado       | Qué significa                                                          |
+| ------------ | ---------------------------------------------------------------------- |
+| `detenido`   | No hay configuración del broker o se pidió `stop()`.                    |
+| `conectando` | Resolviendo DNS, abriendo el socket o esperando CONNACK y SUBACK. Tiene plazo: 30 s para abrir y 20 s para suscribirse. |
+| `conectado`  | El broker confirmó la suscripción (SUBACK). Recién acá llegan trabajos. |
+| `esperando`  | El intento falló o la conexión se cortó; falta para el próximo intento. |
+
+`handler.estado()` devuelve `estado`, `desde`, `ultimo_error`,
+`proximo_intento_en`, `reconexiones` y `ultimo_mensaje`, y el servicio lo
+publica en su archivo de estado. `esta_conectado()` es verdadero solo en
+`conectado`: un broker inalcanzable nunca se informa como conectado.
+`ultimo_error` es por qué falló el último intento; estando `conectado` es nulo,
+salvo que falte el binding AMQP (ver más abajo).
+
+### Reintentos
+
+- Espera entre intentos: de 1 a 30 segundos, creciendo de a doble y con jitter
+  (`common/reintentos.py`, la misma regla que Socket.IO). Una conexión que se
+  corta no baja la escala salvo que haya durado al menos 60 s. La espera se
+  cuenta desde que empezó el intento que falló sin conectar: lo que tardó en
+  darse por vencido (hasta 30 s para abrir, 20 s para suscribirse) ya es
+  espera, y el log dice lo que falta de verdad.
+- `adelantar_reintento(motivo)`: corta la espera en curso y vuelve la escala a
+  1 s (hay un motivo para pensar que ahora sí conecta). Lo llama el servicio
+  cuando vuelve la red, y `configurar()` cuando el servidor repite la misma
+  configuración. `reconectar()` también la vuelve a 1 s.
+- `reconectar(motivo)`: tira el socket y conecta ya. Lo llama el servicio cuando
+  el equipo cambió de red. Un intento que todavía estaba resolviendo el nombre o
+  abriendo el socket también se abandona (salió por la red anterior) y se abre
+  otro en el momento.
+- `configurar(data)` (evento `start_rabbit`) es idempotente: con la misma
+  configuración del broker no toca una conexión que anda. Solo la reemplaza si
+  cambió host, puerto, usuario, contraseña, TLS, CA, vhost o cola.
+- Credenciales rechazadas (CONNACK 4 o 5): `necesita_credenciales()` pasa a
+  verdadero, se reintenta cada 30 s y el servicio recicla Socket.IO para que el
+  servidor mande credenciales nuevas.
+
+### Cortes y plazos
+
+- Keepalive MQTT de 30 s. Al socket se le prende keepalive de TCP (15 s quieto,
+  sondas cada 5 s) y `TCP_USER_TIMEOUT` de 20 s donde existe, así un enlace que
+  murió sin avisar se nota antes de que venzan los dos keepalive. Cuánto tarda
+  en cada caso está en
+  [«Lo que el sistema no avisa»](conexion-y-estado-del-servicio.md#lo-que-el-sistema-no-avisa).
+- Abrir la conexión (resolver el nombre, conectar y negociar TLS): 30 s en
+  total. La resolución de DNS no tiene plazo propio ni forma de cortarla, así
+  que la apertura corre en un hilo aparte (`mqtt-apertura`) y quien la espera
+  deja de esperar cuando vence el plazo o cuando le piden cortar (`stop()`,
+  `reconectar()`, otra configuración). El intento abandonado sale solo cuando el
+  sistema lo suelta: no manda el CONNECT y cierra lo que haya abierto. Con 3
+  intentos abandonados todavía trabados no se abre otro hasta que se liberen.
+- Connect TCP: 10 s por dirección (5 s con paho 1.x). CONNACK + SUBACK: 20 s
+  desde que la conexión abrió.
+- `stop()` espera como mucho su `timeout` (5 s) y no depende de la red: un
+  intento que estaba abriendo se abandona.
+
+### Mensajes
+
+- Trabajo de impresión (`printerName`): se guarda en el spooler y recién
+  entonces se manda el PUBACK. Si no se pudo guardar (disco lleno, base rota) no
+  se confirma y se corta la conexión; el broker lo reentrega al reconectar. Lo
+  que llega detrás mientras sale el corte no se guarda ni se confirma: vuelve
+  todo, en el mismo orden. Con paho 1.x, que no tiene confirmación manual, el
+  corte se hace dentro del callback para que el PUBACK automático no llegue a
+  salir.
+- Trabajo que no se puede guardar nunca por lo que trae (`printerName` que no es
+  texto, contenido que no se puede serializar): se descarta, se confirma al
+  broker y se avisa (`INVALID_PRINT_JOB` por el canal de errores y, si trae
+  `jobId`, un fallo final al servidor). No frena a los que vienen detrás. Un
+  texto con un carácter cortado por la mitad (medio emoji) no se descarta: se
+  guarda con un `?` en ese lugar.
+- Red de seguridad: si el mismo trabajo falla 5 veces seguidas al guardarse por
+  algo que no es el almacenamiento, se lo aparta igual (`PRINT_JOB_DISCARDED`).
+  Una falla de disco o de la base nunca descarta un trabajo.
+- Mensaje que no es JSON válido: se confirma y se descarta con un aviso
+  (`JSON_PARSE_WARNING`).
+- Cualquier otro comando: se confirma y se ejecuta en un hilo aparte
+  (`mqtt-comandos`), en orden, con una cola de hasta 50.
+
+### Binding AMQP legacy
+
+Con `[RabbitMq] create_amqp_binding = true` (default) se crea por AMQP (`pika`)
+el binding del exchange `paxaprinter` a la cola MQTT del equipo, en un hilo
+aparte (`amqp-binding`). Va al puerto 5672, o al 5671 con TLS cuando MQTT usa
+TLS.
+
+- **Cuándo se crea.** Una vez por cola y por proceso, y de nuevo cada vez que el
+  broker avisa en el CONNACK que no tenía la sesión del equipo
+  (`session present = 0`): eso significa que la cola es nueva y no tiene
+  binding. Pasa la primera vez y cuando el broker venció la sesión (un equipo
+  más de un día sin conexión). Con la sesión conservada no se repite: una
+  reconexión común no abre ninguna conexión AMQP.
+- **Si falla.** No frena la recepción por MQTT. Se reintenta solo, con espera
+  creciente de 2 s a 10 minutos, mientras la conexión MQTT siga abierta. La
+  espera es de la cola: un MQTT que va y viene no adelanta el reintento. Al
+  tercer fallo seguido queda un ERROR en el log.
+- **Cómo se ve.** Mientras falte, `estado()` sigue en `conectado` (MQTT lo
+  está) pero con `ultimo_error = "falta el binding AMQP: ..."`. Si la cola es
+  nueva, en ese estado no llegan trabajos del backend.
+
+### Qué queda en el log
+
 ```
-ERROR:pika.adapters.utils.selector_ioloop_adapter:Address resolution failed: gaierror(-2, 'Name or service not known')
-socket.gaierror: [Errno -2] Name or service not known
+INFO  MQTT: conectando a broker.ejemplo.com:1883 (topic '<uuid>', TLS no)
+INFO  MQTT: broker.ejemplo.com:1883 aceptó la conexión; suscribiendo a '<uuid>'
+INFO  MQTT conectado y suscripto a '<uuid>' en broker.ejemplo.com:1883; estuvo 0.4 s sin conexión
+WARN  MQTT desconectado tras 5321 s conectado: se cortó la conexión con el broker (código 7); reintenta en 1.1 s
+WARN  MQTT no conecta a broker.ejemplo.com:1883 (ConnectionRefusedError: ...); reintenta en 2.3 s, lleva 3 s sin conexión (intento 1)
 ```
 
-Este error indicaba que el hostname 'rabbitmq' no se podía resolver, pero el manejo de errores era genérico y no proporcionaba información útil al usuario.
+Con el broker caído se avisan los tres primeros intentos y después uno de cada
+diez. Nunca se escriben credenciales ni el contenido de los tickets.
 
-## Mejoras implementadas
+## Herramienta de diagnóstico
 
-### 1. Manejo específico de errores en `process_handler.py`
-
-- **Errores DNS**: Se detectan específicamente errores `socket.gaierror` y se proporcionan sugerencias claras
-- **Errores de autenticación**: Se capturan errores de `ProbableAuthenticationError` y `ProbableAccessDeniedError`
-- **Errores de conectividad**: Se distinguen errores de red vs errores de RabbitMQ
-- **Backoff exponencial**: Se implementa un sistema de reintentos inteligente que evita saturar el servidor
-
-### 2. Verificación previa de conectividad
-
-Se añadió `_check_network_connectivity()` que:
-- Verifica resolución DNS antes de intentar conectar
-- Prueba la conectividad del puerto TCP
-- Falla rápido para evitar timeouts largos
-
-### 3. Configuración mejorada de timeouts en `consumer.py`
-
-- `socket_timeout=10`: Timeout más corto para detectar errores de red rápidamente
-- `connection_attempts=1`: Solo un intento, el retry lo maneja process_handler
-- `retry_delay=1`: Delay corto entre intentos
-
-### 4. Herramienta de diagnóstico
-
-Se creó `rabbitmq_check.py` para:
-- Diagnosticar problemas de DNS, red y RabbitMQ por separado
-- Proporcionar sugerencias específicas para cada tipo de error
-- Permitir pruebas rápidas sin tener que ejecutar toda la aplicación
-
-## Uso de la herramienta de diagnóstico
+Prueba el nombre, el puerto y el usuario **MQTT** (1883, u 8883 con TLS; el 5672
+es AMQP y con esta herramienta siempre falla). Los datos se pasan a mano: el
+servidor los manda por `start_rabbit` y el equipo no los guarda en `config.ini`.
 
 ```bash
-# Diagnóstico básico
-python src/fiscalberry/diagnostics/rabbitmq_check.py
+# Sin TLS
+python -m fiscalberry.diagnostics.rabbitmq_check --host broker.ejemplo.com --port 1883 --user usuario --password clave
 
-# Usar configuración específica
-python src/fiscalberry/diagnostics/rabbitmq_check.py --host localhost --port 5672
-
-# Usar configuración de Fiscalberry
-python src/fiscalberry/diagnostics/rabbitmq_check.py --from-config
+# Con TLS (puerto 8883; --ca-cert solo si la CA es propia)
+python -m fiscalberry.diagnostics.rabbitmq_check --host broker.ejemplo.com --tls --ca-cert /ruta/ca.pem --user usuario --password clave
 ```
 
-## Comportamiento del nuevo sistema de reintentos
-
-1. **Primeros 3 intentos**: Reintento cada 5 segundos
-2. **Después del intento 3**: Backoff exponencial (10s, 20s, 40s, etc.)
-3. **Máximo delay**: 300 segundos (5 minutos)
-4. **Verificación de conectividad**: Se verifica DNS y puerto antes de cada intento RabbitMQ
-
-## Mensajes de error mejorados
-
-En lugar de:
-```
-ERROR:fiscalberry.common.rabbitmq.process_handler:Error en RabbitMQConsumer: [Errno -2] Name or service not known
-WARNING:fiscalberry.common.rabbitmq.process_handler:RabbitMQConsumer detenido; reintentando en 5 s...
-```
-
-Ahora se muestra:
-```
-ERROR:fiscalberry.common.rabbitmq.process_handler:Error de resolución DNS para 'rabbitmq': [Errno -2] Name or service not known
-ERROR:fiscalberry.common.rabbitmq.process_handler:Posibles soluciones:
-ERROR:fiscalberry.common.rabbitmq.process_handler:1. Verificar que el hostname 'rabbitmq' esté configurado correctamente
-ERROR:fiscalberry.common.rabbitmq.process_handler:2. Verificar conectividad de red
-ERROR:fiscalberry.common.rabbitmq.process_handler:3. Verificar que el servidor RabbitMQ esté ejecutándose
-ERROR:fiscalberry.common.rabbitmq.process_handler:4. Considerar usar una IP directa en lugar del hostname
-WARNING:fiscalberry.common.rabbitmq.process_handler:Reintento 1/3 - esperando 5s antes del siguiente intento...
-```
+`--from-config` no sirve para un equipo que recibe el broker del servidor (todos
+los actuales): busca host, usuario y contraseña en `config.ini`, no los
+encuentra y prueba contra nada. Que falle así no dice nada del broker. A qué
+broker se conectó el equipo de verdad está en su log (ver "Qué queda en el log").
 
 ## Soluciones comunes
 
@@ -117,10 +213,10 @@ WARNING:fiscalberry.common.rabbitmq.process_handler:Reintento 1/3 - esperando 5s
    127.0.0.1 rabbitmq
    ```
 
-2. **Usar IP directa en configuración**:
-   ```ini
-   [RabbitMq]
-   host = 127.0.0.1
+2. **Forzar otro host** (el del servidor manda sobre `config.ini`; el override
+   es por variable de entorno):
+   ```bash
+   export FISCALBERRY_MQTT_HOST=127.0.0.1
    ```
 
 3. **Verificar que RabbitMQ esté ejecutándose en Docker**:
@@ -132,7 +228,7 @@ WARNING:fiscalberry.common.rabbitmq.process_handler:Reintento 1/3 - esperando 5s
 
 1. Verificar que RabbitMQ esté ejecutándose
 2. Verificar firewall
-3. Verificar puerto correcto (por defecto 5672)
+3. Verificar puerto correcto (MQTT: 1883, o 8883 con TLS; el 5672 es AMQP)
 
 ### Error de autenticación
 

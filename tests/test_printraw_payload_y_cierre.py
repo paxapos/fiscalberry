@@ -1,7 +1,8 @@
 # coding=utf-8
 """
 printRaw: decodificación acotada, cierre del driver sin doble envío y errores
-permanentes de payload (sin reintento ni cuenta en el circuit breaker).
+permanentes de payload (sin reintento, y sin anotarse como problema de la
+impresora).
 """
 
 import base64
@@ -184,24 +185,13 @@ def test_error_transitorio_sigue_reintentando(tmp_path):
         sp.stop()
 
 
-# ----------------------------------------------------- errores permanentes: breaker
+# ------------------------------------- errores permanentes: no son de la impresora
 
-def test_payload_invalido_no_suma_al_circuit_breaker(monkeypatch):
-    class Breaker:
-        fallos = []
+def test_payload_invalido_no_se_anota_como_problema_de_la_impresora(monkeypatch):
+    from fiscalberry.common.printer_health import PrinterHealth
 
-        def allow(self, n):
-            return True
-
-        def record_failure(self, n):
-            self.fallos.append(n)
-
-        def record_success(self, n):
-            pass
-
-    b = Breaker()
-    monkeypatch.setattr("fiscalberry.common.printer_circuit_breaker.get_circuit_breaker",
-                        lambda: b)
+    salud = PrinterHealth(publicar=lambda **k: None)
+    monkeypatch.setattr(ch, "get_printer_health", lambda: salud)
 
     def invalido(ticket, queue):
         raise ch.InvalidPayloadError("gzip invalido")
@@ -209,12 +199,12 @@ def test_payload_invalido_no_suma_al_circuit_breaker(monkeypatch):
     monkeypatch.setattr(ch, "runTraductor", invalido)
     with pytest.raises(ch.InvalidPayloadError):
         ch._spooler_print_fn({"printerName": "cocina"})
-    assert b.fallos == []
+    assert salud.problemas() == []
 
     monkeypatch.setattr(ch, "runTraductor", lambda t, q: (_ for _ in ()).throw(OSError("x")))
     with pytest.raises(OSError):
         ch._spooler_print_fn({"printerName": "cocina"})
-    assert b.fallos == ["cocina"]
+    assert [p["impresora"] for p in salud.problemas()] == ["cocina"]
 
 
 # ------------------------------------------------------------ comandos remotos

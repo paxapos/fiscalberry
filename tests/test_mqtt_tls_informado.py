@@ -14,7 +14,7 @@ Lo que se fija:
 
 import logging
 import ssl
-import threading
+import time
 
 import pytest
 
@@ -22,7 +22,6 @@ pytest.importorskip("paho")
 certifi = pytest.importorskip("certifi")
 
 from fiscalberry.common import heartbeat as hb
-from fiscalberry.common.rabbitmq import consumer as consumer_mod
 from fiscalberry.common.rabbitmq import error_publisher as ep
 from fiscalberry.common.rabbitmq import mqtt_compat
 from fiscalberry.common.rabbitmq.process_handler import RabbitMQProcessHandler
@@ -56,6 +55,7 @@ class ClienteMqttFalso:
         self.contexto = None
         self.inseguro = []
         self.conexiones = []
+        self.on_socket_open = None
 
     def username_pw_set(self, *a, **k):
         pass
@@ -69,13 +69,11 @@ class ClienteMqttFalso:
     def tls_insecure_set(self, valor):
         self.inseguro.append(valor)
 
-    def reconnect_delay_set(self, **k):
-        pass
-
     def connect(self, host, port, keepalive=60):
         self.conexiones.append((host, int(port)))
 
-    connect_async = connect
+    def publish(self, *a, **k):
+        pass
 
     def loop_start(self):
         pass
@@ -95,7 +93,7 @@ class ClienteMqttFalso:
 def clientes(monkeypatch):
     creados = []
 
-    def fake_make_client(client_id, clean_session=True, protocol=None):
+    def fake_make_client(client_id, clean_session=True, protocol=None, **opciones):
         c = ClienteMqttFalso()
         creados.append(c)
         return c
@@ -106,38 +104,23 @@ def clientes(monkeypatch):
 
 @pytest.fixture
 def handler(monkeypatch):
-    RabbitMQProcessHandler._instance = None
-    RabbitMQProcessHandler._initialized = False
-    h = RabbitMQProcessHandler.__new__(RabbitMQProcessHandler)
-    h._thread = None
-    h._current_consumer = None
-    h._consumer_lock = threading.Lock()
-    h._stop_event = threading.Event()
-    h.active_credentials = None
+    monkeypatch.setattr(RabbitMQProcessHandler, "_instance", None)
+    h = RabbitMQProcessHandler()
     h.config = ConfigFalso({
         "RabbitMq": {"vhost": "/", "queue": "cola"},
         "SERVIDOR": {"uuid": "uuid-del-equipo"},
     })
-    monkeypatch.setattr(h, "stop", lambda *a, **k: None, raising=False)
-    monkeypatch.setattr(h, "_check_network_connectivity", lambda host, port: True)
+    # El consumer lee el TLS local del mismo config que el handler.
+    monkeypatch.setattr(
+        "fiscalberry.common.rabbitmq.consumer.Configberry", lambda: h.config)
     for var in ("FISCALBERRY_MQTT_HOST", "FISCALBERRY_MQTT_PORT"):
         monkeypatch.delenv(var, raising=False)
-
-    # Una vuelta del loop del consumer: conecta y avisa que terminó.
-    def start_una_vez(consumer):
-        try:
-            consumer.connect()
-        finally:
-            h._stop_event.set()
-
-    monkeypatch.setattr(consumer_mod.RabbitMQConsumer, "start", start_una_vez)
     yield h
-    RabbitMQProcessHandler._instance = None
-    RabbitMQProcessHandler._initialized = False
+    h.stop(timeout=2)
 
 
-def _start_rabbit(handler, **rabbit):
-    """Lo que hace el evento start_rabbit, y arranca el consumer de verdad."""
+def _start_rabbit(handler, clientes, **rabbit):
+    """Lo que hace el evento start_rabbit, hasta que el consumer intentó conectar."""
     cfg = {"RabbitMq": dict({
         "host": "broker.ejemplo.com",
         "port": "5672",
@@ -145,16 +128,19 @@ def _start_rabbit(handler, **rabbit):
         "password": "secreto",
         "queue": "cola",
     }, **rabbit)}
-    handler.configure_and_restart(cfg, None)
-    RabbitMQProcessHandler.start(handler, None)
-    handler._thread.join(timeout=5)
-    assert not handler._thread.is_alive()
+    handler.configurar(cfg)
+    vence = time.monotonic() + 5
+    while time.monotonic() < vence:
+        if (clientes and clientes[-1].conexiones) or handler.estado()["estado"] == "esperando":
+            break
+        time.sleep(0.01)
+    handler.stop(timeout=2)
 
 
 def test_start_rabbit_con_tls_puerto_y_ca_conecta_con_tls(handler, clientes):
     ca = _una_ca_pem()
 
-    _start_rabbit(handler, use_tls=True, mqtt_port="8883", ca_cert=ca)
+    _start_rabbit(handler, clientes, use_tls=True, mqtt_port="8883", ca_cert=ca)
 
     cliente = clientes[-1]
     assert cliente.conexiones == [("broker.ejemplo.com", 8883)]
@@ -167,7 +153,7 @@ def test_start_rabbit_con_tls_puerto_y_ca_conecta_con_tls(handler, clientes):
 
 
 def test_use_tls_como_texto_y_sin_ca_usa_las_ca_del_sistema(handler, clientes):
-    _start_rabbit(handler, use_tls="true")
+    _start_rabbit(handler, clientes, use_tls="true")
 
     cliente = clientes[-1]
     assert cliente.tls_set_llamadas == [None]
@@ -176,7 +162,7 @@ def test_use_tls_como_texto_y_sin_ca_usa_las_ca_del_sistema(handler, clientes):
 
 
 def test_sin_campos_de_tls_conecta_igual_que_hoy(handler, clientes):
-    _start_rabbit(handler, mqtt_port="1883")
+    _start_rabbit(handler, clientes, mqtt_port="1883")
 
     cliente = clientes[-1]
     assert not cliente.con_tls
@@ -186,14 +172,14 @@ def test_sin_campos_de_tls_conecta_igual_que_hoy(handler, clientes):
 def test_el_servidor_no_puede_apagar_el_tls_local(handler, clientes):
     handler.config.datos["RabbitMq"]["use_tls"] = "true"
 
-    _start_rabbit(handler, use_tls=False, mqtt_port="8883")
+    _start_rabbit(handler, clientes, use_tls=False, mqtt_port="8883")
 
     assert clientes[-1].con_tls
 
 
 def test_tls_pedido_que_no_se_puede_aplicar_no_cae_a_texto_plano(handler, clientes, caplog):
     with caplog.at_level(logging.ERROR):
-        _start_rabbit(handler, use_tls=True, mqtt_port="8883", ca_cert="esto no es un PEM")
+        _start_rabbit(handler, clientes, use_tls=True, mqtt_port="8883", ca_cert="esto no es un PEM")
 
     assert all(c.conexiones == [] for c in clientes), "se conectó sin TLS"
     assert any(r.levelno >= logging.ERROR and "TLS" in r.getMessage()

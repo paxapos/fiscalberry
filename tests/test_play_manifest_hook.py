@@ -35,6 +35,9 @@ MANIFEST_P4A = """<?xml version="1.0" encoding="utf-8"?>
         <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
         <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
         <uses-permission android:name="android.permission.WAKE_LOCK" />
+        <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+        <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+        <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
         <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
         <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
         <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
@@ -92,10 +95,8 @@ def test_se_agrega_el_receptor_de_arranque(hook):
     """Sin él, tras reiniciar la tablet nadie imprime hasta que abran la app."""
     app = _application(hook.parchear_manifest_play(MANIFEST_P4A))
 
-    receptores = app.findall("receiver")
-    assert len(receptores) == 1
-    receptor = receptores[0]
-    assert receptor.get(A + "name") == "com.paxapos.fiscalberry.BootReceiver"
+    receptor, = [r for r in app.findall("receiver")
+                 if r.get(A + "name") == "com.paxapos.fiscalberry.BootReceiver"]
     # Solo el sistema puede dispararlo: otra app no puede arrancarnos el servicio.
     assert receptor.get(A + "exported") == "false"
     acciones = {a.get(A + "name") for a in receptor.iter("action")}
@@ -104,6 +105,181 @@ def test_se_agrega_el_receptor_de_arranque(hook):
         # Google Play actualiza de madrugada y Android no reinicia la app.
         "android.intent.action.MY_PACKAGE_REPLACED",
     }
+
+
+def _vigia(xml):
+    return [s for s in _application(xml).findall("service")
+            if s.get(A + "name") == "com.paxapos.fiscalberry.Vigia"]
+
+
+DESPERTADOR_ABRE = '<receiver android:name="com.paxapos.fiscalberry.Despertador"'
+
+
+def test_se_declara_el_despertador(hook):
+    """Sin la declaración la alarma suena y Android no tiene a quién avisarle."""
+    app = _application(hook.parchear_manifest_play(MANIFEST_P4A))
+
+    despertador, = [r for r in app.findall("receiver")
+                    if r.get(A + "name") == "com.paxapos.fiscalberry.Despertador"]
+    assert despertador.get(A + "exported") == "false"
+
+
+@pytest.mark.parametrize("romper", [
+    lambda m: m.replace("fiscalberry.Despertador", "fiscalberry.Otro"),
+    lambda m: m.replace(DESPERTADOR_ABRE, DESPERTADOR_ABRE + ' android:enabled="false"'),
+])
+def test_sin_el_despertador_no_pasa_el_control(hook, romper):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    mal = romper(listo)
+    assert mal != listo
+
+    problemas = hook.problemas_del_manifest(mal)
+
+    assert len(problemas) == 1 and "Despertador" in problemas[0]
+
+
+
+def test_se_declara_el_vigia_del_servicio(hook):
+    """Sin declararlo Android no deja programar el trabajo que vuelve a iniciar
+    el servicio de impresión cuando deja de correr (android_src/.../Vigia.java)."""
+    vigia, = _vigia(hook.parchear_manifest_play(MANIFEST_P4A))
+
+    # Android exige este permiso en el servicio de un trabajo programado...
+    assert vigia.get(A + "permission") == "android.permission.BIND_JOB_SERVICE"
+    # ...y solo Android tiene que poder usarlo.
+    assert vigia.get(A + "exported") == "false"
+    # En el proceso principal: no arrastra a Python ni al servicio de impresión.
+    assert vigia.get(A + "process") is None
+
+
+def test_el_vigia_no_agrega_ningun_permiso(hook):
+    """BIND_JOB_SERVICE lo tiene Android, no la app: no va en <uses-permission>.
+    Que el trabajo siga programado al reiniciar usa RECEIVE_BOOT_COMPLETED, que
+    ya estaba."""
+    def permisos(xml):
+        return sorted(p.get(A + "name") for p in ET.fromstring(xml).findall("uses-permission"))
+
+    assert permisos(hook.parchear_manifest_play(MANIFEST_P4A)) == permisos(MANIFEST_P4A)
+
+
+def test_un_vigia_sin_el_permiso_de_trabajos_frena_el_build(hook):
+    """Android lo rechaza recién al programarlo, en el equipo: schedule() falla
+    y el servicio queda sin vigía sin que nadie se entere."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    sin_permiso = listo.replace(
+        ' android:permission="android.permission.BIND_JOB_SERVICE"', "")
+    assert sin_permiso != listo
+
+    problemas = hook.problemas_del_manifest(sin_permiso)
+
+    assert len(problemas) == 1 and "BIND_JOB_SERVICE" in problemas[0]
+
+
+def test_un_vigia_exportado_frena_el_build(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    declaracion = hook.VIGIA_XML.lstrip("\n")
+    exportado = listo.replace(declaracion, declaracion.replace(
+        'android:exported="false"', 'android:exported="true"'))
+    assert exportado != listo
+
+    problemas = hook.problemas_del_manifest(exportado)
+
+    assert len(problemas) == 1 and "exportado" in problemas[0]
+
+
+def test_el_servicio_tiene_que_correr_en_el_proceso_que_busca_el_vigia(hook):
+    """El vigía reconoce al servicio por el nombre de su proceso. El nombre lo
+    pone python-for-android: si lo cambia, hay que enterarse al compilar."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    assert hook.problemas_del_manifest(listo) == []
+    en_otro_proceso = listo.replace('android:process=":service_fiscalberryservice"',
+                                    'android:process=":pythonservice"')
+    assert en_otro_proceso != listo
+
+    problemas = hook.problemas_del_manifest(en_otro_proceso)
+
+    assert len(problemas) == 1 and ":service_fiscalberryservice" in problemas[0]
+
+
+def test_sin_el_vigia_no_pasa_el_control(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    sin_vigia = listo.replace(hook.VIGIA_XML.lstrip("\n"), "")
+    assert sin_vigia != listo
+
+    problemas = hook.problemas_del_manifest(sin_vigia)
+
+    assert len(problemas) == 1 and "Vigia" in problemas[0]
+
+
+VIGIA_ABRE = '<service android:name="com.paxapos.fiscalberry.Vigia"'
+RECEPTOR_ABRE = '<receiver android:name="com.paxapos.fiscalberry.BootReceiver"'
+SERVICIO_ABRE = '<service android:name="com.paxapos.fiscalberry.ServiceFiscalberryservice"'
+PANTALLA_ABRE = '<activity android:name="org.kivy.android.PythonActivity"'
+
+
+@pytest.mark.parametrize("apagado, nombre", [
+    (lambda m: m.replace(VIGIA_ABRE, VIGIA_ABRE + ' android:enabled="false"'), "Vigia"),
+    (lambda m: m.replace(RECEPTOR_ABRE + '\n                  android:enabled="true"',
+                         RECEPTOR_ABRE + '\n                  android:enabled="false"'),
+     "BootReceiver"),
+    (lambda m: m.replace(SERVICIO_ABRE, SERVICIO_ABRE + ' android:enabled="false"'),
+     "ServiceFiscalberryservice"),
+    (lambda m: m.replace("<application ", '<application android:enabled="false" ', 1),
+     "<application>"),
+    # Un valor que recién se conoce en el equipo no se puede dar por bueno.
+    (lambda m: m.replace(VIGIA_ABRE, VIGIA_ABRE + ' android:enabled="@bool/vigilar"'), "Vigia"),
+    (lambda m: m.replace(VIGIA_ABRE, VIGIA_ABRE + ' android:enabled="@7F050001"'), "Vigia"),
+])
+def test_una_declaracion_apagada_frena_el_build(hook, apagado, nombre):
+    """Con android:enabled="false" la declaración está pero Android no la usa:
+    el servicio no arranca, el receptor no recibe o el vigía no se programa."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    mal = apagado(listo)
+    assert mal != listo
+
+    problemas = hook.problemas_del_manifest(mal)
+
+    assert len(problemas) == 1
+    assert nombre in problemas[0] and "android:enabled" in problemas[0]
+
+
+def test_encendido_a_proposito_pasa_el_control(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    encendido = listo.replace(VIGIA_ABRE, VIGIA_ABRE + ' android:enabled="true"')
+    assert encendido != listo
+
+    assert hook.problemas_del_manifest(encendido) == []
+
+
+@pytest.mark.parametrize("abre, nombre", [
+    (VIGIA_ABRE, "Vigia"),
+    (RECEPTOR_ABRE, "BootReceiver"),
+    (PANTALLA_ABRE, "PythonActivity"),
+])
+def test_en_el_proceso_del_servicio_no_puede_correr_nada_mas(hook, abre, nombre):
+    """El vigía da al servicio por vivo si existe su proceso. Si ahí corriera
+    otra cosa (el propio vigía, por ejemplo: Android crea el proceso para
+    correrlo), el proceso existiría siempre y el servicio caído no se volvería
+    a iniciar nunca."""
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    mal = listo.replace(abre, abre + ' android:process=":service_fiscalberryservice"')
+    assert mal != listo
+
+    problemas = hook.problemas_del_manifest(mal)
+
+    assert len(problemas) == 1
+    assert nombre in problemas[0] and ":service_fiscalberryservice" in problemas[0]
+
+
+def test_la_app_entera_no_puede_correr_en_el_proceso_del_servicio(hook):
+    listo = hook.parchear_manifest_play(MANIFEST_P4A)
+    mal = listo.replace(
+        "<application ", '<application android:process=":service_fiscalberryservice" ', 1)
+    assert mal != listo
+
+    problemas = hook.problemas_del_manifest(mal)
+
+    assert problemas and all(":service_fiscalberryservice" in p for p in problemas)
 
 
 def test_el_boton_atras_le_sigue_llegando_a_la_app(hook):
@@ -121,7 +297,8 @@ def test_no_se_toca_nada_de_lo_que_ya_estaba(hook):
         app = raiz.find("application")
         return (
             sorted(p.get(A + "name") for p in raiz.findall("uses-permission")),
-            [(e.tag, e.get(A + "name")) for e in app if e.tag != "receiver"],
+            [(e.tag, e.get(A + "name")) for e in app
+             if e.tag != "receiver" and not e.get(A + "name").endswith(".Vigia")],
             {k: v for k, v in app.attrib.items()
              if not k.endswith(("enableOnBackInvokedCallback", "dataExtractionRules"))},
             raiz.find("uses-sdk").attrib,
@@ -142,6 +319,7 @@ def test_el_manifest_sin_adaptar_no_pasa_el_control(hook):
     problemas = hook.problemas_del_manifest(MANIFEST_P4A)
 
     assert any("BootReceiver" in p for p in problemas)
+    assert any("Vigia" in p for p in problemas)
     assert any("enableOnBackInvokedCallback" in p for p in problemas)
 
 
@@ -166,11 +344,28 @@ def test_un_permiso_que_play_no_acepta_frena_el_build(hook, permiso):
     assert len(problemas) == 1 and permiso in problemas[0]
 
 
+@pytest.mark.parametrize("marca, sirve", [
+    (' android:usesPermissionFlags="neverForLocation"', True),
+    (' android:usesPermissionFlags="0x10000"', True),    # como queda en el APK compilado
+    (' android:usesPermissionFlags="65536"', True),
+    ("", False),
+])
+def test_buscar_bluetooth_tiene_que_declarar_que_no_es_para_ubicar(hook, marca, sirve):
+    manifest = MANIFEST_P4A.replace(' android:usesPermissionFlags="neverForLocation"', marca)
+
+    problemas = hook.problemas_del_manifest(hook.parchear_manifest_play(manifest))
+
+    assert [p for p in problemas if "BLUETOOTH_SCAN" in p] == problemas
+    assert (not problemas) is sirve
+
+
 @pytest.mark.parametrize("permiso", [
     "FOREGROUND_SERVICE_CONNECTED_DEVICE",  # sin él startForeground() revienta (API 34+)
     "RECEIVE_BOOT_COMPLETED",               # sin él el receptor nunca recibe nada
     "POST_NOTIFICATIONS",
     "INTERNET",
+    "ACCESS_NETWORK_STATE",                 # sin él no se entera de que volvió la red
+    "BLUETOOTH_CONNECT",
 ])
 def test_si_falta_un_permiso_necesario_se_frena_el_build(hook, permiso):
     linea = '        <uses-permission android:name="android.permission.%s" />\n' % permiso
@@ -267,6 +462,7 @@ def test_el_hook_deja_el_manifest_del_dist_listo(hook, dist):
 
     assert hook.problemas_del_manifest(manifest.read_text(encoding="utf-8")) == []
     assert manifest.read_text(encoding="utf-8").count("BootReceiver") == 1
+    assert manifest.read_text(encoding="utf-8").count("fiscalberry.Vigia") == 1
     # Lo que ya hacía manifest_hook.py: el target real del dist.
     assert (carpeta / "project.properties").read_text(encoding="utf-8").strip() == "target=android-36"
 
@@ -394,13 +590,14 @@ def test_el_spec_de_play_usa_este_hook_y_las_clases_java(hook):
     carpeta_java = os.path.join(RAIZ, app["android.add_src"])
     paquete = hook.BOOT_RECEIVER.rsplit(".", 1)[0].replace(".", os.sep)
     assert os.path.isfile(os.path.join(carpeta_java, paquete, "BootReceiver.java"))
+    assert os.path.isfile(os.path.join(carpeta_java, hook.VIGIA.replace(".", os.sep) + ".java"))
 
     clase_servicio = app["android.service_class_name"]
     assert os.path.isfile(os.path.join(carpeta_java, clase_servicio.replace(".", os.sep) + ".java"))
-    # El receptor arranca el servicio con la clase que p4a genera a partir de
-    # `services =`: Service + nombre capitalizado.
+    # El receptor y el vigía arrancan el servicio (Arranque.java) con la clase
+    # que p4a genera a partir de `services =`: Service + nombre capitalizado.
     nombre_servicio = app["services"].split(":")[0]
-    fuente = open(os.path.join(carpeta_java, paquete, "BootReceiver.java"), encoding="utf-8").read()
+    fuente = open(os.path.join(carpeta_java, paquete, "Arranque.java"), encoding="utf-8").read()
     assert "Service" + nombre_servicio.capitalize() + ".getDefaultIntent(" in fuente
 
 
@@ -479,7 +676,8 @@ def test_el_build_no_actualiza_el_pip_del_entorno_de_p4a():
                   if linea.strip() and not linea.startswith("#")]
 
     # Una versión exacta: con un rango, pip se actualizaría igual dentro del rango.
-    assert len(lineas) == 1 and lineas[0].startswith("pip==")
+    de_pip = [linea for linea in lineas if linea.split("=")[0].split("<")[0].split(">")[0] == "pip"]
+    assert len(de_pip) == 1 and de_pip[0].startswith("pip==")
 
     compilan = [paso for paso in workflow["jobs"]["build"]["steps"]
                 if "buildozer -v android" in paso.get("run", "")]

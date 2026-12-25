@@ -61,6 +61,7 @@ class HeartbeatPublisher:
         self._process_handler = process_handler
         self._spooler_getter = spooler_getter
         self._client = None
+        self._creds_en_uso = None
         self._thread = None
         self._stop = threading.Event()
 
@@ -88,7 +89,7 @@ class HeartbeatPublisher:
     def _mqtt_connected(self):
         ph = self._process_handler
         try:
-            return bool(ph.is_running()) if ph else False
+            return bool(ph.esta_conectado()) if ph else False
         except Exception:
             return False
 
@@ -126,13 +127,16 @@ class HeartbeatPublisher:
         self._stop.set()
         self._disconnect()
 
-    def _connect(self):
-        creds = None
-        if self._process_handler:
-            try:
-                creds = self._process_handler.get_active_rabbitmq_credentials()
-            except Exception:
-                creds = None
+    def _credenciales(self):
+        if not self._process_handler:
+            return None
+        try:
+            return self._process_handler.get_active_rabbitmq_credentials()
+        except Exception:
+            return None
+
+    def _connect(self, creds=None):
+        creds = creds or self._credenciales()
         if not creds:
             return False
         try:
@@ -146,29 +150,40 @@ class HeartbeatPublisher:
             port = int(creds.get("port") or 1883)
             self._client.connect(creds.get("host"), port, keepalive=60)
             self._client.loop_start()
+            self._creds_en_uso = creds
             return True
         except Exception as e:
             logger.debug("Heartbeat: no se pudo conectar (se reintenta): %s", e)
-            self._client = None
+            self._disconnect()
             return False
 
     def _disconnect(self):
-        if self._client:
-            try:
-                self._client.loop_stop()
-                self._client.disconnect()
-            except Exception:
-                pass
-            self._client = None
+        client, self._client = self._client, None
+        self._creds_en_uso = None
+        if client is not None:
+            mqtt_compat.frenar(client)
+
+    def _latir(self):
+        """Un latido: conecta si hace falta y publica.
+
+        El cliente no reconecta solo. Si un latido no salió, o si el broker o
+        sus credenciales cambiaron, se tira la conexión y el próximo latido
+        abre otra con lo que el process handler tenga en ese momento.
+        """
+        creds = self._credenciales()
+        if self._client is not None and creds != self._creds_en_uso:
+            self._disconnect()
+        if self._client is None and not self._connect(creds):
+            return
+        payload = json.dumps(self.current_payload(), ensure_ascii=False)
+        info = self._client.publish(self._topic(), payload, qos=0)
+        if getattr(info, "rc", 0):
+            self._disconnect()
 
     def _run(self):
         while not self._stop.is_set():
             try:
-                if self._client is None:
-                    self._connect()
-                if self._client is not None:
-                    payload = json.dumps(self.current_payload(), ensure_ascii=False)
-                    self._client.publish(self._topic(), payload, qos=0)
+                self._latir()
             except Exception as e:
                 logger.debug("Heartbeat: fallo publicando (ignorado): %s", e)
                 self._disconnect()

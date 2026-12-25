@@ -763,8 +763,12 @@ def test_get_print_spooler_conecta_el_confirmador(monkeypatch):
         sp = CH.get_print_spooler()
         confirmador = ci.get_confirmador()
         assert sp._on_success == confirmador.reportar_exito
-        assert sp._on_failure == confirmador.reportar_fallo
         assert sp._on_discard == confirmador.reportar_descartado
+        fallos = []
+        monkeypatch.setattr(confirmador, "reportar_fallo", lambda *a: fallos.append(a))
+        error = IOError("Impresora apagada")
+        sp._on_failure("j", {"jobId": "j"}, error, 2, False)
+        assert fallos == [("j", {"jobId": "j"}, error, 2, False)]
     finally:
         CH.shutdown_print_spooler()
 
@@ -782,7 +786,7 @@ def test_spooler_print_fn_no_le_saca_el_job_id_al_ticket_original(monkeypatch):
         return {"message": "Impresión exitosa", "result": []}
 
     monkeypatch.setattr(CH, "runTraductor", run_traductor_que_muta)
-    ticket = {"printerName": "impresora-sin-breaker", "jobId": "comanda-1", "printComanda": {}}
+    ticket = {"printerName": "cocina", "jobId": "comanda-1", "printComanda": {}}
 
     CH._spooler_print_fn(ticket)
 

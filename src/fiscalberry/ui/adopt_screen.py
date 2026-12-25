@@ -1,7 +1,5 @@
 import os
-import sys
 import threading
-import time
 from kivy.uix.screenmanager import Screen
 from kivy.app import App
 from kivy.clock import Clock
@@ -9,26 +7,9 @@ from kivy.properties import StringProperty, BooleanProperty
 
 from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.fiscalberry_logger import getLogger
+from fiscalberry.ui.enlaces import abrir_url
 
 logger = getLogger("GUI.AdoptScreen")
-
-# Detectar plataforma
-IS_ANDROID = 'ANDROID_STORAGE' in os.environ or 'ANDROID_ARGUMENT' in os.environ
-
-# Importaciones condicionales
-if IS_ANDROID:
-    try:
-        from jnius import autoclass
-        from android import activity
-        ANDROID_AVAILABLE = True
-        logger.debug("Módulos de Android disponibles")
-    except ImportError:
-        ANDROID_AVAILABLE = False
-        logger.warning("Módulos de Android no disponibles")
-else:
-    ANDROID_AVAILABLE = False
-    import webbrowser  # Solo para desktop
-    logger.debug("Modo Desktop - usando webbrowser")
 
 
 configberry = Configberry()
@@ -63,10 +44,12 @@ def generar_qr(texto):
     un local con la wifi todavía negociando), la pantalla de vinculación muestra
     una imagen rota y no hay forma de vincular. La librería qrcode ya viene
     empaquetada en el APK, así que no hace falta pedirlo por red.
+
+    Cargar la librería y dibujar el código tarda (más en un equipo lento): se
+    llama desde otro hilo, y si el archivo ya está no se vuelve a generar.
     """
     try:
         import hashlib
-        import qrcode
 
         # El nombre incluye un hash del link: Kivy cachea las imágenes por ruta,
         # así que un archivo de nombre fijo mostraría el QR viejo si cambia el
@@ -75,10 +58,20 @@ def generar_qr(texto):
         destino = os.path.join(
             os.path.dirname(configberry.getConfigFIle()), f"adopt_qr_{firma}.png"
         )
+        if os.path.exists(destino):
+            return destino
+
+        import qrcode
+
         qr = qrcode.QRCode(box_size=10, border=2)
         qr.add_data(texto)
         qr.make(fit=True)
-        qr.make_image(fill_color="black", back_color="white").save(destino)
+        # A un temporal y después se le pone el nombre: si el proceso muere a
+        # mitad de camino no queda un PNG cortado que se tome por bueno.
+        temporal = destino + ".tmp"
+        with open(temporal, "wb") as archivo:
+            qr.make_image(fill_color="black", back_color="white").save(archivo, "PNG")
+        os.replace(temporal, destino)
         logger.debug(f"QR generado localmente en {destino}")
         return destino
     except Exception as e:
@@ -98,25 +91,26 @@ class AdoptScreen(Screen):
     linkError = StringProperty("")
     # True mientras se registra el dispositivo en segundo plano (botón deshabilitado).
     registrando = BooleanProperty(False)
-    is_monitoring = BooleanProperty(False)
-    platform_name = StringProperty("Android" if IS_ANDROID else "Desktop")
     # True en pantallas angostas (teléfonos): el layout pasa a una sola columna.
     # La calcula main.kv a partir del ancho.
     angosta = BooleanProperty(False)
     
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._monitoring = False
-        self._adoption_thread = None
         # Si el discover del arranque ya registró el dispositivo. Mientras sea
         # False, abrir el link reintenta el registro antes de mandar al usuario
         # a una página que va a fallar.
         self._registrado = False
         self._registro_thread = None
+        self._qr_thread = None
         # Lo que corre recién cuando el servidor registró el dispositivo (la App
-        # conecta ahí SocketIO para la adopción).
+        # empieza ahí a escuchar la vinculación).
         self.al_registrar = None
-        logger.debug(f"AdoptScreen inicializada - Plataforma: {self.platform_name}")
+
+    @property
+    def registrado(self):
+        """El servidor ya conoce este equipo."""
+        return self._registrado
 
     def marcar_registrado(self, registrado=True):
         """
@@ -130,44 +124,20 @@ class AdoptScreen(Screen):
     
     def on_pre_enter(self):
         """Se llama justo antes de entrar a la pantalla - útil para Android."""
-        logger.debug("Pre-entrada a pantalla de adopción")
         # Forzar refresh de la UI
         try:
             from kivy.core.window import Window
             Window.canvas.ask_update()
-            logger.debug("Canvas actualizado en on_pre_enter")
         except Exception as e:
             logger.debug(f"No se pudo actualizar canvas: {e}")
-    
+
     def on_enter(self):
-        """
-        Se llama cuando entramos a esta pantalla.
-        Inicia el monitoreo automático de adopción.
-        """
-        logger.debug(f"Entrando a pantalla de adopción en {self.platform_name}")
-        
-        # Actualizar links por si cambiaron
+        """Prepara los links y, si hace falta, registra el equipo en el servidor."""
         self._update_links()
 
         if not self._registrado:
             self._registrar_en_segundo_plano()
-        
-        # Iniciar monitoreo de adopción
-        if not self._monitoring:
-            self._monitoring = True
-            self.is_monitoring = True
-            self._start_adoption_monitoring()
-            logger.debug("Monitoreo de adopción iniciado")
-    
-    def on_leave(self):
-        """
-        Se llama cuando salimos de esta pantalla.
-        Detiene el monitoreo.
-        """
-        logger.debug("Saliendo de pantalla de adopción")
-        self._monitoring = False
-        self.is_monitoring = False
-    
+
     def _update_links(self):
         """
         Actualiza los links de adopción con la configuración actual.
@@ -191,7 +161,10 @@ class AdoptScreen(Screen):
                 self.adoptarLink = f"{host}/adopt/{uuid_val}"
                 # Antes de que el servidor registre el dispositivo, el QR lleva
                 # a "Paxaprinter no encontrada".
-                self.qrCodeLink = generar_qr(self.adoptarLink) if self._registrado else ""
+                if self._registrado:
+                    self._preparar_qr(self.adoptarLink)
+                else:
+                    self.qrCodeLink = ""
                 self.linkError = ""
                 logger.debug(f"Links actualizados - UUID: {uuid_val[:8]}...")
             else:
@@ -206,6 +179,20 @@ class AdoptScreen(Screen):
         except Exception as e:
             logger.error(f"Error actualizando links: {e}", exc_info=True)
             self.linkError = f"Error preparando la vinculación: {e}"
+
+    def _preparar_qr(self, link):
+        """Genera el QR en otro hilo y lo muestra cuando está listo."""
+        def mostrar(ruta):
+            # Mientras se generaba pudo cambiar el link (otro uuid u otro host).
+            if self._registrado and self.adoptarLink == link:
+                self.qrCodeLink = ruta
+
+        def generar():
+            ruta = generar_qr(link)
+            Clock.schedule_once(lambda dt: mostrar(ruta), 0)
+
+        self._qr_thread = threading.Thread(target=generar, daemon=True, name="qr-de-vinculacion")
+        self._qr_thread.start()
 
     def ir_a_logs(self):
         """
@@ -229,20 +216,6 @@ class AdoptScreen(Screen):
             logger.error(f"No se pudo abrir la pantalla de registro: {e}",
                          exc_info=True)
             self.linkError = f"No se pudo abrir el registro: {e}"
-
-    def registrar_en_servidor(self):
-        """
-        Reintenta el registro (discover) y refleja el resultado en pantalla.
-
-        Sin registro previo, el servidor no tiene una Paxaprinter con este uuid
-        y la vinculación termina en ":: Paxaprinter no encontrada" — un error
-        del servidor que no le dice nada al usuario sobre qué falló ni qué
-        hacer. Con esto el estado queda a la vista y se puede reintentar sin
-        reinstalar.
-        """
-        ok, mensaje = self._intentar_registro()
-        self.linkError = mensaje
-        return ok
 
     def _intentar_registro(self):
         """
@@ -385,167 +358,23 @@ class AdoptScreen(Screen):
         Si no se puede, lo dice en pantalla con el link y la alternativa del
         QR, en vez de dejarlo solo en el log.
         """
-        try:
-            if IS_ANDROID and ANDROID_AVAILABLE:
-                abierto = self._open_url_android(url)
-            else:
-                import webbrowser
-                abierto = webbrowser.open(url)
-        except Exception as e:
-            logger.error(f"Error al abrir navegador: {e}", exc_info=True)
-            abierto = False
-
-        if abierto:
-            logger.debug(f"Link de vinculación abierto en {self.platform_name}")
-        else:
-            logger.error("No se pudo abrir el navegador con %s", url)
+        abierto = abrir_url(url)
+        if not abierto:
             self.linkError = ("No se pudo abrir el navegador. Escaneá el QR "
                               f"o entrá a:\n{url}")
         return abierto
-    
-    def _open_url_android(self, url):
-        """
-        Abre una URL usando Intent de Android.
-        
-        Args:
-            url: URL a abrir
-            
-        Returns:
-            bool: True si se abrió exitosamente, False en caso contrario
-        """
-        try:
-            Intent = autoclass('android.content.Intent')
-            Uri = autoclass('android.net.Uri')
-            
-            intent = Intent()
-            intent.setAction(Intent.ACTION_VIEW)
-            intent.setData(Uri.parse(url))
-            
-            # Obtener la actividad actual usando PythonActivity
-            PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            currentActivity = PythonActivity.mActivity
-            currentActivity.startActivity(intent)
-            
-            logger.debug("Intent de Android lanzado")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error abriendo URL con Intent: {e}", exc_info=True)
-            return False
-    
-    def _start_adoption_monitoring(self):
-        """
-        Inicia el monitoreo de adopción en un thread separado.
-        Verifica cada 2 segundos si el comercio fue adoptado.
-        
-        IMPORTANTE: Este thread NO debe hacer operaciones de UI.
-        Todas las operaciones de UI se hacen mediante Clock.schedule_once.
-        """
-        def monitor():
-            logger.debug("Thread de monitoreo de adopción iniciado")
-            check_count = 0
-            check_interval = 3 if IS_ANDROID else 2  # Android: 3s, Desktop: 2s
-            
-            while self._monitoring:
-                time.sleep(check_interval)
-                check_count += 1
-                
-                try:
-                    if configberry.is_comercio_adoptado():
-                        logger.info("¡Comercio adoptado detectado! Redirigiendo a main...")
-                        self._monitoring = False
-                        self.is_monitoring = False
-                        
-                        # CRÍTICO: Cambiar a pantalla main en el thread principal de Kivy
-                        Clock.schedule_once(self._go_to_main, 0)
-                        break
-                    
-                    # Log cada 30 segundos para debugging
-                    if check_count % 15 == 0:
-                        logger.debug(f"Monitoreo activo - Verificación #{check_count}")
-                        
-                except Exception as e:
-                    logger.error(f"Error en monitoreo de adopción: {e}")
-                    time.sleep(5)  # Esperar más tiempo si hay error
-            
-            logger.debug("Thread de monitoreo de adopción finalizado")
-        
-        # Iniciar thread daemon (se cierra automáticamente con la app)
-        self._adoption_thread = threading.Thread(target=monitor, daemon=True)
-        self._adoption_thread.start()
-    
-    def _go_to_main(self, dt):
-        """
-        Cambia a la pantalla main después de adopción exitosa.
-        
-        ⚠️ IMPORTANTE: Este método DEBE ejecutarse en el thread principal de Kivy.
-        Por eso se llama mediante Clock.schedule_once().
-        
-        Args:
-            dt: Delta time (requerido por Clock.schedule_once)
-        """
-        try:
-            app = App.get_running_app()
 
-            # La App decide a dónde seguir (pantalla principal, o el asistente
-            # de impresoras en una instalación nueva, #173) y arranca los
-            # servicios. Es el mismo camino que cuando lo detecta el cambio de
-            # configuración, y solo actúa una vez.
-            if hasattr(app, "after_adoption"):
-                app.after_adoption()
-                return
-
-            app.updatePropertiesWithConfig()
-            
-            if self.manager:
-                self.manager.current = 'main'
-            else:
-                logger.error("ScreenManager no disponible")
-                return
-            
-            app.on_start_service()
-            
-            if IS_ANDROID and hasattr(app, '_start_android_service'):
-                try:
-                    app._start_android_service()
-                except Exception as e:
-                    logger.error(f"Error servicio Android: {e}")
-            
-            logger.info("Pantalla main OK")
-            
-        except Exception as e:
-            logger.error(f"Error al ir a main: {e}", exc_info=True)
-    
     def manual_check_adoption(self):
-        """
-        Verifica manualmente si el comercio fue adoptado.
-        Útil para un botón de "Verificar Adopción" en la UI.
-        """
+        """Botón "Ya completé la vinculación": mira si el equipo quedó vinculado."""
         try:
-            logger.debug("Comprobando estado de adopción...")
-            
-            # Verificar si existe la sección Paxaprinter
-            has_section = configberry.config.has_section("Paxaprinter")
-            logger.debug(f"[Verificación manual] Sección Paxaprinter existe: {has_section}")
-            
-            if has_section:
-                # Verificar tenant
-                tenant = configberry.get("Paxaprinter", "tenant", fallback="")
-                logger.debug(f"[Verificación manual] Tenant configurado: '{tenant}' (longitud: {len(tenant)})")
+            if configberry.is_comercio_adoptado():
+                logger.info("Verificación manual: el equipo está vinculado.")
+                app = App.get_running_app()
+                if app is not None:
+                    app.after_adoption()
             else:
-                logger.debug("[Verificación manual] No hay sección Paxaprinter en la configuración")
-            
-            # Verificar estado final
-            is_adopted = configberry.is_comercio_adoptado()
-            logger.debug(f"is_comercio_adoptado(): {is_adopted}")
-            
-            if is_adopted:
-                logger.info("[Verificación manual] ✅ Comercio adoptado - Redirigiendo a main...")
-                Clock.schedule_once(self._go_to_main, 0)
-            else:
-                logger.info("[Verificación manual] ⏳ Comercio aún no adoptado")
-                # Aquí podrías mostrar un mensaje al usuario
+                logger.info("Verificación manual: el equipo todavía no está vinculado.")
+                self.linkError = ("Todavía no figura la vinculación. Terminá el paso en "
+                                  "la página y esperá unos segundos.")
         except Exception as e:
             logger.error(f"Error en verificación manual: {e}", exc_info=True)
-
-

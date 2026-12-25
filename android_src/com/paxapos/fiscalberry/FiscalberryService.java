@@ -1,8 +1,14 @@
 package com.paxapos.fiscalberry;
 
+import android.app.ActivityManager;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.util.Log;
+
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
 
 import org.kivy.android.PythonService;
 
@@ -23,64 +29,158 @@ import org.kivy.android.PythonService;
  * También se ocupa del otro arranque sin pantalla: el servicio es "sticky", y
  * si su proceso muere Android lo vuelve a levantar por su cuenta
  * (onStartCommand con intent null).
+ *
+ * Y de la notificación con la que pasa a primer plano: es la de Fiscalberry
+ * desde el primer momento (ver Avisos), no la de relleno de python-for-android.
+ * El servicio Python después solo le cambia el texto.
  */
 public class FiscalberryService extends PythonService {
 
     private static final String TAG = "FiscalberryService";
 
-    /** El mismo texto que en BootReceiver y en android/app/service.py. */
-    private static final String INICIADO_POR_EL_SISTEMA = "arranque-del-sistema";
+    /** Más que lo que tarda en arrancar un equipo lento que recién se actualizó. */
+    private static final long ARRANQUE_MAXIMO_MS = 3 * 60 * 1000L;
+
+    /** En un campo: Android suelta el candado si el objeto se pierde. */
+    private PowerManager.WakeLock candadoDeArranque;
 
     /** Android no dejó pasar el servicio a primer plano: no hay que arrancar Python. */
     private volatile boolean sinPrimerPlano = false;
 
+    private boolean iniciado = false;
+
+    /**
+     * python-for-android lanza el hilo de Python y después pide el primer
+     * plano. El hilo espera acá a que eso se resuelva: si Android dice que no,
+     * Python no tiene que llegar a arrancar.
+     */
+    private final CountDownLatch primerPlanoResuelto = new CountDownLatch(1);
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        try {
+            return iniciar(intent, flags, startId);
+        } finally {
+            // Pase lo que pase: el hilo de Python no se puede quedar esperando.
+            primerPlanoResuelto.countDown();
+        }
+    }
+
+    private int iniciar(Intent intent, int flags, int startId) {
+        // En un equipo vinculado la CPU la retiene Python (retener_cpu en
+        // service.py), pero recién cuando terminó de arrancar: con la pantalla
+        // apagada el equipo se dormía a mitad de camino.
+        candadoDeArranque = Despertador.retenerCpu(
+                this, "Fiscalberry:Arranque", ARRANQUE_MAXIMO_MS);
+        Despertador.cuidar(this);
+        Vigia.programarSiHaceFalta(this);
+        ArranqueDelEquipo.atendido(this);
         if (intent == null) {
             // Reinicio de Android. python-for-android armaría el mismo pedido
             // que hace la app al abrirse; acá se avisa que lo inició el
             // sistema, igual que al prender el equipo: en un equipo sin
             // vincular el servicio termina en vez de quedarse esperando.
             Intent delSistema = getThisDefaultIntent(
-                    getApplicationContext(), INICIADO_POR_EL_SISTEMA);
+                    getApplicationContext(), Arranque.INICIADO_POR_EL_SISTEMA);
             if (delSistema != null) {
                 intent = delSistema;
             }
         }
-        return super.onStartCommand(intent, flags, startId);
+        boolean yaCorria = iniciado;
+        iniciado = true;
+        int respuesta = super.onStartCommand(intent, flags, startId);
+        if (yaCorria && androidIgnoroElPrimerPlano()) {
+            // python-for-android no vuelve a pedir el primer plano. Hay que
+            // hacerlo: Android cierra con error al servicio que no contesta un
+            // pedido de inicio, y puede que ahora sí lo deje.
+            doStartForeground(null);
+        }
+        return respuesta;
     }
 
     @Override
     protected void doStartForeground(Bundle extras) {
         try {
-            super.doStartForeground(extras);
+            startForeground(Avisos.ID_DEL_SERVICIO, Avisos.delServicio(this));
         } catch (RuntimeException e) {
             // Desde Android 12 una app en segundo plano no puede pasar un
-            // servicio a primer plano (ForegroundServiceStartNotAllowedException)
-            // salvo excepciones como "sin restricciones de batería". Pasa cuando
-            // Android reinicia el servicio y el usuario no dio ese permiso. Sin
-            // atajarla, la app se cierra con error, Android reintenta y se
-            // vuelve a cerrar. Un servicio de impresión que no está en primer
-            // plano no dura: mejor detenerlo ahora, sin error, y que vuelva
-            // cuando alguien abra la app.
+            // servicio a primer plano (ForegroundServiceStartNotAllowedException).
+            // Cuando lo reinicia Android tras morir el proceso sí lo deja, pero
+            // no es algo que prometa en todos los equipos. Sin atajarla, la app
+            // se cierra con error, Android reintenta y se vuelve a cerrar. Un
+            // servicio de impresión que no está en primer plano no dura: mejor
+            // detenerlo ahora, sin error. Pero no en silencio: queda anotado y
+            // se avisa.
             sinPrimerPlano = true;
             Log.e(TAG, "Android no dejó pasar el servicio de impresión a primer plano: "
-                    + "queda detenido hasta que se abra la app", e);
+                    + "queda detenido hasta que se toque «Reanudar» o se abra la app", e);
+            Arranque.rechazado(this, "servicio", e);
             stopSelf();
+            return;
         }
+        if (androidIgnoroElPrimerPlano()) {
+            // Android no siempre contesta que no con un error: con la batería
+            // de la app en "Restringida" (Android 9+) ignora el pedido y el
+            // servicio queda como uno común, que cierra apenas la app deja de
+            // estar a la vista. No se lo detiene: mientras la app se vea,
+            // imprime. Pero tampoco se lo da por bueno: queda anotado, y el
+            // aviso de que no se está imprimiendo, si estaba, sigue.
+            Log.e(TAG, "Android ignoró el paso a primer plano del servicio de impresión: "
+                    + "lo va a cerrar cuando la app deje de estar a la vista");
+            Arranque.anotarRechazo(this, "servicio", new IllegalStateException(
+                    "Android ignoró el paso a primer plano (pasa con la batería de la "
+                    + "app en \"Restringida\")"));
+            return;
+        }
+        try {
+            Avisos.quitarNoEstaImprimiendo(this);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "No se pudo quitar el aviso de que no se estaba imprimiendo", e);
+        }
+    }
+
+    /**
+     * Si Android dice que este servicio no quedó en primer plano. Se le
+     * pregunta a Android en vez de deducirlo: es la única respuesta que vale
+     * en todas las versiones. Si no contesta, no se da nada por ignorado.
+     */
+    private boolean androidIgnoroElPrimerPlano() {
+        try {
+            ActivityManager actividad =
+                    (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            // Desde Android 8 solo informa los servicios de la propia app, que
+            // son los que hacen falta.
+            List<ActivityManager.RunningServiceInfo> servicios =
+                    actividad.getRunningServices(Integer.MAX_VALUE);
+            if (servicios == null) {
+                return false;
+            }
+            String este = getClass().getName();
+            for (ActivityManager.RunningServiceInfo servicio : servicios) {
+                if (servicio.service != null && este.equals(servicio.service.getClassName())) {
+                    return !servicio.foreground;
+                }
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "No se pudo ver si el servicio quedó en primer plano", e);
+        }
+        return false;
     }
 
     @Override
     public void run() {
-        if (sinPrimerPlano) {
-            return;
-        }
         try {
             Desempaquetado.desempaquetar(this);
         } catch (Throwable e) {
             // Si no se pudo, se sigue igual: con el código que haya en disco el
             // servicio arranca como lo hacía antes de existir esta clase.
             Log.e(TAG, "No se pudo desempaquetar el código antes de iniciar", e);
+        }
+        try {
+            primerPlanoResuelto.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
         }
         if (sinPrimerPlano) {
             return;

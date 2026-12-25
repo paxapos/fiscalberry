@@ -1,134 +1,54 @@
-# Lógica de Prioridad RabbitMQ: Config.ini vs SocketIO
+# A qué broker se conecta el equipo: servidor, entorno y config.ini
 
-## Resumen de la Implementación
+El broker MQTT (host, puerto, usuario, contraseña, TLS) lo decide **el
+servidor**, que lo manda en el evento `start_rabbit` de Socket.IO. La regla
+está en un solo lugar, `common/rabbitmq/config_del_servidor.py`:
 
-Hemos implementado una lógica de prioridad robusta en el archivo `process_handler.py` que garantiza que **cada parámetro** de configuración de RabbitMQ sigue la misma regla de prioridad:
+- `broker_efectivo(data)` arma, en memoria, la configuración con la que se
+  conecta. Dos resultados iguales son la misma conexión: es lo que compara
+  `RabbitMQProcessHandler.configurar(data)` para no reiniciar un MQTT que anda.
+- `persistir(data)` es lo único que escribe en `config.ini`: la cola y los
+  datos del tenant (`alias`, `tenant`, `site_name`). Nunca host, puerto,
+  usuario ni contraseña.
 
-### 🎯 Regla de Prioridad (por parámetro individual)
+## De dónde sale cada dato
 
-Para cada campo (`host`, `port`, `user`, `password`, `vhost`, `queue`):
+| Dato | Orden de prioridad |
+| --- | --- |
+| `host` | `FISCALBERRY_MQTT_HOST` (entorno) → `RabbitMq.host` de `start_rabbit` → `[RabbitMq] host` de `config.ini`, solo si el servidor no mandó ninguno |
+| `port` | `FISCALBERRY_MQTT_PORT` (entorno) → `RabbitMq.mqtt_port` de `start_rabbit` → `8883` con TLS, `1883` sin TLS |
+| `user`, `password` | `start_rabbit` (si falta, `guest`). Solo en memoria |
+| `use_tls` | lo prende `[RabbitMq] use_tls` de `config.ini` **o** el servidor; el servidor no puede apagarlo |
+| CA | `ca_cert` de `start_rabbit` (texto PEM) y `[RabbitMq] ca_cert` de `config.ini` (una ruta) |
+| `vhost` | `start_rabbit` → `config.ini` → `/` (MQTT no lo usa) |
+| `queue` | `start_rabbit` → `config.ini` |
+| topic | siempre el `uuid` del equipo (`[SERVIDOR] uuid`) |
 
-1. **Primera prioridad**: Valor en `config.ini` (si existe y no está vacío)
-2. **Segunda prioridad**: Valor del mensaje SocketIO
-3. **Tercera prioridad**: Valor por defecto
+`RabbitMq.port` de `start_rabbit` es el puerto AMQP del backend y no sirve para
+MQTT: por eso el puerto viaja en `mqtt_port`.
 
-### 📄 Código Implementado
+## Por qué config.ini ya no gana
 
-```python
-def get_config_or_message_value(config_key, message_key, default_value=""):
-    """
-    Obtiene valor del config.ini si existe y no está vacío, sino del mensaje SocketIO.
-    Prioridad: config.ini -> mensaje SocketIO -> valor por defecto
-    """
-    config_value = self.config.get("RabbitMq", config_key, fallback="")
-    if config_value and str(config_value).strip():
-        logger.info(f"{config_key}: usando config.ini -> {config_value}")
-        return config_value
-    else:
-        message_value = rabbit_cfg.get(message_key, default_value)
-        logger.info(f"{config_key}: config.ini vacío, usando SocketIO -> {message_value}")
-        return message_value
+Antes cada valor de `[RabbitMq]` en `config.ini` pisaba al del servidor. Un
+puerto viejo que alguien había dejado en el archivo tuvo a un local semanas sin
+imprimir, y nadie sabía que estaba ahí. Hoy:
 
-# Aplicar la lógica a todos los parámetros
-host = get_config_or_message_value("host", "host")
-port_str = get_config_or_message_value("port", "port", "5672")
-user = get_config_or_message_value("user", "user", "guest")
-pwd = get_config_or_message_value("password", "password", "guest")
-vhost = get_config_or_message_value("vhost", "vhost", "/")
-queue = get_config_or_message_value("queue", "queue", "")
-```
+- Un `host` en `config.ini` distinto del que manda el servidor se ignora, con
+  un aviso en el log.
+- Un `port` en `config.ini` no se usa para conectar; si difiere del que se
+  usa, queda un aviso en el log.
+- Las credenciales no se leen del archivo ni se escriben en él.
 
-### ✅ Ventajas de la Nueva Lógica
+## Forzar otro broker en un equipo
 
-1. **Control Local Total**: Los administradores pueden forzar cualquier valor específico en `config.ini`
-2. **Fallback Inteligente**: Campos vacíos se completan automáticamente desde SocketIO
-3. **Logs Transparentes**: Cada valor muestra claramente su origen
-4. **Configuración Granular**: Cada parámetro puede tener diferente origen sin afectar a los demás
-5. **Backwards Compatible**: Funciona con configuraciones existentes
-
-### 🧪 Casos de Prueba Verificados
-
-#### Caso 1: Config.ini completo
-
-```ini
-[RabbitMq]
-host = localhost
-port = 5672
-user = admin
-password = mi_password
-vhost = /prod
-queue = my_queue
-```
-
-**Resultado**: Se usan TODOS los valores del `config.ini`, ignorando SocketIO.
-
-#### Caso 2: Config.ini parcial
-
-```ini
-[RabbitMq]
-host = localhost
-port =
-user = admin
-password =
-vhost = /prod
-queue =
-```
-
-**Resultado**:
-
-- `host`, `user`, `vhost` → del `config.ini`
-- `port`, `password`, `queue` → del mensaje SocketIO
-
-#### Caso 3: Config.ini vacío
-
-```ini
-[RabbitMq]
-host =
-port =
-user =
-password =
-vhost =
-queue =
-```
-
-**Resultado**: Se usan TODOS los valores del mensaje SocketIO.
-
-### 🔧 Herramientas de Diagnóstico
-
-Se han creado scripts de prueba para verificar la lógica:
-
-1. **`test_config_priority.py`**: Pruebas unitarias automatizadas
-2. **`demo_priority_logic.py`**: Demostración interactiva con el `config.ini` real
-3. **`rabbitmq_check.py`**: Diagnóstico completo de conectividad RabbitMQ
-
-### 💡 Uso Práctico
-
-**Para forzar un valor específico:**
+Para una prueba o una emergencia, con variables de entorno (deliberadas y que
+no quedan olvidadas en un archivo):
 
 ```bash
-# Editar config.ini
-vim ~/.config/Fiscalberry/config.ini
-
-# Establecer el valor deseado
-[RabbitMq]
-host = mi-servidor-rabbitmq.com
+FISCALBERRY_MQTT_HOST=10.0.0.5 FISCALBERRY_MQTT_PORT=1883 fiscalberry_cli
 ```
 
-**Para permitir configuración remota:**
+Cada override deja un aviso en el log con lo que había mandado el servidor.
 
-```bash
-# Dejar campo vacío en config.ini
-[RabbitMq]
-host =
-# Este valor vendrá del mensaje SocketIO
-```
-
-### 🚀 Mejoras Incluidas
-
-1. **Manejo de Errores Mejorado**: DNS, autenticación, red
-2. **Backoff Exponencial**: Reintentos inteligentes
-3. **Logging Detallado**: Origen claro de cada configuración
-4. **Validación de Tipos**: Puerto convertido a entero con fallback
-5. **Diagnósticos Automáticos**: Scripts para troubleshooting
-
-Esta implementación proporciona un control granular y transparente sobre la configuración de RabbitMQ, facilitando tanto la administración manual como la configuración automática remota.
+Cómo se mantiene y se reintenta esa conexión está en
+`docs/rabbitmq_error_handling.md` y `docs/conexion-y-estado-del-servicio.md`.

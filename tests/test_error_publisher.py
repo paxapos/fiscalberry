@@ -96,6 +96,8 @@ def test_client_id_incluye_tenant_y_uuid(monkeypatch):
     creados = []
 
     class FakeClient:
+        on_socket_open = None
+
         def username_pw_set(self, *a, **k):
             pass
 
@@ -105,7 +107,7 @@ def test_client_id_incluye_tenant_y_uuid(monkeypatch):
         def loop_start(self):
             pass
 
-    def fake_make_client(client_id, clean_session=True, protocol=None):
+    def fake_make_client(client_id, clean_session=True, protocol=None, **opciones):
         creados.append(client_id)
         return FakeClient()
 
@@ -123,11 +125,9 @@ def test_client_id_incluye_tenant_y_uuid(monkeypatch):
 # ---------------------------------------------------------------------------
 # core#473: un cliente MQTT por proceso, nunca dos vivos con el mismo client id
 # ---------------------------------------------------------------------------
-# Si connect() crea un cliente nuevo sin frenar el anterior, el viejo sigue con
-# su loop de red y paho lo reconecta solo con el MISMO client id: el broker
-# patea a uno, el otro se reconecta, y así para siempre (tormenta de
-# "duplicate id" desde una sola IP). Cada patada además pone _connected=False,
-# el próximo error crea otro cliente más y la tormenta crece sin techo.
+# Dos clientes vivos con el mismo client id se patean en el broker para
+# siempre. El publicador tiene uno solo, que no reconecta por su cuenta: si se
+# cayó, el próximo error frena ese y abre otro con la configuración vigente.
 
 BROKER = {"host": "broker.test", "port": 1883, "user": "u", "password": "p"}
 
@@ -135,24 +135,29 @@ BROKER = {"host": "broker.test", "port": 1883, "user": "u", "password": "p"}
 class LoopClient:
     """Cliente paho falso que registra si su loop de red está corriendo."""
 
-    def __init__(self, client_id, conecta=True):
+    def __init__(self, client_id, opciones, conecta=True):
         self.client_id = client_id
+        self.opciones = opciones
         self.conecta = conecta
         self.loop_corriendo = False
         self.desconectado = False
+        self.credenciales = None
+        self.conexiones = []
+        self.publicados = []
         self.on_connect = self.on_disconnect = self.on_publish = None
+        self.on_socket_open = None
+        # Si no es None, el connect queda trabado hasta que se active.
+        self.soltar = None
 
-    def username_pw_set(self, *a, **k):
-        pass
+    def username_pw_set(self, user, password):
+        self.credenciales = (user, password)
 
-    def reconnect_delay_set(self, *a, **k):
-        pass
-
-    def connect(self, *a, **k):
-        pass
-
-    def connect_async(self, *a, **k):
-        pass
+    def connect(self, host, port, keepalive=60):
+        if self.soltar is not None:
+            self.soltar.wait(10)
+        if self.on_socket_open:
+            self.on_socket_open(self, None, object())
+        self.conexiones.append((host, port))
 
     def loop_start(self):
         self.loop_corriendo = True
@@ -165,7 +170,9 @@ class LoopClient:
     def disconnect(self):
         self.desconectado = True
 
-    def publish(self, *a, **k):
+    def publish(self, topic, payload, qos=0):
+        self.publicados.append(topic)
+
         class R:
             mid = 1
         return R()
@@ -174,8 +181,8 @@ class LoopClient:
 def _publisher(monkeypatch, conecta=True):
     creados = []
 
-    def fake_make_client(client_id, clean_session=True, protocol=None):
-        c = LoopClient(client_id, conecta=conecta)
+    def fake_make_client(client_id, clean_session=True, protocol=None, **opciones):
+        c = LoopClient(client_id, opciones, conecta=conecta)
         creados.append(c)
         return c
 
@@ -192,34 +199,92 @@ def _vivos(creados):
     return [c for c in creados if c.loop_corriendo]
 
 
+def test_el_cliente_de_errores_no_reconecta_por_su_cuenta(monkeypatch):
+    """
+    Con el reintento de paho, un cliente al que el broker le rechazó las
+    credenciales seguía insistiendo con las mismas, cada vez más espaciado,
+    sin que nadie pudiera frenarlo ni darle las nuevas.
+    """
+    pub, creados = _publisher(monkeypatch)
+
+    assert pub.connect() is True
+
+    assert not creados[0].opciones.get("reconnect_on_failure")
+    assert not hasattr(creados[0], "reconnect_delay_set")
+
+
+def test_conectado_y_sin_cambios_no_se_crea_otro_cliente(monkeypatch):
+    pub, creados = _publisher(monkeypatch)
+    pub.connect()
+
+    for _ in range(3):
+        pub.publish_error("PRINTER_ERROR", "impresora offline")
+
+    assert len(creados) == 1
+    assert len(creados[0].publicados) == 3
+
+
+def test_tras_una_desconexion_el_proximo_error_abre_otro_con_las_credenciales_vigentes(
+        monkeypatch):
+    pub, creados = _publisher(monkeypatch)
+    assert pub.connect() is True
+
+    # El broker corta (credenciales revocadas, corte de red, duplicate id).
+    pub._on_disconnect(creados[0], None, 7)
+    assert pub._connected is False
+    # Mientras tanto el servidor mandó credenciales nuevas.
+    pub._get_mqtt_config = lambda: dict(BROKER, password="la-nueva")
+
+    pub.publish_error("PRINTER_ERROR", "impresora offline")
+
+    assert len(creados) == 2
+    assert creados[0].loop_corriendo is False and creados[0].desconectado is True
+    assert creados[1].credenciales == ("u", "la-nueva")
+    assert _vivos(creados) == [creados[1]]
+    assert len(creados[1].publicados) == 1
+
+
+def test_si_cambian_las_credenciales_el_proximo_error_ya_sale_con_las_nuevas(monkeypatch):
+    """Aunque la conexión vieja siga abierta: el broker la va a cortar en cualquier momento."""
+    pub, creados = _publisher(monkeypatch)
+    pub.connect()
+    pub._get_mqtt_config = lambda: dict(BROKER, password="la-nueva")
+
+    pub.publish_error("PRINTER_ERROR", "impresora offline")
+
+    assert len(creados) == 2
+    assert creados[0].desconectado and creados[0].publicados == []
+    assert creados[1].credenciales == ("u", "la-nueva")
+    assert len(creados[1].publicados) == 1
+
+
 def test_tras_una_desconexion_no_queda_un_segundo_cliente_vivo(monkeypatch):
     pub, creados = _publisher(monkeypatch)
     assert pub.connect() is True
 
-    # El broker patea al cliente (corte de red, duplicate id, etc.).
     pub._on_disconnect(creados[0], None, 7)
-    assert pub._connected is False
-
-    # Llega otro error mientras paho se está reconectando solo.
     pub.publish_error("PRINTER_ERROR", "impresora offline")
 
     assert len(_vivos(creados)) == 1
 
 
-def test_timeout_de_conexion_no_deja_un_cliente_huerfano(monkeypatch):
-    monkeypatch.setattr(ep.ErrorPublisher, "CONNECT_TIMEOUT", 0.1, raising=False)
+def test_un_cliente_que_no_llego_a_conectar_se_cierra(monkeypatch):
+    """No reconecta solo: dejarlo abierto no sirve y el próximo error abre otro."""
+    monkeypatch.setattr(ep.ErrorPublisher, "CONNECT_TIMEOUT", 0.1)
     pub, creados = _publisher(monkeypatch, conecta=False)
 
     assert pub.connect() is False  # el broker no contestó a tiempo
+    assert _vivos(creados) == []
+
     pub.connect()  # el próximo error vuelve a intentar
 
-    assert len(_vivos(creados)) == 1
+    assert len(creados) == 2
+    assert _vivos(creados) == []
 
 
 def test_si_cambia_el_broker_frena_el_cliente_viejo_antes_de_crear_otro(monkeypatch):
     pub, creados = _publisher(monkeypatch)
     pub.connect()
-    pub._on_disconnect(creados[0], None, 7)
 
     # Llegaron credenciales nuevas (rediscover / cambio de broker).
     pub._get_mqtt_config = lambda: dict(BROKER, password="otra")
@@ -241,3 +306,72 @@ def test_eventos_de_un_cliente_viejo_no_pisan_el_estado_del_actual(monkeypatch):
     # Un callback tardío del cliente anterior no debe marcar desconectado al nuevo.
     pub._on_disconnect(creados[0], None, 7)
     assert pub._connected is True
+
+
+def test_cerrar_el_cliente_no_espera_para_siempre_a_su_hilo_de_red(monkeypatch):
+    """`loop_stop()` de paho no tiene plazo: se cierra con el cierre acotado."""
+    pub, creados = _publisher(monkeypatch)
+    pub.connect()
+    frenados = []
+    monkeypatch.setattr(ep.mqtt_compat, "frenar", lambda client: frenados.append(client) or True)
+
+    pub.disconnect()
+
+    assert frenados == [creados[0]]
+    assert pub.client is None and pub._connected is False
+
+
+def test_un_dns_colgado_no_traba_al_publicador_ni_junta_intentos(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(ep.ErrorPublisher, "PLAZO_PARA_ABRIR", 0.2)
+    pub, creados = _publisher(monkeypatch)
+    soltar = threading.Event()
+    original = ep.mqtt_compat.make_client
+
+    def cliente_trabado(**opciones):
+        c = original(**opciones)
+        c.soltar = soltar
+        return c
+
+    monkeypatch.setattr(ep.mqtt_compat, "make_client", cliente_trabado)
+    try:
+        t0 = time.time()
+        assert pub.connect() is False
+        assert time.time() - t0 < 1.5
+
+        # Mientras ese intento siga trabado no se abre otro.
+        assert pub.connect() is False
+        assert len(creados) == 1
+    finally:
+        soltar.set()
+
+    assert _wait_until(lambda: creados[0].desconectado), "el intento abandonado se cierra solo"
+    assert creados[0].conexiones == [], "y no se presenta al broker"
+    assert _wait_until(lambda: pub.connect() is True)
+    assert len(creados) == 2
+
+
+def test_con_credenciales_rechazadas_no_insiste_solo_contra_el_broker(monkeypatch):
+    """De punta a punta con paho: un CONNECT por error publicado, no uno por segundo."""
+    from test_mqtt_contra_broker_local import BrokerFalso
+
+    broker = BrokerFalso()
+    broker.connack_rc = 5
+    try:
+        pub = ep.ErrorPublisher()
+        pub.tenant = "comercio_demo"
+        pub.uuid = "uuid-rechazado"
+        pub.error_topic = "fiscalberry/errors/comercio_demo/uuid-rechazado"
+        pub._get_mqtt_config = lambda: {
+            "host": "127.0.0.1", "port": broker.port, "user": "u", "password": "revocada"}
+        monkeypatch.setattr(ep.ErrorPublisher, "CONNECT_TIMEOUT", 0.3)
+
+        assert pub.connect() is False
+        # El reintento de paho arrancaba al segundo.
+        time.sleep(1.3)
+
+        assert len(broker.conexiones) == 1
+    finally:
+        pub.disconnect()
+        broker.cerrar()
