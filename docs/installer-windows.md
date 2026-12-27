@@ -47,7 +47,7 @@ Lo que no puede borrar (una copia en `Archivos de programa` o abierta como
 administrador) lo avisa al terminar y queda en el log. No encuentra una copia con el
 ejecutable renombrado a algo que no empiece con `fiscalberry`.
 
-Solo Windows: en Linux y Android la actualización ya reemplaza a la anterior.
+En Linux, Raspberry y Android no hay instalador: esto vale solo para Windows.
 
 ## Una sola instancia y la bandeja
 
