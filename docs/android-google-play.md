@@ -319,7 +319,7 @@ pasarela, el broker y la impresora), no de lo que la app dice de sí misma:
   no se lo permite a root, así que la prueba lo corre como `shell`; si ahí
   tampoco se puede, esa parte solo se informa;
 - detenido como lo deja el botón «Detener servicio», termina y no lo vuelven a
-  iniciar ni el vigía ni abrir la app; al iniciarlo de nuevo imprime lo que llegó
+  iniciar ni el vigía ni forzar la detención y abrir la app; al iniciarlo de nuevo imprime lo que llegó
   mientras tanto;
 - MQTT por TLS con una CA propia: no se presenta a un broker cuyo certificado no
   firmó la CA que mandó el servidor, y con la CA correcta se conecta e imprime.

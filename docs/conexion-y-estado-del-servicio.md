@@ -387,7 +387,9 @@ plano. El botón "Detener servicio" pide confirmación y deja el archivo
   o volver a ella, ni el vigía, ni una actualización de la app.
 - **Lo borran** el botón "Iniciar servicio", vincular el equipo y prender el
   equipo. Esto último es a propósito: si no, quien lo detuvo una noche se
-  encontraría a la mañana con una cocina que no recibe comandas.
+  encontraría a la mañana con una cocina que no recibe comandas. Desde Android
+  15 el aviso de que el equipo prendió también llega al abrir la app después de
+  forzar su detención: eso no lo borra (`ArranqueDelEquipo.yaAtendido()`).
 
 ### La pantalla de logs
 

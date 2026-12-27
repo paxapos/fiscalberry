@@ -38,7 +38,8 @@ public class BootReceiver extends BroadcastReceiver {
         }
         Vigia.programarSiHaceFalta(context);
         File carpeta = EstadoEnDisco.carpeta(context);
-        if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action)
+                && !ArranqueDelEquipo.yaAtendido(context)) {
             EstadoEnDisco.levantarParada(carpeta);
         } else if (EstadoEnDisco.detenidoPorElUsuario(carpeta)) {
             return;

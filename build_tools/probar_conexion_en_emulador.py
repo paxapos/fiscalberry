@@ -691,8 +691,13 @@ class EquipoAndroid:
     # -- preparación ----------------------------------------------------------
 
     def detener_la_app(self):
-        self.adb.shell(f"am force-stop {PKG}")
-        if esperar(lambda: not {PROCESO_UI, PROCESO_SERVICIO} & set(self.procesos()), 30, 1) is None:
+        """Insiste: si justo estaba por correr el vigía, Android vuelve a
+        levantar el proceso de la app apenas lo mata."""
+        def detenida():
+            self.adb.shell(f"am force-stop {PKG}")
+            return not {PROCESO_UI, PROCESO_SERVICIO} & set(self.procesos())
+
+        if esperar(detenida, 30, 1) is None:
             raise Falla("la app no terminó después de `am force-stop`")
 
     def leer_config(self):
@@ -1116,8 +1121,10 @@ class EtapaAndroid(Etapa):
     def lo_detienen(self):
         """
         Detenido desde la app: termina solo y no lo vuelven a iniciar ni el
-        vigía ni abrir la app, hasta que lo pidan. El botón lo dibuja Kivy y
-        `uiautomator` no lo ve: se deja el mismo archivo que deja él.
+        vigía ni forzar la detención de la app y abrirla (desde Android 15 ahí
+        le llega el aviso de que el equipo prendió), hasta que lo pidan. El
+        botón lo dibuja Kivy y `uiautomator` no lo ve: se deja el mismo archivo
+        que deja él.
         """
         adb, banco, informe, equipo = self._adb, self.banco, self.informe, self.equipo
         parada = f"{equipo.carpeta}/detenido_por_el_usuario"
@@ -1130,6 +1137,7 @@ class EtapaAndroid(Etapa):
             informe.medir("termina el servicio al detenerlo", time.monotonic() - inicio)
             banco.publicar("detenido-1")
             self._correr_el_vigia()
+            equipo.detener_la_app()
             equipo.abrir_la_app()
             volvio = esperar(lambda: equipo.pid_del_servicio() is not None,
                              self.plazos.detenido, 1)

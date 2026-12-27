@@ -491,14 +491,26 @@ def test_una_actualizacion_no_inicia_lo_que_detuvieron(equipo):
     assert equipo.sigue_detenido()
 
 
-def test_al_prender_el_equipo_vuelve_a_imprimir_aunque_lo_hayan_detenido(equipo):
+@pytest.mark.parametrize("prende", ["reinicio-del-equipo", "sin-numero-de-arranque"])
+def test_al_prender_el_equipo_vuelve_a_imprimir_aunque_lo_hayan_detenido(equipo, prende):
     """Si no, quien lo detuvo una noche se encuentra a la mañana con una cocina
-    que no recibe comandas."""
+    que no recibe comandas. También si Android no dice qué arranque es."""
     equipo.vincular()
     equipo.lo_detuvieron()
 
-    assert INICIA_EL_SERVICIO in android(equipo, "boot")
+    assert INICIA_EL_SERVICIO in android(equipo, prende, "boot")
     assert not equipo.sigue_detenido()
+
+
+def test_salir_de_una_detencion_forzada_no_es_prender_el_equipo(equipo):
+    """Android 15+: al abrir una app que forzaron a detener le llega el mismo
+    aviso que al prender el equipo. Lo que habían detenido sigue detenido."""
+    equipo.vincular()
+    android(equipo, "servicio")
+    equipo.lo_detuvieron()
+
+    assert not _arranques(android(equipo, "boot"))
+    assert equipo.sigue_detenido()
 
 
 # ---------------------------------------------------------------------------
