@@ -190,7 +190,7 @@ sección "La pantalla".
 
 | Pieza | Qué hace |
 | ----- | -------- |
-| `ui/servicio_de_impresion.py` | `ServicioAndroid`: lee `service_status.json` y le pide a Android el servicio. `ServicioLocal`: el servicio dentro del proceso (escritorio). |
+| `ui/servicio_de_impresion.py` | `ServicioAndroid`: lee `service_status.json`, le pide a Android el servicio y lo detiene. `ServicioLocal`: el servicio dentro del proceso (escritorio). |
 | `ui/estado_en_pantalla.py` | Pasa el estado a color, frase, detalle y el estado de cada conexión. |
 | `ui/salud_en_pantalla.py` | La frase y el botón del aviso para cada problema de salud. |
 | `ui/permisos_android.py` | Los permisos se piden una única vez: qué falta, abrir el diálogo y anotar lo contestado. |
@@ -203,7 +203,7 @@ sección "La pantalla".
 | `on_start()` | Arranca el sondeo; en Android pide permisos y lee la salud |
 | `_sondear()` | Cada 2 s: relee el config y el estado del servicio y lo muestra |
 | `on_pause()` | Devuelve `True`: la app no se cierra al pasar a segundo plano |
-| `on_resume()` | Vuelve a pedir el servicio, relee la salud y limpia las cachés de OpenGL |
+| `on_resume()` | Vuelve a pedir el servicio (salvo que lo hayan detenido), relee la salud y limpia las cachés de OpenGL |
 | `resolver_problema_de_salud()` | El botón del aviso: abre el ajuste de Android que corresponde |
 
 **Nada que tarde corre en el hilo de Kivy**: hablarle a Android (permisos,

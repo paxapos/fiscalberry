@@ -111,3 +111,10 @@ def test_no_despierta_al_equipo_para_siempre(equipo):
 
 def test_si_el_equipo_se_desvinculo_no_lo_despierta(equipo):
     assert soporte.correr("PruebaDespertador", equipo.archivos, "suena", 1) == ["aviso atendido"]
+
+
+def test_si_lo_detuvieron_desde_la_app_no_lo_despierta(equipo):
+    equipo.vincular()
+    equipo.lo_detuvieron()
+
+    assert soporte.correr("PruebaDespertador", equipo.archivos, "suena", 1) == ["aviso atendido"]

@@ -109,6 +109,13 @@ class Equipo:
         estado.write_text(json.dumps({"ts": cuando, "pid": 4321}), encoding="utf-8")
         os.utime(estado, (cuando, cuando))
 
+    def lo_detuvieron(self):
+        """Lo que deja la app cuando alguien toca «Detener servicio»."""
+        (self.datos / "detenido_por_el_usuario").write_text("", encoding="utf-8")
+
+    def sigue_detenido(self):
+        return (self.datos / "detenido_por_el_usuario").exists()
+
     def rechazo(self):
         """Lo que quedó anotado del último arranque que Android no permitió."""
         marca = self.datos / "arranque_rechazado.json"

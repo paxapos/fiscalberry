@@ -70,10 +70,11 @@ class ConfigFalso:
 
 class ServicioFalso:
     def __init__(self, android):
-        self.se_detiene_desde_la_pantalla = not android
+        self.corre_en_este_proceso = not android
         self.estado = None
         self.falta = ("iniciando", None)
         self.lecturas = 0
+        self.asegurados = 0
         self.inicios = 0
         self.reinicios = 0
         self.detenido_en = []
@@ -94,6 +95,9 @@ class ServicioFalso:
 
     def corriendo(self):
         return self.estado is not None
+
+    def asegurar(self):
+        self.asegurados += 1
 
     def iniciar(self):
         self.inicios += 1
@@ -469,12 +473,12 @@ def test_en_un_equipo_real_vincular_con_la_app_tapada_inicia_el_servicio(
 def test_en_android_cada_vuelta_al_frente_pide_el_servicio(armar, android):
     """Es el momento en que Android deja iniciarlo si lo había cerrado."""
     app, servicio, _ = armar(android=True, vinculado=True)
-    antes = servicio.inicios
+    antes = servicio.asegurados
 
     app.on_resume()
     _pasar_el_tiempo(1)
 
-    assert servicio.inicios == antes + 1
+    assert servicio.asegurados == antes + 1
 
 
 def test_en_android_sin_vincular_no_se_pide_el_servicio(armar, android):
@@ -484,18 +488,80 @@ def test_en_android_sin_vincular_no_se_pide_el_servicio(armar, android):
     app.on_resume()
     _pasar_el_tiempo(1)
 
-    assert servicio.inicios == 0
+    assert servicio.inicios == servicio.asegurados == 0
     assert servicio.vinculado_visto and not any(servicio.vinculado_visto)
 
 
 def test_en_android_cerrar_la_app_no_toca_el_servicio(armar):
     app, servicio, _ = armar(android=True)
 
-    app.on_stop_service()
     app.on_stop()
 
     assert servicio.detenido_en == []
-    assert app.service_toggle_available is False
+
+
+def _tocar(texto):
+    """Toca ese botón en el cartel que está abierto y devuelve el cartel."""
+    from kivy.core.window import Window
+    from kivy.uix.button import Button
+    from kivy.uix.popup import Popup
+
+    cartel = next(w for w in Window.children if isinstance(w, Popup))
+    boton = next(w for w in cartel.walk() if isinstance(w, Button) and w.text == texto)
+    boton.dispatch("on_release")
+    return cartel
+
+
+def test_en_android_detener_pide_confirmacion(armar):
+    """Un toque sin querer en la tablet de la cocina deja al local sin comandas."""
+    app, servicio, _ = armar(android=True)
+    servicio.estado = _estado()
+
+    app.on_toggle_service()
+    _tocar("Cancelar")
+    assert servicio.detenido_en == [] and app.deteniendo_servicio is False
+
+    app.on_toggle_service()
+    _tocar("Detener")
+    assert "Deteniendo" in app.status_message
+    _esperar_el_hilo("servicio-detener")
+    assert len(servicio.detenido_en) == 1
+
+
+def test_en_android_iniciar_no_pide_confirmacion(armar):
+    app, servicio, _ = armar(android=True)
+    servicio.falta = ("detenido", None)
+    app._sondear()
+    assert app.status_message == "Servicio detenido"
+
+    app.on_toggle_service()
+
+    assert servicio.inicios == 1
+
+
+def test_en_android_abrir_la_app_o_volver_no_es_pedir_que_se_inicie(armar):
+    """Si lo detuvieron, mirar la pantalla no lo tiene que volver a iniciar."""
+    app, servicio, _ = armar(android=True)
+
+    app.on_resume()
+    _pasar_el_tiempo(1)
+
+    assert servicio.asegurados == 2
+    assert servicio.inicios == 0
+
+
+def test_en_android_al_desvincular_no_queda_detenido_a_pedido(armar):
+    """El servicio se da cuenta solo. Si quedara detenido como si lo hubieran
+    pedido, tras una actualización de la app no volvería."""
+    app, servicio, config = armar(android=True)
+    servicio.estado = _estado()
+
+    config.vinculado = False
+    app._on_config_change({})
+    _pasar_el_tiempo()
+
+    assert app.root.current == "adopt"
+    assert servicio.detenido_en == []
 
 
 def test_en_escritorio_detener_no_congela_la_ventana(armar):

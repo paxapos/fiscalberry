@@ -17,7 +17,9 @@ Lo que hace este archivo es mantener eso vivo:
 - deja en el log lo que hace falta para entender por qué Android lo cortó.
 
 Cuando el equipo no está vinculado no hay nada que imprimir y el servicio se
-detiene: la pantalla lo vuelve a iniciar al vincular.
+detiene: la pantalla lo vuelve a iniciar al vincular. También se detiene si lo
+piden desde la pantalla, y ahí no vuelve hasta que toquen «Iniciar servicio» o
+se reinicie el equipo.
 """
 
 import faulthandler
@@ -203,7 +205,7 @@ from fiscalberry.common.Configberry import Configberry
 from fiscalberry.common.printer_health import resumen_para_pantalla
 from fiscalberry.common.reintentos import Reintentos
 from fiscalberry.common.service_controller import ServiceController
-from fiscalberry.common.service_status import clear_status, read_status
+from fiscalberry.common.service_status import clear_status, parada_pedida, read_status
 
 try:
     from jnius import autoclass
@@ -775,22 +777,23 @@ def crear_notificacion(api):
 class Seguimiento:
     """
     Un hilo que, cada pocos segundos, mira lo que el servicio publicó en su
-    archivo de estado y lo refleja en la notificación; y más espaciado, si el
-    equipo sigue vinculado. Va aparte del bucle del servicio para que la
-    notificación diga la verdad también cuando los servicios están detenidos
-    entre un intento y el siguiente.
+    archivo de estado y lo refleja en la notificación, y si el servicio tiene
+    que terminar: porque lo detuvieron desde la pantalla o, más espaciado,
+    porque el equipo ya no está vinculado. Va aparte del bucle del servicio para
+    que la notificación diga la verdad también cuando los servicios están
+    detenidos entre un intento y el siguiente.
     """
 
     CADA_SEGUNDOS = 5.0
     # is_comercio_adoptado() relee el config.ini.
     VINCULACION_CADA_SEGUNDOS = 30.0
 
-    def __init__(self, notificacion, vinculacion, salud_del_servicio, al_desvincular,
+    def __init__(self, notificacion, vinculacion, salud_del_servicio, terminar,
                  leer_estado=read_status, reloj=time.monotonic):
         self._notificacion = notificacion
         self._vinculacion = vinculacion
         self._salud = salud_del_servicio
-        self._al_desvincular = al_desvincular
+        self._terminar = terminar
         self._leer_estado = leer_estado
         self._reloj = reloj
         self._arrancando = True
@@ -815,7 +818,7 @@ class Seguimiento:
             self.dar_una_vuelta()
 
     def dar_una_vuelta(self):
-        for paso in (self._actualizar_notificacion, self._revisar_vinculacion):
+        for paso in (self._actualizar_notificacion, self._revisar_si_termina):
             try:
                 paso()
                 self._errores.pop(paso.__name__, None)
@@ -851,22 +854,30 @@ class Seguimiento:
         """
         self._arrancando = False
 
-    def _revisar_vinculacion(self):
+    def _revisar_si_termina(self):
+        if parada_pedida():
+            self._terminar()
+            return
         ahora = self._reloj()
         if ahora - self._ultima_revision < self.VINCULACION_CADA_SEGUNDOS:
             return
         self._ultima_revision = ahora
         if self._vinculacion.consultar() is False:
-            self._al_desvincular()
+            self._terminar()
 
 
 # --- el bucle del servicio ------------------------------------------------------------
 
-def _detener_los_servicios_por_desvinculacion():
+def _por_que_termina():
+    return ("lo detuvieron desde la pantalla" if parada_pedida()
+            else "el equipo no está vinculado")
+
+
+def _terminar_los_servicios():
     controlador = service_controller
     if controlador is not None:
-        # Corta start(); el bucle ve que el equipo ya no está vinculado y sale.
-        controlador.solicitar_reinicio("el equipo se desvinculó")
+        # Corta start(); el bucle ve que no hay que seguir y sale.
+        controlador.solicitar_reinicio(_por_que_termina())
 
 
 def _publicar_espera(motivo, segundos, desde):
@@ -939,16 +950,17 @@ def _en_palabras(segundos):
 
 def _esperar_publicando(segundos, motivo, reloj, dormir):
     """
-    La espera antes de volver a arrancar los servicios. Mientras dura no hay
-    quien publique el estado, y la pantalla, que corre en otro proceso, da por
-    caído a un servicio que deja de publicarlo: se publica desde acá, apenas
-    empieza la espera y con la frecuencia de siempre.
+    La espera antes de volver a arrancar los servicios; si lo detienen desde la
+    pantalla, no se la termina. Mientras dura no hay quien publique el estado, y
+    la pantalla, que corre en otro proceso, da por caído a un servicio que deja
+    de publicarlo: se publica desde acá, apenas empieza la espera y con la
+    frecuencia de siempre.
     """
     desde = time.time()
     vence = reloj() + segundos
     while True:
         falta = vence - reloj()
-        if falta <= 0:
+        if falta <= 0 or parada_pedida():
             return
         latir()
         _publicar_espera(motivo, falta, desde)
@@ -959,9 +971,9 @@ def mantener_servicios(vinculacion, salud_del_servicio, al_terminar=lambda: None
                        reloj=time.monotonic, dormir=time.sleep):
     """
     Corre los servicios mientras el equipo siga vinculado; vuelve recién
-    cuando se desvinculó. No hay error que lo haga salir, tampoco el de no
-    poder consultar la vinculación: un servicio que termina deja la
-    notificación a la vista y nada imprimiendo detrás.
+    cuando se desvinculó o lo detuvieron desde la pantalla. No hay error que
+    lo haga salir, tampoco el de no poder consultar la vinculación: un servicio
+    que termina deja la notificación a la vista y nada imprimiendo detrás.
     `al_terminar()` se llama cada vez que los servicios terminan, por lo que sea.
 
     - Si los servicios terminan porque pidieron reiniciarlos, arrancan de
@@ -980,7 +992,10 @@ def mantener_servicios(vinculacion, salud_del_servicio, al_terminar=lambda: None
     ServiceController.agregar_al_estado("salud", salud_del_servicio.leer)
     ServiceController.avisar_en_cada_vuelta(latir)
 
-    while vinculacion.consultar() is not False:
+    def hay_que_seguir():
+        return vinculacion.consultar() is not False and not parada_pedida()
+
+    while hay_que_seguir():
         latir()
         inicio = reloj()
         error = None
@@ -995,7 +1010,7 @@ def mantener_servicios(vinculacion, salud_del_servicio, al_terminar=lambda: None
         al_terminar()
 
         if reinicio_pedido:
-            if vinculacion.consultar() is False:
+            if not hay_que_seguir():
                 break
             logger.info("Servicios detenidos a pedido: arrancan de nuevo.")
             continue
@@ -1039,7 +1054,7 @@ def run_service_logic():
 
     seguimiento = None
     notificacion = None
-    desvinculado = False
+    termino = False
 
     def avisar_que_no_hay_configuracion():
         # Si no, queda el "Iniciando…" del arranque mientras dure.
@@ -1050,7 +1065,8 @@ def run_service_logic():
 
     try:
         vinculacion = Vinculacion(Configberry)
-        if esperar_a_saber_si_esta_vinculado(vinculacion, avisar_que_no_hay_configuracion):
+        if (esperar_a_saber_si_esta_vinculado(vinculacion, avisar_que_no_hay_configuracion)
+                and not parada_pedida()):
             salud_del_servicio = SaludDelServicio()
             salud_del_servicio.leer()
 
@@ -1060,20 +1076,19 @@ def run_service_logic():
 
             notificacion = notificacion or crear_notificacion(api)
             seguimiento = Seguimiento(notificacion, vinculacion, salud_del_servicio,
-                                      _detener_los_servicios_por_desvinculacion)
+                                      _terminar_los_servicios)
             seguimiento.iniciar()
 
             logger.info("Comercio adoptado. Iniciando servicios...")
             mantener_servicios(vinculacion, salud_del_servicio,
                                seguimiento.los_servicios_terminaron)
 
-        # Nunca se vinculó, o lo desvincularon: no hay nada que imprimir.
-        # Quedarse sería una notificación fija y la CPU y el WiFi retenidos en
-        # el equipo de alguien que no usa la app. Cuando el equipo se vincule,
-        # la app inicia el servicio.
-        desvinculado = True
-        logger.info("Equipo sin vincular: el servicio no queda corriendo "
-                    "(se inicia al vincular el equipo desde la app).")
+        # Nunca se vinculó, lo desvincularon o lo detuvieron: no hay nada que
+        # imprimir. Quedarse sería una notificación fija y la CPU y el WiFi
+        # retenidos en el equipo de alguien que no usa la app. Lo vuelve a
+        # iniciar la pantalla.
+        termino = True
+        logger.info(f"El servicio no queda corriendo: {_por_que_termina()}.")
     except KeyboardInterrupt:
         logger.debug("Interrupción detectada")
     except Exception as e:
@@ -1090,7 +1105,7 @@ def run_service_logic():
         soltar_cpu_y_wifi()
         logger.info("=== Finalizando Fiscalberry Android Service ===")
 
-    if desvinculado:
+    if termino:
         detener_servicio()
 
 

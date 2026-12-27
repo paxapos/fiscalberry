@@ -118,9 +118,6 @@ class FiscalberryApp(App):
     # Asistente de impresoras (#173): solo Windows de escritorio.
     printer_wizard_available = BooleanProperty(False)
 
-    # Botón "Iniciar/Detener servicio": solo en escritorio (ver _preparar_botonera).
-    service_toggle_available = BooleanProperty(True)
-
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._stopping = False
@@ -173,8 +170,6 @@ class FiscalberryApp(App):
 
         Builder.load_file(os.path.join(os.path.dirname(__file__), "kv", "main.kv"))
 
-        self._preparar_botonera(self._is_android)
-
         # Asistente de impresoras (#173): solo Windows; Linux y Android siguen
         # como siempre.
         try:
@@ -217,7 +212,8 @@ class FiscalberryApp(App):
             if destino == 'printer_setup':
                 sm.get_screen('printer_setup').open_fresh()
             sm.current = destino
-            self.on_start_service()
+            self._servicio.asegurar()
+            self._sondear()
         else:
             sm.current = 'adopt'
 
@@ -646,7 +642,7 @@ class FiscalberryApp(App):
             # corriendo el pedido no hace nada.
             try:
                 if self._configberry.is_comercio_adoptado():
-                    self._servicio.iniciar()
+                    self._servicio.asegurar()
             except Exception as e:
                 logger.warning(f"Error relanzando servicio Android en on_resume: {e}")
 
@@ -751,37 +747,43 @@ class FiscalberryApp(App):
 
     def confirmar_descarte(self):
         """Botón «Descartar»: pide confirmación antes de vaciar la cola."""
+        # Se descarta lo que había al tocar el botón, no lo que llegue después.
+        hasta = int(time.time())
+        self._confirmar(
+            titulo='¿Descartar los tickets?',
+            texto='Los tickets pendientes no se van a imprimir\n'
+                  '(comandas y comprobantes).\n\n'
+                  'No se puede deshacer.',
+            boton='Descartar', accion=lambda: self.descartar_pendientes(hasta))
+
+    @staticmethod
+    def _confirmar(titulo, texto, boton, accion):
         from kivy.metrics import dp
         from kivy.uix.boxlayout import BoxLayout
         from kivy.uix.button import Button
         from kivy.uix.label import Label
         from kivy.uix.popup import Popup
 
-        # Se descarta lo que había al tocar el botón, no lo que llegue después.
-        hasta = int(time.time())
-
         content = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
-        texto = Label(text='Los tickets pendientes no se van a imprimir\n'
-                           '(comandas y comprobantes).\n\n'
-                           'No se puede deshacer.', halign='center', valign='middle')
-        texto.bind(size=lambda w, size: setattr(w, 'text_size', size))
-        content.add_widget(texto)
+        mensaje = Label(text=texto, halign='center', valign='middle')
+        mensaje.bind(size=lambda w, size: setattr(w, 'text_size', size))
+        content.add_widget(mensaje)
         botones = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(10))
         cancelar = Button(text='Cancelar')
-        descartar = Button(text='Descartar', background_color=(0.8, 0.2, 0.2, 1))
+        confirmar = Button(text=boton, background_color=(0.8, 0.2, 0.2, 1))
         botones.add_widget(cancelar)
-        botones.add_widget(descartar)
+        botones.add_widget(confirmar)
         content.add_widget(botones)
 
-        popup = Popup(title='¿Descartar los tickets?', content=content,
+        popup = Popup(title=titulo, content=content,
                       size_hint=(0.9, 0.5), auto_dismiss=False)
 
-        def _descartar(*_):
+        def _confirmado(*_):
             popup.dismiss()
-            self.descartar_pendientes(hasta)
+            accion()
 
         cancelar.bind(on_release=popup.dismiss)
-        descartar.bind(on_release=_descartar)
+        confirmar.bind(on_release=_confirmado)
         popup.open()
 
     def _accion_sobre_la_cola(self, comando):
@@ -874,7 +876,9 @@ class FiscalberryApp(App):
         elif sm.current != "adopt" and sm.has_screen("adopt"):
             # Lo desvincularon: a vincular de nuevo.
             sm.current = "adopt"
-            self.on_stop_service()
+            # En Android se da cuenta solo y termina.
+            if self._servicio.corre_en_este_proceso:
+                self.on_stop_service()
 
     # -- Después de vincular y asistente de impresoras (#173) ---------------
 
@@ -960,28 +964,28 @@ class FiscalberryApp(App):
         if self.root is not None:
             self.root.current = "main"
 
-    def _preparar_botonera(self, is_android):
-        """Decide qué botones de la pantalla principal tienen sentido acá.
-
-        En Android la impresión corre en el servicio en primer plano, que es
-        otro proceso: desde la pantalla no se lo detiene. Un botón "Detener
-        servicio" que no detiene nada confunde, así que en Android no se
-        muestra.
-        """
-        self.service_toggle_available = not is_android
-
     # ------------------------------------------------------------------
     # Iniciar y detener el servicio
     # ------------------------------------------------------------------
 
     def on_toggle_service(self):
-        """Botón Iniciar/Detener de la pantalla principal (escritorio)."""
+        """
+        Botón Iniciar/Detener de la pantalla principal. En Android detenerlo
+        pide confirmación: es una tablet en el mostrador o la cocina, y un
+        toque sin querer deja al local sin comandas.
+        """
         if self.deteniendo_servicio:
             return
-        if self._servicio.corriendo():
-            self.on_stop_service()
-        else:
+        if not self._servicio.corriendo():
             self.on_start_service()
+        elif self._is_android:
+            self._confirmar(
+                titulo='¿Detener la impresión?',
+                texto='Este equipo no va a imprimir hasta que toques\n'
+                      '«Iniciar servicio» o lo reinicies.',
+                boton='Detener', accion=self.on_stop_service)
+        else:
+            self.on_stop_service()
 
     def on_start_service(self):
         """
@@ -996,9 +1000,7 @@ class FiscalberryApp(App):
         self._sondear()
 
     def on_stop_service(self):
-        """Detiene el servicio (solo donde corre en este proceso)."""
-        if (self._stopping or self.deteniendo_servicio
-                or not self._servicio.se_detiene_desde_la_pantalla):
+        if self._stopping or self.deteniendo_servicio:
             return
         logger.info("Se detiene el servicio de impresión desde la pantalla.")
         self.deteniendo_servicio = True
@@ -1030,7 +1032,7 @@ class FiscalberryApp(App):
 
         # En Android el servicio de impresión es otro proceso y sigue
         # corriendo con la pantalla cerrada: desde acá no se lo toca.
-        if self._servicio.se_detiene_desde_la_pantalla:
+        if self._servicio.corre_en_este_proceso:
             en_segundo_plano(self._servicio.detener, nombre="servicio-detener")
 
         logger.info("=== Finalizando Fiscalberry GUI ===")

@@ -34,8 +34,8 @@ PROBLEMA = "error"
 # Por qué no hay estado del servicio.
 INICIANDO = "iniciando"   # recién pedido: todavía no publicó nada
 CAIDO = "caido"           # debería estar corriendo y no publica
-DETENIENDO = "deteniendo" # pidieron detenerlo y todavía no terminó (escritorio)
-DETENIDO = "detenido"     # lo detuvieron desde esta pantalla (escritorio)
+DETENIENDO = "deteniendo" # pidieron detenerlo y todavía no terminó
+DETENIDO = "detenido"     # lo detuvieron desde esta pantalla
 
 Canal = namedtuple("Canal", "texto nivel")
 Resumen = namedtuple(

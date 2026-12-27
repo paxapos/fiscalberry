@@ -27,6 +27,8 @@ import java.util.Set;
  *    Configberry.is_comercio_adoptado());
  *  - service_status.json: el servicio lo reescribe cada pocos segundos
  *    mientras corre (fiscalberry/common/service_status.py);
+ *  - detenido_por_el_usuario: está mientras alguien haya detenido el servicio
+ *    desde la pantalla (service_status.pedir_parada());
  *  - arranque_rechazado.json: lo escribe esta clase cuando Android no dejó
  *    iniciar el servicio de impresión. Ver anotarRechazo().
  */
@@ -35,6 +37,9 @@ final class EstadoEnDisco {
     private static final String TAG = "FiscalberryEstado";
 
     static final String ARCHIVO_DE_RECHAZO = "arranque_rechazado.json";
+
+    /** El mismo que STOP_FILE_NAME en fiscalberry/common/service_status.py. */
+    static final String ARCHIVO_DE_PARADA = "detenido_por_el_usuario";
 
     /**
      * El servicio escribe su estado al menos cada 5 segundos. Con un minuto de
@@ -97,6 +102,15 @@ final class EstadoEnDisco {
             cerrar(lector);
         }
         return false;
+    }
+
+    /** Si detuvieron el servicio desde la pantalla: no hay que volver a iniciarlo. */
+    static boolean detenidoPorElUsuario(File carpeta) {
+        return new File(carpeta, ARCHIVO_DE_PARADA).exists();
+    }
+
+    static void levantarParada(File carpeta) {
+        new File(carpeta, ARCHIVO_DE_PARADA).delete();
     }
 
     /** Un config.ini separa clave y valor con "=" o con ":". */

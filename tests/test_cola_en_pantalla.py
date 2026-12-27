@@ -210,6 +210,7 @@ def _app(modulo, android=False):
         imprimir_pendientes = Real.imprimir_pendientes
         descartar_pendientes = Real.descartar_pendientes
         confirmar_descarte = Real.confirmar_descarte
+        _confirmar = staticmethod(Real._confirmar)
         _accion_sobre_la_cola = Real._accion_sobre_la_cola
         _esperar_respuesta_del_servicio = Real._esperar_respuesta_del_servicio
         _terminar_accion_de_cola = Real._terminar_accion_de_cola
@@ -349,7 +350,6 @@ def test_botones_de_la_pantalla_principal(monkeypatch):
         printer_problem_hint = StringProperty("")
         serviceRunning = BooleanProperty(True)
         printer_wizard_available = BooleanProperty(False)
-        service_toggle_available = BooleanProperty(True)
         queued_jobs = NumericProperty(0)
         queue_busy = BooleanProperty(False)
 

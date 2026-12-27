@@ -273,7 +273,6 @@ def test_en_la_principal_se_lee_como_esta_cada_conexion(pantalla_principal,  # n
     app, pantalla = pantalla_principal
     app.servidor_texto, app.impresion_texto = servidor, impresion
     app.servidor_nivel = app.impresion_nivel = nivel
-    app.service_toggle_available = False        # como en Android
     _acomodar(pantalla, ancho, alto)
 
     conexiones = [w.text for w in pantalla.walk() if isinstance(w, Label)
@@ -310,7 +309,6 @@ def test_el_aviso_de_android_se_ve_arriba_sin_deslizar(pantalla_principal,  # no
     app.salud_mensaje, app.salud_boton = AVISO_LARGO, "Abrir ajustes"
     app.status_level, app.status_message = "error", "El servicio de impresión no está corriendo"
     app.status_detail = "Se vuelve a iniciar en 240 s."
-    app.service_toggle_available = False
     _acomodar(pantalla, ancho, alto)
 
     boton = next(w for w in pantalla.walk() if isinstance(w, Button)
@@ -335,7 +333,6 @@ def test_cada_aviso_de_android_entra_entero(pantalla_principal,  # noqa: F811
                                             ancho, alto, mensaje, boton):
     app, pantalla = pantalla_principal
     app.salud_mensaje, app.salud_boton = mensaje, boton
-    app.service_toggle_available = False
     _acomodar(pantalla, ancho, alto)
 
     _revisar(pantalla)
@@ -352,7 +349,6 @@ def test_un_local_de_nombre_largo_no_se_encima_con_lo_de_arriba_ni_con_los_boton
     largo ocupaba dos o tres y pisaba las conexiones y la botonera."""
     app, pantalla = pantalla_principal
     app.siteName, app.siteAlias = LOCAL_LARGO, ALIAS_LARGO
-    app.service_toggle_available = False
     _acomodar(pantalla, ancho, alto)
 
     _revisar(pantalla)
@@ -363,7 +359,6 @@ def test_el_boton_que_dice_que_se_esta_deteniendo_entra_en_su_lugar(
         pantalla_principal, ancho, alto):  # noqa: F811
     """En escritorio, con los tres botones a la vista."""
     app, pantalla = pantalla_principal
-    app.service_toggle_available = True
     app.printer_wizard_available = True
     app.deteniendo_servicio = True
     app.status_level, app.status_message = "warn", "Deteniendo el servicio…"

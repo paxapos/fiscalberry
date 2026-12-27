@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 
+import java.io.File;
+
 /**
  * Vuelve a levantar el servicio de impresión sin que nadie abra la app:
  *
@@ -18,6 +20,10 @@ import android.content.Intent;
  * Si el equipo todavía no está vinculado, el servicio se detiene solo apenas lo
  * comprueba (ver fiscalberry/android/app/service.py).
  *
+ * Si detuvieron el servicio desde la pantalla, una actualización no lo inicia;
+ * prender el equipo sí. Si no, quien lo detuvo una noche se encontraría a la
+ * mañana con una cocina que no recibe comandas.
+ *
  * También deja programado el vigía (ver Vigia), por si este arranque falla o
  * el servicio se cae más adelante.
  */
@@ -31,6 +37,12 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         Vigia.programarSiHaceFalta(context);
+        File carpeta = EstadoEnDisco.carpeta(context);
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
+            EstadoEnDisco.levantarParada(carpeta);
+        } else if (EstadoEnDisco.detenidoPorElUsuario(carpeta)) {
+            return;
+        }
         ArranqueDelEquipo.atendido(context);
         Arranque.iniciarServicio(context, "arranque", action);
     }

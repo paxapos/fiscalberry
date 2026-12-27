@@ -66,6 +66,7 @@ def bucle(monkeypatch):
     equipo.publicado = []        # (motivo, segundos que faltan) de cada espera publicada
     equipo.publicado_al_detener = []
     equipo.siestas = []
+    equipo.al_correr = equipo.al_dormir = lambda: None
 
     class Controlador:
         STATUS_WRITE_INTERVAL_SECONDS = 5
@@ -100,6 +101,7 @@ def bucle(monkeypatch):
                 raise equipo.error
             if self.final == "desvinculan":
                 equipo.config.vinculado = False
+            equipo.al_correr()
 
         def detener_para_reiniciar(self):
             equipo.pasos.append("detener")
@@ -137,6 +139,7 @@ def bucle(monkeypatch):
     def dormir(segundos):
         equipo.siestas.append(segundos)
         equipo.reloj += segundos
+        equipo.al_dormir()
 
     equipo.tiempo = {"reloj": lambda: equipo.reloj, "dormir": dormir}
 
@@ -244,9 +247,49 @@ def test_cuando_el_equipo_se_desvincula_el_bucle_termina(bucle):
     assert "espera" not in bucle.pasos
 
 
+@pytest.fixture
+def parada(monkeypatch):
+    """El pedido de la pantalla para que el servicio se detenga."""
+    class Parada:
+        pedida = False
+
+        def pedir(self):
+            self.pedida = True
+
+    parada = Parada()
+    monkeypatch.setattr(service, "parada_pedida", lambda: parada.pedida)
+    return parada
+
+
+def test_cuando_lo_detienen_desde_la_app_el_bucle_termina(bucle, parada):
+    """El seguimiento ve el pedido y corta la corrida; no arranca otra."""
+    bucle.libreto = ["reinicio", "error"]
+    bucle.al_correr = parada.pedir
+
+    assert bucle.correr() == "terminó"
+    assert bucle.pasos.count("servicios") == 1
+
+
+def test_detenido_desde_la_app_ni_empieza(bucle, parada):
+    parada.pedir()
+    bucle.libreto = ["error"]
+
+    assert bucle.correr() == "terminó"
+    assert "armar" not in bucle.pasos
+
+
+def test_si_lo_detienen_mientras_espera_para_reintentar_no_espera_mas(bucle, parada):
+    bucle.libreto = ["error", "error"]
+    bucle.espera = 30.0
+    bucle.al_dormir = parada.pedir
+
+    assert bucle.correr() == "terminó"
+    assert len(bucle.siestas) == 1
+
+
 def test_si_no_se_puede_consultar_la_vinculacion_el_bucle_no_sale(bucle, caplog, monkeypatch):
     """La consulta relee el config.ini, que puede quedar ilegible (un % suelto
-    en un valor, bytes inválidos). Eso no dice que el equipo se desvinculó:
+    en un valor, bytes inválidos). Eso no dice que el equipo no está vinculado:
     antes la excepción se escapaba del bucle y el servicio terminaba con el
     equipo vinculado."""
     import configparser
@@ -793,16 +836,16 @@ def test_al_desvincularse_se_cortan_los_servicios_que_estan_corriendo(monkeypatc
 
     monkeypatch.setattr(service, "service_controller", Controlador())
 
-    service._detener_los_servicios_por_desvinculacion()
+    service._terminar_los_servicios()
 
-    assert pedidos == ["el equipo se desvinculó"]
+    assert pedidos == ["el equipo no está vinculado"]
 
 
 def test_al_desvincularse_sin_servicios_corriendo_no_hay_nada_que_cortar(monkeypatch):
     """Entre un intento y el siguiente: el bucle lo ve solo al volver a empezar."""
     monkeypatch.setattr(service, "service_controller", None)
 
-    service._detener_los_servicios_por_desvinculacion()
+    service._terminar_los_servicios()
 
 
 def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(monkeypatch):
@@ -866,6 +909,6 @@ def test_de_punta_a_punta_al_desvincularse_el_servicio_suelta_todo_y_se_detiene(
 
     service.run_service_logic()
 
-    assert pasos == ["cpu", "wifi", "servicios", "corte: el equipo se desvinculó",
+    assert pasos == ["cpu", "wifi", "servicios", "corte: el equipo no está vinculado",
                      "detener", "borrar el estado", "soltar", "stopSelf"]
     assert not [h for h in threading.enumerate() if h.name == "seguimiento-del-servicio"]

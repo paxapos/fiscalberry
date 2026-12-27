@@ -101,6 +101,11 @@ class Plazos:
     reposo: float = 120
     # Lo que tarda el vigía en actuar una vez que Android lo corre.
     vigia: float = 60
+    # Lo que espera la pantalla a que el servicio termine solo
+    # (ServicioAndroid.PLAZO_PARA_TERMINAR_SECONDS).
+    detencion: float = 30
+    # Cuánto se mira que siga detenido, con la app recién abierta.
+    detenido: float = 45
 
 
 class Falla(Exception):
@@ -1108,6 +1113,43 @@ class EtapaAndroid(Etapa):
             if equipo.pid_del_servicio() is None:
                 equipo.abrir_la_app()
 
+    def lo_detienen(self):
+        """
+        Detenido desde la app: termina solo y no lo vuelven a iniciar ni el
+        vigía ni abrir la app, hasta que lo pidan. El botón lo dibuja Kivy y
+        `uiautomator` no lo ve: se deja el mismo archivo que deja él.
+        """
+        adb, banco, informe, equipo = self._adb, self.banco, self.informe, self.equipo
+        parada = f"{equipo.carpeta}/detenido_por_el_usuario"
+        presentaciones = len(banco.conexiones_mqtt_del_equipo())
+        inicio = time.monotonic()
+        adb.shell(f"run-as {PKG} touch '{parada}' || touch '{parada}'")
+        try:
+            self.esperar("que el servicio termine al detenerlo desde la app",
+                         lambda: equipo.pid_del_servicio() is None, self.plazos.detencion)
+            informe.medir("termina el servicio al detenerlo", time.monotonic() - inicio)
+            banco.publicar("detenido-1")
+            self._correr_el_vigia()
+            equipo.abrir_la_app()
+            volvio = esperar(lambda: equipo.pid_del_servicio() is not None,
+                             self.plazos.detenido, 1)
+            if volvio is not None:
+                raise Falla("lo habían detenido desde la app y volvió a arrancar")
+            if notificacion_publicada(equipo.volcar("notification"), PKG,
+                                      NOTIFICACION_NO_ESTA_IMPRIMIENDO):
+                raise Falla("lo habían detenido desde la app y avisó que no está imprimiendo")
+            informe.bien("detenido desde la app, no lo iniciaron el vigía ni abrir la app")
+        finally:
+            adb.shell(f"rm -f '{parada}'")
+            equipo.abrir_la_app()
+        self.esperar("que al volver a iniciarlo se presente al broker",
+                     lambda: len(banco.conexiones_mqtt_del_equipo()) > presentaciones,
+                     self.plazos.vuelta_del_servicio)
+        self.esperar("imprimir lo que llegó mientras estaba detenido",
+                     lambda: "detenido-1" in self._impresos("detenido-"), self.plazos.impresion)
+        self.una_sola_vez("detenido-", ["detenido-1"])
+        informe.bien("al volver a iniciarlo imprimió lo que había llegado mientras tanto")
+
     def tocar_la_pantalla(self):
         """Una tecla que no hace nada: si la pantalla está trabada, Android lo
         nota al no poder entregársela (ANR) y queda en logcat."""
@@ -1196,6 +1238,7 @@ def correr(opciones, adb=None, plazos=None):
                          etapa.lo_matan_en_reposo)
             etapa.correr("El vigía, con el servicio detenido",
                          etapa.el_vigia)
+            etapa.correr("Lo detienen desde la app", etapa.lo_detienen)
             # Al final: de acá en más MQTT no pasa por el proxy que corta la red.
             etapa.correr("MQTT cifrado (TLS) con una CA propia", etapa.mqtt_cifrado)
         if informe.fallas:

@@ -1,49 +1,16 @@
 # coding=utf-8
 """
-En Android no se muestra un botón "Detener servicio" que no detiene nada.
+La botonera de la pantalla principal: "Iniciar/Detener servicio", "Ver Logs" y,
+en Windows, "Impresoras".
 
-En Android la impresión corre en otro proceso (el servicio en primer plano), no
-en el de la pantalla. El botón "Detener servicio" de la pantalla principal
-terminaba en `on_stop_service`, que en Android solo cambiaba un texto: el
-usuario lo tocaba, el botón seguía diciendo "Detener servicio" y las comandas
-seguían saliendo. Un botón que promete algo y no lo hace es peor que no
-tenerlo: en Android se oculta y "Ver Logs" ocupa su lugar.
-
-En escritorio (Windows/Linux) el botón sigue igual.
+En Android el botón de detener estuvo oculto, porque no detenía nada. Google
+Play exige que quien usa la app pueda detener su servicio en primer plano: ahora
+detiene de verdad (test_servicio_desde_la_pantalla.py) y se ve en todos lados.
 """
 
 import os
 
 import pytest
-
-
-class AppFalsa:
-    """Lo mínimo de FiscalberryApp para correr sus métodos sin levantar Kivy."""
-
-    service_toggle_available = True
-
-
-@pytest.fixture
-def app_cls():
-    pytest.importorskip("kivy")
-    from fiscalberry.ui.fiscalberry_app import FiscalberryApp
-    return FiscalberryApp
-
-
-def test_en_android_el_boton_de_detener_no_esta_disponible(app_cls):
-    app = AppFalsa()
-
-    app_cls._preparar_botonera(app, is_android=True)
-
-    assert app.service_toggle_available is False
-
-
-def test_en_escritorio_el_boton_de_detener_sigue_disponible(app_cls):
-    app = AppFalsa()
-
-    app_cls._preparar_botonera(app, is_android=False)
-
-    assert app.service_toggle_available is True
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +54,6 @@ def pantalla_principal(monkeypatch):
         serviceRunning = BooleanProperty(True)
         deteniendo_servicio = BooleanProperty(False)
         printer_wizard_available = BooleanProperty(False)
-        service_toggle_available = BooleanProperty(True)
 
         def open_printer_setup(self):
             pass
@@ -142,35 +108,9 @@ def _acomodar(pantalla, ancho=360, alto=640):
         pasar_el_tiempo()
 
 
-def test_en_android_no_se_muestra_el_boton_de_detener(pantalla_principal):
+def test_el_boton_de_detener_se_ve_y_se_puede_tocar(pantalla_principal):
     app, pantalla = pantalla_principal
 
-    app.service_toggle_available = False
-    _acomodar(pantalla)
-
-    boton = _botones(pantalla)["Detener servicio"]
-    assert boton.disabled, "oculto pero tocable: seguiría sin hacer nada"
-    assert boton.opacity == 0
-    assert boton.width == 0
-
-
-def test_en_android_ver_logs_ocupa_todo_el_ancho(pantalla_principal):
-    """Sin huecos: el botón oculto no deja la fila corrida ni más angosta."""
-    app, pantalla = pantalla_principal
-
-    app.service_toggle_available = False
-    _acomodar(pantalla)
-
-    logs = _botones(pantalla)["Ver Logs"]
-    botonera = logs.parent
-    assert logs.x == pytest.approx(botonera.x, abs=0.5)
-    assert logs.right == pytest.approx(botonera.right, abs=0.5)
-
-
-def test_en_escritorio_el_boton_de_detener_se_ve_y_se_puede_tocar(pantalla_principal):
-    app, pantalla = pantalla_principal
-
-    app.service_toggle_available = True
     _acomodar(pantalla)
 
     botones = _botones(pantalla)
@@ -180,11 +120,10 @@ def test_en_escritorio_el_boton_de_detener_se_ve_y_se_puede_tocar(pantalla_princ
     assert boton.width == pytest.approx(botones["Ver Logs"].width, abs=1)
 
 
-def test_en_linux_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
-    """Sin asistente de impresoras (Linux) no queda un hueco a la derecha."""
+def test_sin_asistente_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
+    """Sin asistente de impresoras (Linux y Android) no queda un hueco a la derecha."""
     app, pantalla = pantalla_principal
 
-    app.service_toggle_available = True
     app.printer_wizard_available = False
     _acomodar(pantalla)
 
@@ -199,7 +138,6 @@ def test_en_linux_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
 def test_en_windows_los_tres_botones_se_reparten_la_fila(pantalla_principal):
     app, pantalla = pantalla_principal
 
-    app.service_toggle_available = True
     app.printer_wizard_available = True
     _acomodar(pantalla)
 
