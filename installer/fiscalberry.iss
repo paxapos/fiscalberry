@@ -161,7 +161,7 @@ begin
   begin
     if MsgBox('Fiscalberry está abierto y hay que cerrarlo para continuar con la ' + Accion + '.' + #13#10#13#10 +
               'Hacé clic derecho en el ícono de Fiscalberry, junto al reloj de Windows, elegí "Salir (deja de imprimir)" y después tocá Reintentar.' + #13#10#13#10 +
-              'Si lo que tenés abierto es la ventana negra de Fiscalberry, cerrala.',
+              'Si lo que tenés abierto es un cartel de error o la ventana negra de Fiscalberry, cerralo.',
               mbError, MB_RETRYCANCEL) = IDCANCEL then
     begin
       Result := False;

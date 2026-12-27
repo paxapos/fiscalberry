@@ -20,7 +20,9 @@
 #      del zip o el zip) las cierra y las borra con sus accesos directos, y no
 #      toca la vinculación ni archivos ajenos.
 #   8. El instalador de la consola reemplaza a la GUI (y al revés), queda en los
-#      mismos accesos directos y se vuelve a abrir después de actualizarse.
+#      mismos accesos directos y se vuelve a abrir después de actualizarse. Se
+#      prueba sin KIVY_GL_BACKEND=mock: el runner no tiene drivers de video, así
+#      que es la PC donde la GUI no abre y la consola tiene que andar igual.
 #
 # Detalles que no son obvios y que ya hicieron fallar esta prueba antes:
 #
@@ -357,6 +359,8 @@ foreach ($ruta in $hashes.Keys) {
     if ($texto -notmatch "(?m)^sio_host\s*=") { throw "$ruta no tiene sio_host: la consola se registraría en el servidor real" }
     [IO.File]::WriteAllText($ruta, ($texto -replace "(?m)^sio_host\s*=.*$", "sio_host = http://127.0.0.1:9"))
 }
+$glSimulado = $env:KIVY_GL_BACKEND
+$env:KIVY_GL_BACKEND = $null
 function ArranquesDeConsola {
     $logs = CarpetasDeDatos | ForEach-Object { Get-ChildItem $_ -Recurse -Filter "*.log" -ErrorAction SilentlyContinue }
     if (-not $logs) { return 0 }
@@ -382,6 +386,7 @@ Esperar { (ArranquesDeConsola) -gt $antes } 60 "El setup no volvió a abrir la c
 Write-Host "La consola se volvió a abrir sola."
 Get-Process -Name "fiscalberry-cli" -ErrorAction SilentlyContinue | Stop-Process -Force
 Esperar { -not (MutexAbierto) } 30 "La consola no liberó el mutex después de cerrarla"
+$env:KIVY_GL_BACKEND = $glSimulado
 
 $codigo = Ejecutar $setupPath $silencioso
 if ($codigo -ne 0) { throw "Volver a la GUI terminó con código $codigo" }

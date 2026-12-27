@@ -142,6 +142,22 @@ def test_instalador_borra_restos_de_la_version_anterior_y_habla_espanol():
     assert 'MessagesFile: "compiler:Languages\\Spanish.isl"' in contenido
 
 
+def test_la_consola_se_prueba_sin_simular_la_placa_de_video():
+    """El runner no tiene OpenGL 2: es la PC donde la GUI muestra el cartel y no abre."""
+    paso_8 = PRUEBA_INSTALADOR.read_text(encoding="utf-8").split('Paso "8.')[1]
+
+    sin_placa = paso_8.index("$env:KIVY_GL_BACKEND = $null")
+    con_placa = paso_8.index("$env:KIVY_GL_BACKEND = $glSimulado")
+    assert sin_placa < paso_8.index("Selftest $exeConsola") < paso_8.index("/RELAUNCH=1") < con_placa
+
+
+def test_compilar_en_ci_no_se_cuelga_por_falta_de_placa_de_video():
+    for workflow in (RELEASE_WORKFLOW, INSTALLER_WORKFLOW):
+        contenido = workflow.read_text(encoding="utf-8")
+        for paso in ("Build Windows GUI", "Build Windows CLI"):
+            assert "KIVY_GL_BACKEND: mock" in _paso(contenido, paso), (workflow.name, paso)
+
+
 def test_instalador_tiene_bom_para_que_inno_lea_los_acentos():
     assert INSTALLER.read_bytes().startswith(b"\xef\xbb\xbf")
 

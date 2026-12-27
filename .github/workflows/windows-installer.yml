@@ -40,6 +40,9 @@ concurrency:
 jobs:
   installer:
     runs-on: windows-latest
+    # Tarda unos 6 minutos. Sin drivers de video Kivy no termina: queda
+    # esperando que alguien cierre un cartel de error.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -73,6 +76,10 @@ jobs:
           pyinstaller --clean -y fiscalberry-gui.spec
 
       - name: Build Windows CLI
+        env:
+          KIVY_NO_CONSOLELOG: 1
+          KIVY_NO_ARGS: 1
+          KIVY_GL_BACKEND: mock
         run: |
           $env:PYTHONPATH="src"
           pyinstaller --clean -y fiscalberry-cli.spec
