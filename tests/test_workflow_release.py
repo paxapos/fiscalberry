@@ -60,11 +60,18 @@ BIBLIOTECAS = ("socketio", "engineio", "websocket", "paho/mqtt/client", "pika", 
 
 
 def _apk(ruta, extra):
-    """Un APK con el paquete de Python donde lo deja python-for-android."""
+    """Un APK con el paquete de Python donde lo deja python-for-android, que
+    guarda las carpetas con el modo de fábrica de TarInfo: 0644, sin entrada."""
     archivos = {b + ".py": "" for b in BIBLIOTECAS}
     archivos.update(extra)
     paquete = io.BytesIO()
     with tarfile.open(fileobj=paquete, mode="w:gz") as tar:
+        for carpeta in ("_python_bundle", "_python_bundle/site-packages",
+                        "_python_bundle/site-packages/paho",
+                        "_python_bundle/site-packages/paho/mqtt"):
+            miembro = tarfile.TarInfo(carpeta)
+            miembro.type = tarfile.DIRTYPE
+            tar.addfile(miembro)
         for nombre, contenido in archivos.items():
             miembro = tarfile.TarInfo("_python_bundle/site-packages/" + nombre)
             miembro.size = len(contenido)
