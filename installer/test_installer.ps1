@@ -295,7 +295,7 @@ if (-not (Test-Path $exe)) { throw "Falta $exe después de instalar" }
 $abiertos = @(Get-Process -Name "fiscalberry*" -ErrorAction SilentlyContinue)
 if ($abiertos.Count -gt 0) { throw "Quedó abierta una versión anterior: $($abiertos.Path -join ', ')" }
 $viejas = @($enEscritorio, $enDescargas, (Join-Path $zip "fiscalberry-gui\_internal"), (Join-Path $zip "fiscalberry-gui.fb-backup"),
-    $delInicio, (Split-Path $delRegistro), $delAcceso, $delRun, $lnkInicio)
+    $delInicio, $delRegistro, (Join-Path $local "otra\_internal"), $delAcceso, $delRun, $lnkInicio)
 $quedaron = @($viejas | Where-Object { Test-Path $_ })
 if ($quedaron.Count -gt 0) { throw "No se borró: $($quedaron -join ', ')" }
 $perdidos = @($ajenos | Where-Object { -not (Test-Path $_) })

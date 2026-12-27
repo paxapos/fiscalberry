@@ -22,6 +22,11 @@ queda configurado para arrancar con Windows, oculto en la bandeja del sistema. E
 el primer inicio, Fiscalberry muestra el enlace para iniciar sesión en Paxapos y
 elegir el comercio que querés vincular.
 
+Si la PC ya tenía una versión anterior, aunque fuera un `.exe` suelto o la carpeta
+del ZIP, el instalador la cierra, la reemplaza y la borra. La vinculación y las
+impresoras configuradas se conservan. Ver
+[docs/installer-windows.md](docs/installer-windows.md#versiones-anteriores).
+
 Cerrar la ventana con la X no detiene Fiscalberry: se oculta junto al reloj y
 sigue imprimiendo. Se vuelve a abrir tocando su ícono en la bandeja o abriéndolo
 de nuevo desde el menú Inicio, que nunca levanta una segunda copia. Para

@@ -20,6 +20,35 @@ La GUI de Windows se distribuye como `FiscalberrySetup.exe`, generado con
 
 El CLI de Windows se sigue publicando como `fiscalberry-windows-cli.zip`.
 
+## Versiones anteriores
+
+Antes del instalador, Fiscalberry se bajaba suelto: un `.exe` (hasta la 3.5) o una
+carpeta con `_internal\` (desde la 3.6), en cualquier lugar de la PC. Todas las
+versiones usan el mismo `config.ini`, así que una vieja y una nueva abiertas a la
+vez se pelean por la misma cola de impresión. Por eso el instalador, tanto a mano
+como en silencio:
+
+1. **Las busca**: los `fiscalberry*.exe` que estén abiertos, los de los accesos
+   directos (Inicio, escritorio, menú y barra de tareas), los de la clave `Run`, los
+   que Windows recuerda haber abierto (`MuiCache`) y los que haya en Descargas,
+   Escritorio, Documentos, la carpeta del usuario y la raíz del disco.
+2. **Las muestra** en «Listo para instalar», antes de tocar nada.
+3. **Las cierra** antes de copiar (primero por las buenas; a los 5 segundos, forzado).
+   Si una no se deja cerrar, a mano se cancela con un mensaje; en silencio sigue,
+   porque cancelar dejaría a la PC sin Fiscalberry.
+4. **Las borra** recién con la versión nueva instalada: el `.exe` y, si es una carpeta
+   de Fiscalberry (tiene `_internal\escpos`), sus librerías y el `.fb-backup` del
+   updater. Cualquier otro archivo que haya ahí queda.
+5. **Apunta a la nueva** los accesos directos que abrían la vieja, y quita los de Inicio
+   y las claves `Run`, porque de arrancar con la sesión ya se ocupa la nueva.
+
+No toca `%LOCALAPPDATA%\Fiscalberry`: la vinculación y las impresoras se conservan.
+Lo que no puede borrar (una copia en `Archivos de programa` o abierta como
+administrador) lo avisa al terminar y queda en el log. No encuentra una copia con el
+ejecutable renombrado a algo que no empiece con `fiscalberry`.
+
+Solo Windows: en Linux y Android la actualización ya reemplaza a la anterior.
+
 ## Una sola instancia y la bandeja
 
 El servicio de impresión vive en el mismo proceso que la ventana, así que dos
@@ -104,7 +133,9 @@ prueba el instalador de punta a punta en un runner de Windows:
    setup tiene que esperar, instalar, conservar `unins000.exe` y relanzar con
    `--minimized`, sin dejar dos procesos;
 4. desinstalación que borra la app y el arranque con Windows pero conserva
-   `config.ini`.
+   `config.ini`;
+5. instalación en una PC con versiones anteriores sueltas: las cierra, las borra,
+   corrige sus accesos directos y no toca `config.ini` ni archivos ajenos.
 
 Lo corren `.github/workflows/windows-installer.yml` (en cada push que toque el
 instalador, la instancia única, la bandeja o el updater) y el job de Windows de
