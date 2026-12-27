@@ -120,8 +120,8 @@ siguiente las migra a la versión instalada. Para que nadie los baje a mano, en 
 página del release figuran con la etiqueta «No bajar…» (paso «Etiquetar las
 descargas de Windows» de `build-release.yml`), que no cambia el link ni el nombre.
 
-El de la GUI se puede retirar cuando no queden 3.6.x y el botón de Windows de
-Paxapos (Configuración › Impresión) baje `FiscalberrySetup.exe`: hoy apunta al zip.
+El de la GUI se puede retirar cuando no queden 3.6.x y esté en producción el
+botón de Windows de Paxapos (Configuración › Impresión) que baja `FiscalberrySetup.exe`.
 El de la consola, cuando no queden consolas de Windows en 3.7.0 o anterior.
 
 ## Compilar localmente
