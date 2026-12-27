@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "installer" / "fiscalberry.iss"
 PRUEBA_INSTALADOR = ROOT / "installer" / "test_installer.ps1"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "build-release.yml"
+INSTALLER_WORKFLOW = ROOT / ".github" / "workflows" / "windows-installer.yml"
 
 
 def test_consume_minimized_antes_de_cargar_kivy():
@@ -30,16 +31,41 @@ def test_instalador_es_por_usuario_y_empaqueta_onedir_completo():
 
     assert "PrivilegesRequired=lowest" in contenido
     assert "DefaultDirName={localappdata}\\Programs\\Fiscalberry" in contenido
-    assert 'Source: "..\\dist\\fiscalberry-gui\\*"' in contenido
+    assert 'Source: "..\\dist\\{#Variante}\\*"' in contenido
     assert "recursesubdirs" in contenido
 
 
-def test_instalador_configura_inicio_minimizado_y_nombre_estable():
+def test_el_mismo_guion_arma_el_instalador_de_la_gui_y_el_de_la_consola():
+    """Mismo AppId y misma carpeta: instalar una reemplaza a la otra."""
     contenido = INSTALLER.read_text(encoding="utf-8-sig")
 
-    assert "OutputBaseFilename=FiscalberrySetup" in contenido
-    assert 'ValueName: "Fiscalberry"' in contenido
-    assert '--minimized' in contenido
+    assert '#define NombreSetup "FiscalberrySetup-CLI"' in contenido
+    assert '#define NombreSetup "FiscalberrySetup"' in contenido
+    assert "OutputBaseFilename={#NombreSetup}" in contenido
+    assert contenido.count("AppId=") == 1
+    assert 'Name: "{app}\\{#OtraVariante}.exe"' in contenido
+    for workflow in (RELEASE_WORKFLOW, INSTALLER_WORKFLOW):
+        texto = workflow.read_text(encoding="utf-8")
+        assert "installer/fiscalberry.iss" in texto and "/DCLI" in texto, workflow.name
+        assert "fiscalberry-cli.spec" in texto, workflow.name
+
+
+def test_instalador_deja_acceso_en_el_escritorio_y_en_la_carpeta_inicio():
+    """Siempre, sin casilla: son por donde lo busca la gente (shell:startup)."""
+    contenido = INSTALLER.read_text(encoding="utf-8-sig")
+    lineas = contenido.splitlines()
+
+    escritorio = [l for l in lineas if l.startswith('Name: "{autodesktop}\\Fiscalberry"')]
+    inicio = [l for l in lineas if l.startswith('Name: "{userstartup}\\Fiscalberry"')]
+    assert len(escritorio) == 1 and "Tasks:" not in escritorio[0]
+    assert "[Tasks]" not in contenido
+    # Arranca oculta: la GUI en la bandeja, la consola minimizada.
+    assert len(inicio) == 2
+    assert any('Parameters: "--minimized"' in l for l in inicio)
+    assert any("runminimized" in l for l in inicio)
+    # La clave Run de la 3.7.0 se quita: arrancaría dos veces.
+    run = next(l for l in lineas if 'ValueName: "Fiscalberry"' in l)
+    assert "ValueType: none" in run and "deletevalue" in run
 
 
 def test_release_compila_y_prueba_el_instalador():
@@ -102,9 +128,10 @@ def test_instalador_espera_al_mutex_y_relanza_en_silencio():
     assert "function InitializeUninstall(): Boolean;" in contenido
     assert "CheckForMutexes(MutexFiscalberry)" in contenido
     # Relanzado del auto-updater: sin skipifsilent y solo con /RELAUNCH=1.
-    relanzar = next(l for l in contenido.splitlines() if "Check: DebeRelanzar" in l)
-    assert 'Parameters: "--minimized"' in relanzar
-    assert "skipifsilent" not in relanzar
+    consola, gui = [l for l in contenido.splitlines() if "Check: DebeRelanzar" in l]
+    assert "runminimized" in consola
+    assert 'Parameters: "--minimized"' in gui
+    assert "skipifsilent" not in consola + gui
     assert "{param:RELAUNCH|0}" in contenido
 
 
@@ -124,6 +151,22 @@ def test_release_publica_el_instalador():
 
     assert "name: fiscalberry-windows-installer" in contenido
     assert "./artifacts/FiscalberrySetup.exe" in contenido
+    assert "./artifacts/FiscalberrySetup-CLI.exe" in contenido
+
+
+def test_el_release_marca_los_zip_de_windows_para_que_nadie_los_baje():
+    """
+    No se pueden sacar todavía: los bajan solas las versiones viejas para
+    actualizarse. La etiqueta reemplaza al nombre en la página del release y no
+    cambia el link ni el nombre que busca el updater.
+    """
+    paso = _paso(RELEASE_WORKFLOW.read_text(encoding="utf-8"), "Etiquetar las descargas de Windows")
+
+    assert "continue-on-error: true" in paso
+    for archivo in ("FiscalberrySetup.exe", "FiscalberrySetup-CLI.exe",
+                    "fiscalberry-windows-gui.zip", "fiscalberry-windows-cli.zip"):
+        assert archivo in paso
+    assert paso.count("No bajar") == 2
 
 
 def test_instalador_quita_las_versiones_anteriores_y_la_ci_lo_prueba():

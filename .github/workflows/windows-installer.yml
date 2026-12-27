@@ -10,9 +10,11 @@ on:
       - "installer/**"
       - "build_tools/**"
       - "fiscalberry-gui.spec"
+      - "fiscalberry-cli.spec"
       - "requirements.txt"
       - "requirements.kivy.txt"
       - "src/fiscalberry/desktop/**"
+      - "src/fiscalberry/cli/**"
       - "src/fiscalberry/common/single_instance.py"
       - "src/fiscalberry/common/updater/**"
       # Asistente de impresoras: la prueba lee las APIs reales de Windows.
@@ -70,6 +72,11 @@ jobs:
           $env:PYTHONPATH="src"
           pyinstaller --clean -y fiscalberry-gui.spec
 
+      - name: Build Windows CLI
+        run: |
+          $env:PYTHONPATH="src"
+          pyinstaller --clean -y fiscalberry-cli.spec
+
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
@@ -82,6 +89,10 @@ jobs:
           & $iscc installer/fiscalberry.iss
           if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup finalizó con código $LASTEXITCODE"
+          }
+          & $iscc /DCLI installer/fiscalberry.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup finalizó con código $LASTEXITCODE al compilar el de la consola"
           }
 
       - name: Test Windows Installer

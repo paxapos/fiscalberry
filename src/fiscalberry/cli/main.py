@@ -14,6 +14,10 @@ from fiscalberry.common.fiscalberry_logger import setup_file_logging
 # el que corre en las Raspberry— era el único que no dejaba rastro en disco.
 setup_file_logging(role="cli")
 
+# Cuánto queda a la vista el aviso de "ya está abierto" antes de que Windows
+# cierre la ventana.
+SEGUNDOS_DE_AVISO = 10
+
 # Variable global para reintentos (estilo v1.0.26)
 cantRetries = 0
 
@@ -127,6 +131,11 @@ def main():
     # como un arranque sin confirmar de una actualización recién instalada.
     from fiscalberry.common.single_instance import acquire_single_instance_lock
     if not acquire_single_instance_lock():
+        if sys.platform == "win32":
+            print("Fiscalberry ya esta abierto en otra ventana y sigue imprimiendo.")
+            print("No hace falta abrirlo de nuevo: esta ventana se cierra sola.")
+            time.sleep(SEGUNDOS_DE_AVISO)
+            sys.exit(0)
         print("ERROR: ya hay otro Fiscalberry corriendo en esta maquina.")
         print("Detene el que esta corriendo (ej: systemctl stop fiscalberry) y volve a intentar.")
         sys.exit(1)

@@ -18,6 +18,7 @@
 | `dist\fiscalberry-gui\fiscalberry-gui.exe` | después de PyInstaller | queda firmado dentro del instalador y del zip |
 | `dist\fiscalberry-cli\fiscalberry-cli.exe` | después de PyInstaller | queda firmado dentro del zip |
 | `dist\FiscalberrySetup.exe` | después de Inno Setup | es lo que se descarga |
+| `dist\FiscalberrySetup-CLI.exe` | después de Inno Setup | es lo que se descarga en las PC sin drivers de video |
 
 Pendiente: el desinstalador (`unins000.exe`) lo genera Inno Setup dentro del
 setup al compilar. Para firmarlo hay que configurar el `SignTool` de Inno Setup
@@ -79,7 +80,8 @@ En el job de Windows de `.github/workflows/build-release.yml`:
    build falla**. Si faltan y no es obligatoria, sigue sin firmar con una
    advertencia visible (situación actual, hasta contratar el servicio).
 2. **Sign Windows GUI / CLI**: firma los ejecutables antes de empaquetarlos.
-3. **Sign Windows Installer**: firma `FiscalberrySetup.exe`.
+3. **Sign Windows Installer** y **Sign Windows CLI Installer**: firman
+   `FiscalberrySetup.exe` y `FiscalberrySetup-CLI.exe`.
 4. **Verify Authenticode signatures**
    ([`build_tools/verify-signatures.ps1`](../build_tools/verify-signatures.ps1)):
    exige firma válida, el editor esperado (`WINDOWS_SIGNING_SUBJECT`), la huella
