@@ -520,9 +520,9 @@ begin
         end;
 end;
 
-{ Borra el .zip, o el .exe y, si es una carpeta de Fiscalberry (_internal\escpos solo   }
-{ está en las nuestras), sus librerías y el respaldo del updater. Cualquier }
-{ otro archivo que haya en la carpeta queda.                                }
+{ Borra el .zip, o el .exe y, si es una carpeta de Fiscalberry              }
+{ (_internal\escpos solo está en las nuestras), sus librerías y el respaldo }
+{ del updater. Cualquier otro archivo que haya en la carpeta queda.         }
 function BorrarCopia(Ruta: String): Boolean;
 var
   Carpeta: String;
