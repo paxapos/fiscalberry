@@ -34,6 +34,7 @@ from fiscalberry.version import VERSION
 
 NUEVA = "99.0.0"
 SETUP = "FiscalberrySetup.exe"
+SETUP_CLI = "FiscalberrySetup-CLI.exe"
 
 
 @pytest.fixture
@@ -137,6 +138,22 @@ def test_guarda_y_verifica_el_setup_de_la_version_actual(aislado, monkeypatch):
     # La segunda vez no se vuelve a bajar: el archivo guardado ya verifica.
     assert installer.preparar_respaldo(VERSION) == ruta
     assert len(bajadas) == 1
+
+
+def test_el_respaldo_de_la_consola_es_su_propio_instalador(aislado, monkeypatch):
+    """Revertir la consola con el setup de la GUI dejaría a la PC sin drivers sin imprimir."""
+    _tmp, carpeta, _ = aislado
+    contenido = b"setup de consola"
+    sums = {SETUP: "1" * 64, SETUP_CLI: hashlib.sha256(contenido).hexdigest()}
+    monkeypatch.setattr(release_source, "fetch_checksums", _checksums_de(sums, []))
+    bajadas = []
+    monkeypatch.setattr(staging, "download", _descarga_falsa(contenido, bajadas))
+
+    ruta = installer.preparar_respaldo(VERSION, asset=SETUP_CLI)
+
+    assert bajadas == [
+        f"https://github.com/paxapos/fiscalberry/releases/download/v{VERSION}/{SETUP_CLI}"]
+    assert ruta == os.path.join(str(carpeta), f"FiscalberrySetup-CLI-{VERSION}.exe")
 
 
 def test_version_publicada_sin_instalador_no_tiene_respaldo(aislado, monkeypatch, caplog):
@@ -277,8 +294,17 @@ def test_tras_tres_arranques_sin_confirmar_se_reinstala_la_anterior(aislado, mon
 
 @pytest.fixture
 def gui_windows(aislado, monkeypatch):
+    return _equipo_windows(aislado, monkeypatch, install_kind.WINDOWS_INSTALLER, SETUP)
+
+
+@pytest.fixture
+def cli_windows(aislado, monkeypatch):
+    return _equipo_windows(aislado, monkeypatch, install_kind.WINDOWS_CLI_INSTALLER, SETUP_CLI)
+
+
+def _equipo_windows(aislado, monkeypatch, kind, setup):
     tmp_path, carpeta, lanzados = aislado
-    monkeypatch.setattr(install_kind, "detect", lambda: install_kind.WINDOWS_INSTALLER)
+    monkeypatch.setattr(install_kind, "detect", lambda: kind)
     monkeypatch.setattr(install_kind, "current_app_dir",
                         lambda kind: r"C:\Users\x\AppData\Local\Programs\Fiscalberry")
     monkeypatch.setattr(service, "spooler_idle", lambda: True)
@@ -296,15 +322,16 @@ def gui_windows(aislado, monkeypatch):
     monkeypatch.setattr(staging, "download", download)
 
     rel = release_source.Release(tag=f"v{NUEVA}", version=NUEVA,
-                                 assets={SETUP: {"url": "https://x/s", "size": 11}})
+                                 assets={setup: {"url": "https://x/s", "size": 11}})
     monkeypatch.setattr(release_source, "fetch_latest", lambda repo=None, session=None: rel)
     monkeypatch.setattr(release_source, "fetch_checksums",
-                        lambda r, session=None: {SETUP: "0" * 64})
+                        lambda r, session=None: {setup: "0" * 64})
 
     respaldo = carpeta / f"FiscalberrySetup-{VERSION}.exe"
     respaldo.write_bytes(b"setup actual")
+    respaldos = []
     monkeypatch.setattr(installer, "preparar_respaldo",
-                        lambda version, repo=None: str(respaldo))
+                        lambda version, repo=None, asset=None: respaldos.append(asset) or str(respaldo))
 
     def no_debe_correr(*a, **kw):
         raise AssertionError("un setup no se prueba con --selftest")
@@ -314,7 +341,20 @@ def gui_windows(aislado, monkeypatch):
     reinicios = []
     monkeypatch.setattr(service.UpdaterService, "_pedir_reinicio",
                         lambda self: reinicios.append(1))
+    monkeypatch.setattr(installer, "respaldos_pedidos", respaldos, raising=False)
     return lanzados, reinicios, str(respaldo)
+
+
+def test_la_consola_de_windows_se_actualiza_con_su_instalador(cli_windows):
+    lanzados, reinicios, respaldo = cli_windows
+
+    assert service.UpdaterService().check_once() == ("aplicado", NUEVA)
+
+    assert os.path.basename(lanzados[0][0]) == f"FiscalberrySetup-CLI-{NUEVA}.exe"
+    assert "/VERYSILENT" in lanzados[0] and "/RELAUNCH=1" in lanzados[0]
+    assert installer.respaldos_pedidos == [SETUP_CLI]
+    assert reinicios == [1]
+    assert commit_guard.read().backup == respaldo
 
 
 def test_la_gui_de_windows_se_actualiza_con_el_instalador(gui_windows):

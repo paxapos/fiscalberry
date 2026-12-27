@@ -12,18 +12,19 @@ import sys
 # Variantes soportadas.
 LINUX_GUI = "linux-gui"
 LINUX_CLI = "linux-cli"
-# La GUI de Windows ya no se actualiza con el zip: toda GUI congelada en
-# Windows usa WINDOWS_INSTALLER (FiscalberrySetup.exe), que pisa la versión
-# anterior completa, mantiene el desinstalador al día y migra las copias
-# portables a la carpeta instalada.
+# En Windows no se actualiza con los zips: la GUI y la consola congeladas usan
+# cada una su instalador, que pisa la versión anterior completa, mantiene el
+# desinstalador al día y migra las copias portables a la carpeta instalada.
 #
-# WINDOWS_GUI queda SOLO por la transición: el zip se sigue publicando para que
-# las 3.6.x (que lo buscan con su propio código) reciban el updater nuevo, y el
-# test que compara estos nombres con el workflow evita que alguien lo saque
-# antes de tiempo. detect() ya no lo devuelve.
+# WINDOWS_GUI y WINDOWS_CLI quedan SOLO por la transición: los zips se siguen
+# publicando para que las GUI 3.6.x y las consolas hasta la 3.7.0 (que los
+# buscan con su propio código) reciban el updater nuevo, y el test que compara
+# estos nombres con el workflow evita que alguien los saque antes de tiempo.
+# detect() ya no los devuelve.
 WINDOWS_GUI = "windows-gui"
-WINDOWS_INSTALLER = "windows-installer"
 WINDOWS_CLI = "windows-cli"
+WINDOWS_INSTALLER = "windows-installer"
+WINDOWS_CLI_INSTALLER = "windows-cli-installer"
 ANDROID = "android"
 # Instalada o actualizada por Google Play: la actualiza la tienda, no nosotros
 # (política de Play, y la variante de Play ni siquiera declara el permiso para
@@ -40,6 +41,7 @@ ASSET_BY_KIND = {
     WINDOWS_GUI: "fiscalberry-windows-gui.zip",
     WINDOWS_INSTALLER: "FiscalberrySetup.exe",
     WINDOWS_CLI: "fiscalberry-windows-cli.zip",
+    WINDOWS_CLI_INSTALLER: "FiscalberrySetup-CLI.exe",
     ANDROID: "fiscalberry-android-gui.apk",
     # El código del release: pip lo instala recién después de verificarlo.
     SOURCE: "fiscalberry-source.tar.gz",
@@ -52,6 +54,7 @@ BINARY_IN_ARCHIVE = {
     WINDOWS_GUI: "fiscalberry-gui.exe",
     WINDOWS_INSTALLER: "fiscalberry-gui.exe",
     WINDOWS_CLI: "fiscalberry-cli.exe",
+    WINDOWS_CLI_INSTALLER: "fiscalberry-cli.exe",
 }
 
 # Los builds son ONEDIR: el comprimido trae una CARPETA con el ejecutable y sus
@@ -143,7 +146,7 @@ def detect():
         # Instalado desde código: Raspberry, o un dev corriendo `pip install -e .`
         return SOURCE
     if sys.platform.startswith("win"):
-        return WINDOWS_INSTALLER if is_gui() else WINDOWS_CLI
+        return WINDOWS_INSTALLER if is_gui() else WINDOWS_CLI_INSTALLER
     return LINUX_GUI if is_gui() else LINUX_CLI
 
 
@@ -169,12 +172,13 @@ def app_dir_name(kind):
 
 def is_packaged(kind):
     """True si esta variante corre como binario empaquetado (no desde código)."""
-    return kind in (LINUX_GUI, LINUX_CLI, WINDOWS_GUI, WINDOWS_INSTALLER, WINDOWS_CLI)
+    return kind in (LINUX_GUI, LINUX_CLI, WINDOWS_GUI, WINDOWS_CLI,
+                    WINDOWS_INSTALLER, WINDOWS_CLI_INSTALLER)
 
 
 def uses_installer(kind):
-    """True si esta variante se actualiza corriendo FiscalberrySetup.exe."""
-    return kind == WINDOWS_INSTALLER
+    """True si esta variante se actualiza corriendo su instalador de Windows."""
+    return kind in (WINDOWS_INSTALLER, WINDOWS_CLI_INSTALLER)
 
 
 def current_executable(kind):

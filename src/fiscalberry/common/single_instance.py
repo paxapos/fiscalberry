@@ -10,7 +10,7 @@ un loop infinito de reconexión mutua (decenas de miles de desconexiones por
 hora contra el broker, y la cola de impresión nunca procesa estable).
 
 En Windows eso es lo normal y no la excepción: el instalador deja a Fiscalberry
-arrancando con la sesión (clave Run) y además hay un acceso directo. Abrirlo
+arrancando con la sesión (carpeta Inicio) y además hay un acceso directo. Abrirlo
 desde el acceso directo con la instancia del arranque ya corriendo levantaba un
 segundo proceso completo.
 

@@ -339,7 +339,7 @@ class UpdaterService:
 
     def _aplicar_instalador(self, kind, setup, release, dir_staging):
         """
-        GUI de Windows: corre FiscalberrySetup.exe, que pisa la versión
+        Windows: corre el instalador de esta variante, que pisa la versión
         anterior completa. Ver updater/installer.py.
         """
         from fiscalberry.common.updater import installer
@@ -351,7 +351,8 @@ class UpdaterService:
 
         # El respaldo se baja ANTES de mirar la cola: puede tardar, y la cola
         # tiene que estar vacía justo antes de cerrar, no un rato antes.
-        respaldo = installer.preparar_respaldo(VERSION, self._repo)
+        respaldo = installer.preparar_respaldo(
+            VERSION, self._repo, asset=install_kind.asset_name(kind))
 
         if not spooler_idle():
             logger.info("Hay impresiones pendientes: se pospone la actualización.")

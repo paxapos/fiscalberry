@@ -12,15 +12,26 @@ cambiarlos cuando sale una nueva.
 
 | Sistema | Con interfaz gráfica | Solo consola |
 | --- | --- | --- |
-| Windows | [FiscalberrySetup.exe](https://github.com/paxapos/fiscalberry/releases/latest/download/FiscalberrySetup.exe) | [fiscalberry-windows-cli.zip](https://github.com/paxapos/fiscalberry/releases/latest/download/fiscalberry-windows-cli.zip) |
+| Windows | [FiscalberrySetup.exe](https://github.com/paxapos/fiscalberry/releases/latest/download/FiscalberrySetup.exe) | [FiscalberrySetup-CLI.exe](https://github.com/paxapos/fiscalberry/releases/latest/download/FiscalberrySetup-CLI.exe) |
 | Linux | [fiscalberry-linux-gui.tar.gz](https://github.com/paxapos/fiscalberry/releases/latest/download/fiscalberry-linux-gui.tar.gz) | [fiscalberry-linux-cli.tar.gz](https://github.com/paxapos/fiscalberry/releases/latest/download/fiscalberry-linux-cli.tar.gz) |
 | Android | [fiscalberry-android-gui.apk](https://github.com/paxapos/fiscalberry/releases/latest/download/fiscalberry-android-gui.apk) | — |
 
 En Windows, descargá y ejecutá `FiscalberrySetup.exe`. Se instala para el usuario
-actual (sin pedir permisos de administrador), crea el acceso en el menú Inicio y
-queda configurado para arrancar con Windows, oculto en la bandeja del sistema. En
-el primer inicio, Fiscalberry muestra el enlace para iniciar sesión en Paxapos y
-elegir el comercio que querés vincular.
+actual (sin pedir permisos de administrador), crea accesos directos en el
+escritorio y en el menú Inicio, y queda configurado para arrancar con Windows
+(carpeta `shell:startup`), oculto en la bandeja del sistema. En el primer inicio,
+Fiscalberry muestra el enlace para iniciar sesión en Paxapos y elegir el comercio
+que querés vincular.
+
+Si la interfaz gráfica no abre porque la PC no tiene los drivers de video,
+ejecutá `FiscalberrySetup-CLI.exe`: instala la versión de consola en lugar de la
+otra, con los mismos accesos directos. Arranca minimizada con Windows y cerrar esa
+ventana sí detiene la impresión.
+
+Si la PC ya tenía una versión anterior, aunque fuera un `.exe` suelto, el ZIP o su
+carpeta, cualquiera de los dos instaladores la cierra, la reemplaza y la borra. La
+vinculación y las impresoras configuradas se conservan. Ver
+[docs/installer-windows.md](docs/installer-windows.md#versiones-anteriores).
 
 Cerrar la ventana con la X no detiene Fiscalberry: se oculta junto al reloj y
 sigue imprimiendo. Se vuelve a abrir tocando su ícono en la bandeja o abriéndolo
@@ -29,11 +40,8 @@ detenerlo de verdad, clic derecho en el ícono y **Salir (deja de imprimir)**.
 Las actualizaciones se instalan solas con el mismo instalador y conservan la
 vinculación con el comercio; desinstalarlo tampoco la borra.
 
-El ZIP de interfaz gráfica sigue disponible como alternativa portable para
-soporte técnico (al actualizarse, pasa a la versión instalada):
-[fiscalberry-windows-gui.zip](https://github.com/paxapos/fiscalberry/releases/latest/download/fiscalberry-windows-gui.zip).
-Hay que descomprimir la carpeta completa y ejecutar el binario desde adentro;
-si se mueve el ejecutable solo, no arranca.
+Los `fiscalberry-windows-*.zip` que figuran en el release no son para bajar: los
+usan las versiones viejas para actualizarse solas.
 
 Para verificar la descarga:
 [SHA256SUMS](https://github.com/paxapos/fiscalberry/releases/latest/download/SHA256SUMS)

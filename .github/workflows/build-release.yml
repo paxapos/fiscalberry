@@ -322,6 +322,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup finalizó con código $LASTEXITCODE"
           }
+          & $iscc /DCLI installer/fiscalberry.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup finalizó con código $LASTEXITCODE al compilar el de la consola"
+          }
 
       - name: Sign Windows Installer
         if: steps.firma.outputs.signed == 'true'
@@ -336,17 +340,30 @@ jobs:
           override: true
           clean_logs: true
 
+      - name: Sign Windows CLI Installer
+        if: steps.firma.outputs.signed == 'true'
+        uses: sslcom/esigner-codesign@b7f8ff36fc0de8690fbbab8e5b4421d29802f747
+        with:
+          command: sign
+          username: ${{ secrets.ES_USERNAME }}
+          password: ${{ secrets.ES_PASSWORD }}
+          credential_id: ${{ secrets.ES_CREDENTIAL_ID }}
+          totp_secret: ${{ secrets.ES_TOTP_SECRET }}
+          file_path: ${{ github.workspace }}\dist\FiscalberrySetup-CLI.exe
+          override: true
+          clean_logs: true
+
       # Editor, huella, sello de tiempo y cadena. Si algo no coincide, el
       # build falla: nunca se publica un binario con una firma inesperada.
       - name: Verify Authenticode signatures
         if: steps.firma.outputs.signed == 'true'
         run: >
           .\build_tools\verify-signatures.ps1
-          -Files dist\fiscalberry-gui\fiscalberry-gui.exe,dist\fiscalberry-cli\fiscalberry-cli.exe,dist\FiscalberrySetup.exe
+          -Files dist\fiscalberry-gui\fiscalberry-gui.exe,dist\fiscalberry-cli\fiscalberry-cli.exe,dist\FiscalberrySetup.exe,dist\FiscalberrySetup-CLI.exe
           -ExpectedSubject "${{ vars.WINDOWS_SIGNING_SUBJECT }}"
           -ExpectedThumbprint "${{ vars.WINDOWS_SIGNING_THUMBPRINT }}"
 
-      # Prueba de punta a punta del instalador: instalación limpia, selftest del
+      # Prueba de punta a punta de los instaladores: instalación limpia, selftest del
       # binario INSTALADO, actualización silenciosa con la app abierta (espera
       # al mutex y relanza con /RELAUNCH=1) y desinstalación que conserva el
       # config.ini. Ver installer/test_installer.ps1.
@@ -381,7 +398,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fiscalberry-windows-installer
-          path: dist/FiscalberrySetup.exe
+          path: |
+            dist/FiscalberrySetup.exe
+            dist/FiscalberrySetup-CLI.exe
 
   # ============================================
   # ANDROID GUI BUILD (con caché y signing)
@@ -733,6 +752,7 @@ jobs:
             ./artifacts/fiscalberry-windows-gui.zip
             ./artifacts/fiscalberry-windows-cli.zip
             ./artifacts/FiscalberrySetup.exe
+            ./artifacts/FiscalberrySetup-CLI.exe
             ./artifacts/fiscalberry-android-gui.apk
             ./artifacts/fiscalberry-source.tar.gz
             ./artifacts/SHA256SUMS
@@ -741,6 +761,25 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # En Windows se bajan los instaladores. Los zips siguen publicados solo
+      # para que las versiones viejas se actualicen solas (install_kind.py): la
+      # etiqueta es lo que muestra la página del release en lugar del nombre, y
+      # no cambia ni el link ni el nombre que busca el updater.
+      - name: Etiquetar las descargas de Windows
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          etiquetar() {
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$1\") | .id")
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$id" -f label="$2" --jq .label
+          }
+          etiquetar FiscalberrySetup.exe "FiscalberrySetup.exe (Windows)"
+          etiquetar FiscalberrySetup-CLI.exe "FiscalberrySetup-CLI.exe (Windows sin drivers de video)"
+          etiquetar fiscalberry-windows-gui.zip "No bajar: lo usan las versiones viejas para actualizarse solas (GUI)"
+          etiquetar fiscalberry-windows-cli.zip "No bajar: lo usan las versiones viejas para actualizarse solas (CLI)"
 
   # ============================================
   # COMPLETAR UN RELEASE YA PUBLICADO (Run workflow con completar_tag)
