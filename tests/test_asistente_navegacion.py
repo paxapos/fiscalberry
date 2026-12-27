@@ -14,6 +14,8 @@ Criterios de aceptación que se fijan acá:
   la pantalla en la que está.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from fiscalberry.common import onboarding
@@ -179,6 +181,7 @@ class AppFalsa:
         self.root = ScreenManagerFalso(actual, con_asistente)
         self.servicios = 0
         self.tenant = "pizzeria"
+        self._servicio = SimpleNamespace(corre_en_este_proceso=not android)
 
     def updatePropertiesWithConfig(self):
         pass

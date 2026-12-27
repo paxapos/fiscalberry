@@ -56,6 +56,22 @@ final class ArranqueDelEquipo {
     }
 
     /**
+     * Si en este arranque del equipo el servicio ya corrió o ya lo pidió el
+     * receptor. Desde Android 15 el aviso de que el equipo prendió también
+     * llega cuando la app sale de una detención forzada, sin que nadie haya
+     * reiniciado nada. Ante la duda, false. Nunca lanza.
+     */
+    static boolean yaAtendido(Context contexto) {
+        try {
+            int actual = actual(contexto);
+            return actual != SIN_DATO && anotado(contexto) == actual;
+        } catch (Throwable e) {
+            Log.w(TAG, "No se pudo saber si el equipo recién prende", e);
+            return false;
+        }
+    }
+
+    /**
      * Para el vigía, cuando Android no lo dejó iniciar el servicio: true si en
      * este arranque del equipo todavía no le tocó a nadie más, y entonces no
      * hay nada que avisar todavía. Lo contesta una sola vez por arranque; ante

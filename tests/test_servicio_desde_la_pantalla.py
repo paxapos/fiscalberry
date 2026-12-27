@@ -17,6 +17,7 @@ import types
 
 import pytest
 
+from fiscalberry.common import service_status
 from fiscalberry.ui import estado_en_pantalla as pantalla
 from fiscalberry.ui import servicio_de_impresion as modulo
 from fiscalberry.ui.servicio_de_impresion import ServicioAndroid, ServicioLocal
@@ -43,9 +44,25 @@ class Android:
         self.reloj = Reloj()
         self.estado = None
         self.inicios = 0
+        self.cortes = 0
         self.falla = None
+        # Cuánto sigue publicando después de que le piden que termine; None:
+        # está colgado y no termina nunca.
+        self.tarda_en_terminar = 6
         self.servicio = ServicioAndroid(reloj=self.reloj, lanzar=self._lanzar,
-                                        leer=lambda: self.estado, jitter=0)
+                                        cortar=self._cortar, leer=lambda: self.estado,
+                                        jitter=0, dormir=self._dormir)
+
+    def _cortar(self):
+        self.cortes += 1
+        self.estado = None
+
+    def _dormir(self, segundos):
+        self.reloj.pasan(segundos)
+        if self.tarda_en_terminar is not None and service_status.parada_pedida():
+            self.tarda_en_terminar -= segundos
+            if self.tarda_en_terminar <= 0:
+                self.estado = None
 
     def _lanzar(self):
         self.inicios += 1
@@ -54,13 +71,17 @@ class Android:
 
     def revisar(self, vinculado=True):
         resultado = self.servicio.revisar(self.servicio.leer_estado(), vinculado)
-        _esperar_los_pedidos()
+        _esperar_los_pedidos(self.servicio)
         return resultado
 
     def abrir_la_app(self):
         """Con el equipo vinculado, la app pide el servicio al abrirse."""
+        self.servicio.asegurar()
+        _esperar_los_pedidos(self.servicio)
+
+    def tocar_iniciar(self):
         self.servicio.iniciar()
-        _esperar_los_pedidos()
+        _esperar_los_pedidos(self.servicio)
 
     def publica_durante(self, segundos):
         """El servicio publica, y la pantalla lo sondea cada 2 s."""
@@ -70,11 +91,22 @@ class Android:
             self.reloj.pasan(2)
 
 
-def _esperar_los_pedidos():
-    """El pedido a Android corre en su propio hilo: se espera a que termine."""
-    for hilo in threading.enumerate():
-        if hilo.name == modulo.HILO_DEL_PEDIDO:
-            hilo.join(timeout=5)
+def _esperar_los_pedidos(servicio):
+    """
+    El pedido a Android corre en su propio hilo: se espera a que termine. Al
+    hilo del servicio, no al que se llame así en threading.enumerate(): de esa
+    lista sale un instante antes de darse por terminado, y el pedido siguiente
+    encontraba uno "en curso".
+    """
+    if servicio._hilo is not None:
+        servicio._hilo.join(timeout=5)
+
+
+@pytest.fixture(autouse=True)
+def carpeta_del_estado(monkeypatch, tmp_path):
+    monkeypatch.setattr(service_status, "_status_file_path",
+                        lambda: str(tmp_path / "service_status.json"))
+    return tmp_path
 
 
 @pytest.fixture
@@ -217,7 +249,7 @@ def test_cuando_la_pantalla_pide_el_servicio_hay_un_plazo_nuevo(android):
     assert android.revisar(vinculado=False) == (pantalla.CAIDO, None)
 
     android.servicio.iniciar()
-    _esperar_los_pedidos()
+    _esperar_los_pedidos(android.servicio)
 
     assert android.inicios == 1
     assert android.revisar() == (pantalla.INICIANDO, None)
@@ -236,7 +268,7 @@ def test_al_volver_al_frente_los_pedidos_arrancan_de_nuevo_seguidos(android):
     pedidos = android.inicios
 
     android.servicio.iniciar()
-    _esperar_los_pedidos()
+    _esperar_los_pedidos(android.servicio)
     android.reloj.pasan(ServicioAndroid.GRACIA_SECONDS)
     android.revisar()
     android.reloj.pasan(ServicioAndroid.ESPERA_MINIMA_SECONDS)
@@ -258,7 +290,7 @@ def test_el_pedido_a_android_no_corre_en_el_hilo_que_lo_hace():
     servicio.iniciar()
     servicio.iniciar()          # con uno en curso, no lanza otro
     soltar.set()
-    _esperar_los_pedidos()
+    _esperar_los_pedidos(servicio)
 
     assert len(hilos) == 1
     assert hilos[0] is not threading.current_thread()
@@ -288,6 +320,108 @@ def test_en_android_el_estado_sale_del_archivo_que_publica_el_servicio(monkeypat
 
 
 # ---------------------------------------------------------------------------
+# En Android también se detiene desde la pantalla
+#
+# Google Play exige que quien usa la app pueda detener su servicio en primer
+# plano. Y detenido es detenido: no lo vuelve a iniciar el sondeo, ni volver a
+# la app, ni abrirla de nuevo.
+# ---------------------------------------------------------------------------
+
+def test_en_android_detener_le_pide_que_termine_y_lo_espera(android):
+    """Termina él, no Android: si se está imprimiendo un ticket, sale entero."""
+    android.abrir_la_app()
+    android.publica_durante(10)
+
+    android.servicio.detener()
+
+    assert android.estado is None
+    assert android.tarda_en_terminar <= 0, "no esperó a que terminara solo"
+    assert android.revisar() == (pantalla.DETENIDO, None)
+    assert android.servicio.corriendo() is False
+
+
+def test_detenido_nada_de_la_pantalla_lo_vuelve_a_iniciar(android):
+    android.abrir_la_app()
+    android.publica_durante(10)
+    android.servicio.detener()
+    inicios = android.inicios
+
+    android.abrir_la_app()
+    for _ in range(200):
+        assert android.revisar() == (pantalla.DETENIDO, None)
+        android.reloj.pasan(2)
+
+    assert android.inicios == inicios
+
+
+def test_sigue_detenido_al_cerrar_la_app_y_volver_a_abrirla(android):
+    android.abrir_la_app()
+    android.publica_durante(10)
+    android.servicio.detener()
+
+    otra_vez = Android()
+    otra_vez.abrir_la_app()
+
+    assert otra_vez.revisar() == (pantalla.DETENIDO, None)
+    assert otra_vez.inicios == 0
+
+
+def test_iniciar_lo_vuelve_a_levantar(android):
+    android.abrir_la_app()
+    android.publica_durante(10)
+    android.servicio.detener()
+    inicios = android.inicios
+
+    android.tocar_iniciar()
+
+    assert android.inicios == inicios + 1
+    assert android.revisar() == (pantalla.INICIANDO, None)
+
+
+def test_si_no_termina_solo_lo_corta_android(android, caplog):
+    """Un servicio colgado no lee el pedido, y detenerlo tiene que andar igual."""
+    android.tarda_en_terminar = None
+    android.abrir_la_app()
+    android.publica_durante(10)
+    antes = android.reloj()
+
+    with caplog.at_level("WARNING"):
+        android.servicio.detener()
+
+    assert android.reloj() - antes == pytest.approx(ServicioAndroid.PLAZO_PARA_TERMINAR_SECONDS,
+                                                    abs=1)
+    assert android.cortes == 1
+    assert "no terminó" in caplog.text
+    assert android.revisar() == (pantalla.DETENIDO, None)
+
+
+def test_detener_uno_que_se_cayo_le_avisa_igual_a_android(android):
+    """Android puede tenerlo programado para reiniciarlo en unos segundos."""
+    android.abrir_la_app()
+    android.estado = None
+
+    android.servicio.detener()
+
+    assert android.cortes == 1
+
+
+def test_si_no_se_puede_dejar_anotado_igual_lo_detiene(android, monkeypatch, caplog):
+    def sin_espacio():
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(service_status, "pedir_parada", sin_espacio)
+    android.tarda_en_terminar = None
+    android.abrir_la_app()
+    android.publica_durante(10)
+
+    with caplog.at_level("ERROR"):
+        android.servicio.detener()
+
+    assert android.cortes == 1
+    assert "No space left" in caplog.text
+
+
+# ---------------------------------------------------------------------------
 # En un equipo real: en qué hilo se busca cada clase de Java
 #
 # El pedido se hace en otro hilo, y ahí Android no encuentra las clases propias
@@ -310,8 +444,13 @@ class _ClaseDelServicio:
     def __init__(self):
         self.pedidos = []
 
+        self.cortes = []
+
     def start(self, actividad, argumento):
         self.pedidos.append((actividad, argumento, threading.current_thread()))
+
+    def stop(self, actividad):
+        self.cortes.append((actividad, threading.current_thread()))
 
 
 @pytest.fixture
@@ -337,7 +476,7 @@ def test_en_un_equipo_real_el_pedido_de_la_pantalla_llega_a_android(equipo):
 
     assert servicio.preparar() is True
     servicio.iniciar()
-    _esperar_los_pedidos()
+    _esperar_los_pedidos(servicio)
 
     assert [(a, arg) for a, arg, _ in equipo.clase.pedidos] == [(equipo.actividad, "")]
     assert equipo.clase.pedidos[0][2] is not threading.current_thread()
@@ -351,9 +490,19 @@ def test_el_pedido_llega_aunque_lo_haga_otro_hilo(equipo):
     servicio.preparar()
 
     _en_otro_hilo(servicio.iniciar)
-    _esperar_los_pedidos()
+    _esperar_los_pedidos(servicio)
 
     assert len(equipo.clase.pedidos) == 1
+    assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
+
+
+def test_en_un_equipo_real_detenerlo_desde_otro_hilo_llega_a_android(equipo):
+    servicio = ServicioAndroid(leer=lambda: None)
+    servicio.preparar()
+
+    _en_otro_hilo(servicio.detener)
+
+    assert [actividad for actividad, _ in equipo.clase.cortes] == [equipo.actividad]
     assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
 
 
@@ -377,14 +526,14 @@ def test_sin_preparar_un_pedido_hecho_en_otro_hilo_no_busca_clases_ahi(equipo, c
 
     with caplog.at_level("WARNING"):
         _en_otro_hilo(servicio.iniciar)
-        _esperar_los_pedidos()
+        _esperar_los_pedidos(servicio)
 
     assert equipo.clase.pedidos == []
     assert equipo.jnius.busquedas == []
     assert "hilo de la pantalla" in caplog.text
 
     servicio.iniciar()
-    _esperar_los_pedidos()
+    _esperar_los_pedidos(servicio)
 
     assert len(equipo.clase.pedidos) == 1
     assert equipo.jnius.buscadas_fuera_del_hilo_principal() == []
@@ -398,7 +547,7 @@ def test_si_el_apk_no_trae_la_clase_del_servicio_queda_en_el_log_y_la_pantalla_s
     with caplog.at_level("ERROR"):
         assert servicio.preparar() is False
         servicio.iniciar()
-        _esperar_los_pedidos()
+        _esperar_los_pedidos(servicio)
 
     assert "ServiceFiscalberryservice" in caplog.text
     assert equipo.clase.pedidos == []
@@ -415,7 +564,7 @@ def test_si_android_todavia_no_armo_la_pantalla_se_prepara_en_el_pedido_siguient
 
     clase_de_la_pantalla.mActivity = equipo.actividad
     servicio.iniciar()
-    _esperar_los_pedidos()
+    _esperar_los_pedidos(servicio)
 
     assert len(equipo.clase.pedidos) == 1
 

@@ -32,6 +32,8 @@ import java.util.List;
  *
  *  - Nada en un equipo sin vincular: ni iniciar el servicio ni seguir
  *    programado.
+ *  - Nada si detuvieron el servicio desde la pantalla. Sigue programado, para
+ *    cuando lo vuelvan a iniciar.
  *  - Detener o matar al servicio. Si está colgado pero vivo no lo toca: de
  *    eso se ocupa el propio proceso (ver Autocontrol).
  *  - Insistir. Si Android no deja iniciarlo, avisa con una notificación (ver
@@ -110,6 +112,9 @@ public class Vigia extends JobService {
             JobScheduler agenda =
                     (JobScheduler) contexto.getSystemService(Context.JOB_SCHEDULER_SERVICE);
             agenda.cancel(ID_DEL_TRABAJO);
+            return;
+        }
+        if (EstadoEnDisco.detenidoPorElUsuario(carpeta)) {
             return;
         }
         // Caído es sin estado reciente y sin proceso. El estado solo no

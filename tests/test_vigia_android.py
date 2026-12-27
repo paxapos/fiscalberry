@@ -461,6 +461,59 @@ def test_si_al_prender_android_no_deja_iniciarlo_tambien_se_avisa(equipo):
 
 
 # ---------------------------------------------------------------------------
+# Lo detuvieron desde la app
+# ---------------------------------------------------------------------------
+# Google Play exige que quien usa la app pueda detener el servicio. Detenido es
+# detenido: nada lo vuelve a iniciar hasta que lo pidan o se reinicie el equipo.
+
+def test_si_lo_detuvieron_desde_la_app_el_vigia_no_lo_inicia_ni_avisa(equipo):
+    equipo.vincular()
+    equipo.lo_detuvieron()
+
+    assert android(equipo, "vigia") == ["-- vigia", "el trabajo terminó"]
+
+
+def test_detenido_el_vigia_sigue_programado_para_cuando_lo_inicien(equipo):
+    equipo.vincular()
+    equipo.lo_detuvieron()
+
+    diario = android(equipo, "ya-programado", "vigia")
+
+    assert not any("cancel" in linea for linea in diario)
+
+
+def test_una_actualizacion_no_inicia_lo_que_detuvieron(equipo):
+    """Las de Google Play llegan solas, de madrugada: nadie pidió iniciarlo."""
+    equipo.vincular()
+    equipo.lo_detuvieron()
+
+    assert not _arranques(android(equipo, "actualizacion"))
+    assert equipo.sigue_detenido()
+
+
+@pytest.mark.parametrize("prende", ["reinicio-del-equipo", "sin-numero-de-arranque"])
+def test_al_prender_el_equipo_vuelve_a_imprimir_aunque_lo_hayan_detenido(equipo, prende):
+    """Si no, quien lo detuvo una noche se encuentra a la mañana con una cocina
+    que no recibe comandas. También si Android no dice qué arranque es."""
+    equipo.vincular()
+    equipo.lo_detuvieron()
+
+    assert INICIA_EL_SERVICIO in android(equipo, prende, "boot")
+    assert not equipo.sigue_detenido()
+
+
+def test_salir_de_una_detencion_forzada_no_es_prender_el_equipo(equipo):
+    """Android 15+: al abrir una app que forzaron a detener le llega el mismo
+    aviso que al prender el equipo. Lo que habían detenido sigue detenido."""
+    equipo.vincular()
+    android(equipo, "servicio")
+    equipo.lo_detuvieron()
+
+    assert not _arranques(android(equipo, "boot"))
+    assert equipo.sigue_detenido()
+
+
+# ---------------------------------------------------------------------------
 # Al prender el equipo corren los dos: el receptor y el vigía
 # ---------------------------------------------------------------------------
 # El trabajo del vigía quedó vencido mientras el equipo estaba apagado, así que
@@ -648,6 +701,7 @@ def test_el_estado_y_el_config_se_buscan_donde_los_deja_python():
     fuente = soporte.fuente("EstadoEnDisco.java")
 
     assert '"%s"' % service_status.STATUS_FILE_NAME in fuente
+    assert 'ARCHIVO_DE_PARADA = "%s"' % service_status.STOP_FILE_NAME in fuente
     assert '"shared_prefs"' in fuente and '"Fiscalberry"' in fuente and '"config.ini"' in fuente
 
 

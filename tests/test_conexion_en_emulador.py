@@ -11,6 +11,7 @@ Fiscalberry de escritorio en tests/integracion/test_etapa_de_conexion.py.
 import configparser
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ _RAIZ = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(_RAIZ, "build_tools"))
 
 import probar_conexion_en_emulador as prueba  # noqa: E402
+from fiscalberry.common.service_status import STOP_FILE_NAME  # noqa: E402
 
 CONFIG = "/data/data/com.paxapos.fiscalberry/shared_prefs/Fiscalberry/config.ini"
 ESTADO = "/data/data/com.paxapos.fiscalberry/shared_prefs/Fiscalberry/service_status.json"
@@ -764,7 +766,7 @@ if argumentos[0] == "reboot":
 elif argumentos[0] == "install":
     print("Success")
 elif argumentos[0] == "logcat":
-    print("I python: Start application main loop\nI python: Equipo sin vincular")
+    print("I python: Start application main loop\nI python: El servicio no queda corriendo")
 elif argumentos[0] == "shell":
     comando = " ".join(argumentos[1:])
     if "ro.build.version.sdk" in comando:
@@ -823,6 +825,18 @@ def correr_el_script(tmp_path):
     return correr
 
 
+@pytest.mark.parametrize("variable", ["NO_QUEDA_CORRIENDO", "ARRANQUE"])
+def test_lo_que_el_script_busca_en_el_log_lo_escribe_el_servicio(variable):
+    def leer(*ruta):
+        with open(os.path.join(_RAIZ, *ruta), encoding="utf-8") as archivo:
+            return archivo.read()
+
+    frase = re.search(rf'^{variable}="(.+)"$', leer("build_tools", "probar_en_emulador.sh"),
+                      re.M).group(1)
+
+    assert frase in leer("src", "fiscalberry", "android", "app", "service.py")
+
+
 def _instalo(comandos):
     return any(comando.startswith("install") for comando in comandos)
 
@@ -863,3 +877,74 @@ def test_sin_la_sonda_no_se_afirma_nada_de_las_conexiones_tcp(correr_el_script):
     assert _instalo(comandos), resultado.stdout
     assert "conexiones TCP no llegan" not in resultado.stdout
     assert "no se sabe si sus conexiones TCP salen" in resultado.stdout
+
+
+# --- cerrarla del todo ---------------------------------------------------------------
+
+@pytest.mark.parametrize("veces_que_vuelve, pasa", [(2, True), (1000, False)])
+def test_si_android_la_vuelve_a_levantar_se_insiste_en_detenerla(
+        armar_etapa, veces_que_vuelve, pasa):
+    """Justo le tocaba correr al vigía: Android mata la app y enseguida
+    levanta el proceso para ese trabajo."""
+    detenciones = []
+    etapa = armar_etapa(
+        ("am force-stop", lambda comando: detenciones.append(comando) or ""),
+        (prueba._PS, lambda _: PS_CON_SERVICIO if len(detenciones) <= veces_que_vuelve
+         else PS_SIN_LA_APP))
+    if pasa:
+        etapa.equipo.detener_la_app()
+        assert len(detenciones) == veces_que_vuelve + 1
+    else:
+        with pytest.raises(prueba.Falla, match="no terminó"):
+            etapa.equipo.detener_la_app()
+
+
+# --- lo detienen desde la app --------------------------------------------------------
+
+def _lo_detienen(armar_etapa, obedece=True, vuelve_solo=False, avisa=False):
+    equipo = {"ps": PS_CON_SERVICIO, "detenido": False}
+
+    def detener(_):
+        equipo["detenido"] = True
+        if obedece:
+            equipo["ps"] = PS_SIN_LA_APP
+        return ""
+
+    def levantar(_):
+        equipo["detenido"] = False
+        return ""
+
+    def abrir(_):
+        if vuelve_solo or not equipo["detenido"]:
+            equipo["ps"] = PS_CON_SERVICIO
+        return ""
+
+    etapa = armar_etapa((f"{STOP_FILE_NAME}' || touch", detener), ("rm -f '", levantar), ("am start", abrir),
+                        ("cmd jobscheduler run", "Running job [FORCED]\n"),
+                        (prueba._PS, lambda _: equipo["ps"]),
+                        ("dumpsys notification", _notificaciones(*([(PKG, 2)] if avisa else []))))
+    conexiones = iter([[]])
+    etapa.banco.conexiones_mqtt_del_equipo = lambda: next(conexiones, ["otra"])
+    etapa.banco.publicar = lambda *_: None
+    etapa._impresos = lambda _: ["detenido-1"]
+    try:
+        etapa.lo_detienen()
+    finally:
+        assert not equipo["detenido"], "la prueba lo dejó detenido"
+    return etapa
+
+
+def test_detenido_desde_la_app_tiene_que_seguir_detenido(armar_etapa, capsys):
+    _lo_detienen(armar_etapa)
+
+    assert "no lo iniciaron el vigía ni abrir la app" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("como, falla", [
+    ({"obedece": False}, "termine al detenerlo"),
+    ({"vuelve_solo": True}, "volvió a arrancar"),
+    ({"avisa": True}, "avisó que no está imprimiendo"),
+])
+def test_un_servicio_que_no_queda_detenido_es_una_falla(armar_etapa, como, falla):
+    with pytest.raises(prueba.Falla, match=falla):
+        _lo_detienen(armar_etapa, **como)

@@ -104,6 +104,7 @@ Tres reglas ordenan todo:
 | Despertador (alarma inexacta, sin permisos) | Si el servicio muere con la pantalla apagada, el equipo se duerme antes de que Android lo reinicie (cuenta la demora con un reloj que se frena con la CPU). El servicio vivo va posponiendo la alarma; si muere, suena a los 3 a 5 min y mantiene despierto al equipo 45 s, hasta cinco veces. |
 | Vigía (`JobService` cada 15 min, persistente) | Si el servicio murió y Android no lo reinició (gestores de batería de fabricante), lo levanta. Desde Android 12, con la app en segundo plano no puede: notifica. |
 | Botón «Reanudar» en ese aviso | Vuelve a iniciar el servicio con un toque, sin abrir la app: tocar una notificación es de los pocos casos en que Android 12+ lo permite. Con la batería «Restringida» no sale: ahí hay que cambiar el ajuste. |
+| Botón «Detener servicio» | Lo contrario de todo lo anterior, y Google Play lo exige: detenido desde la app, ninguna de estas capas lo vuelve a iniciar hasta que toquen «Iniciar servicio» o se reinicie el equipo ([cómo funciona](conexion-y-estado-del-servicio.md#detenerlo-en-android)). |
 | Notificación con estado y cartel en la pantalla | Si algo impide imprimir (falta un permiso, batería «Restringida», sin internet), alguien del local se entera sin abrir un log. |
 | Spooler durable + confirmación al broker después de guardar | Un ticket no se pierde por un corte ni por un reinicio; lo que llega mientras el equipo está caído se imprime al volver. |
 

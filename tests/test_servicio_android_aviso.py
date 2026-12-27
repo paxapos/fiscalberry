@@ -631,7 +631,7 @@ class _Salud:
 
 
 @pytest.fixture
-def seguimiento():
+def seguimiento(monkeypatch):
     equipo = type("Equipo", (), {})()
     equipo.notificacion = _NotificacionFalsa()
     equipo.config = _Config()
@@ -639,6 +639,8 @@ def seguimiento():
     equipo.estado = None
     equipo.ahora = 1000.0
     equipo.desvinculaciones = []
+    equipo.parada = False
+    monkeypatch.setattr(service, "parada_pedida", lambda: equipo.parada)
     equipo.seguimiento = service.Seguimiento(
         equipo.notificacion, service.Vinculacion(lambda: equipo.config), equipo.salud,
         lambda: equipo.desvinculaciones.append(equipo.ahora),
@@ -758,6 +760,18 @@ def test_la_vinculacion_se_revisa_espaciado_porque_relee_el_config(seguimiento):
     assert seguimiento.desvinculaciones == []
 
 
+def test_si_lo_detienen_desde_la_app_lo_ve_en_la_vuelta_siguiente(seguimiento):
+    """La persona está mirando «Deteniendo…»: no espera a la consulta de la
+    vinculación, que es cada medio minuto."""
+    seguimiento.seguimiento.dar_una_vuelta()
+    assert seguimiento.desvinculaciones == []
+
+    seguimiento.parada = True
+    seguimiento.seguimiento.dar_una_vuelta()
+
+    assert seguimiento.desvinculaciones == [1000.0]
+
+
 def test_cuando_el_equipo_se_desvincula_avisa(seguimiento):
     seguimiento.config.vinculado = False
 
@@ -823,7 +837,7 @@ def test_si_no_se_puede_cortar_los_servicios_al_desvincular_queda_en_el_log(segu
     def cortar():
         raise RuntimeError("no se pudo detener")
 
-    seguimiento.seguimiento._al_desvincular = cortar
+    seguimiento.seguimiento._terminar = cortar
     seguimiento.config.vinculado = False
     seguimiento.ahora += 30
 

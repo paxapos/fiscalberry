@@ -492,9 +492,6 @@
                 height: dp(54)
                 spacing: 0
 
-                # Iniciar/detener: solo en escritorio. En Android la impresión
-                # corre en el servicio en primer plano (otro proceso) y este botón
-                # no lo detiene.
                 Button:
                     text: "Deteniendo…" if app.deteniendo_servicio else ("Detener servicio" if app.serviceRunning else "Iniciar servicio")
                     font_size: '15sp'
@@ -504,10 +501,7 @@
                     background_color: 0, 0, 0, 0
                     color: 1, 1, 1, 1
                     disabled_color: 1, 1, 1, 1
-                    size_hint_x: 1 if app.service_toggle_available else None
-                    width: 0
-                    opacity: 1 if app.service_toggle_available else 0
-                    disabled: app.deteniendo_servicio or not app.service_toggle_available
+                    disabled: app.deteniendo_servicio
                     on_press: app.on_toggle_service()
                     canvas.before:
                         Color:
@@ -519,7 +513,7 @@
 
                 Widget:
                     size_hint_x: None
-                    width: dp(14) if app.service_toggle_available else 0
+                    width: dp(14)
 
                 Button:
                     text: "Ver Logs"

@@ -41,6 +41,10 @@ REQUEST_FILE_NAME = "service_request.json"
 RESPONSE_FILE_NAME = "service_response.json"
 REQUEST_MAX_AGE_SECONDS = 30
 
+# Está mientras alguien haya detenido el servicio desde la pantalla de Android.
+# También lo mira el Java (EstadoEnDisco.detenidoPorElUsuario).
+STOP_FILE_NAME = "detenido_por_el_usuario"
+
 
 def _status_file_path():
     from fiscalberry.common.Configberry import Configberry
@@ -128,6 +132,31 @@ def clear_status():
 
 def _ruta_junto_al_estado(nombre):
     return os.path.join(os.path.dirname(_status_file_path()), nombre)
+
+
+def pedir_parada():
+    """
+    Deja dicho que el servicio de Android tiene que terminar y no volver a
+    iniciarse. Vale hasta que alguien toque «Iniciar servicio» o se reinicie el
+    equipo.
+    """
+    path = _ruta_junto_al_estado(STOP_FILE_NAME)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8"):
+        pass
+
+
+def parada_pedida():
+    return os.path.exists(_ruta_junto_al_estado(STOP_FILE_NAME))
+
+
+def levantar_parada():
+    try:
+        os.unlink(_ruta_junto_al_estado(STOP_FILE_NAME))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.error(f"No se pudo borrar que el servicio estaba detenido: {e}")
 
 
 def pedir_al_servicio(comando):

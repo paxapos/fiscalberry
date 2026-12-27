@@ -9,6 +9,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
+import java.io.File;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
@@ -107,7 +108,9 @@ public class Despertador extends BroadcastReceiver {
             @Override
             public void run() {
                 try {
-                    if (EstadoEnDisco.equipoVinculado(EstadoEnDisco.carpeta(contexto))) {
+                    File carpeta = EstadoEnDisco.carpeta(contexto);
+                    if (EstadoEnDisco.equipoVinculado(carpeta)
+                            && !EstadoEnDisco.detenidoPorElUsuario(carpeta)) {
                         Log.i(TAG, "El servicio de impresión dejó de correr: equipo despierto "
                                 + "mientras Android lo reinicia (vez " + vez + ")");
                         // Por si esta no alcanza: con varias muertes seguidas o poca

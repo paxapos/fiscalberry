@@ -51,6 +51,8 @@ de arranque, sin vigía y sin avisos. En un equipo que lo tiene instalado:
   que queda es el motivo de salida que el servicio copia al log la próxima vez
   que arranca (Android 11+).
 - **Si el servicio se cuelga**, nadie lo reinicia.
+- **Si lo detuvieron con el botón**, reiniciar el equipo no lo vuelve a
+  habilitar: hay que tocar «Iniciar servicio».
 
 Las mejoras de conexión (Socket.IO, MQTT, reintentos, estado en pantalla) son
 Python compartido y sí le llegan, desde la versión siguiente a v3.7.0: los APK de
@@ -130,6 +132,7 @@ de Android. No usa alarmas exactas ni ninguna biblioteca.
 - **Qué no hace**:
   - Nada en un equipo sin vincular. Si el equipo se desvincula, el vigía deja
     de estar programado.
+  - Nada si detuvieron el servicio desde la pantalla.
   - Detener o matar al servicio. A uno colgado pero vivo (el proceso existe y
     no escribe su estado) no lo toca: de eso se ocupa el autocontrol.
   - Insistir: un intento por pasada.
@@ -315,6 +318,9 @@ pasarela, el broker y la impresora), no de lo que la app dice de sí misma:
   ese caso se toca «Reanudar» y tiene que volver sin abrir la app. En Android 7.0 el comando para correrlo a mano
   no se lo permite a root, así que la prueba lo corre como `shell`; si ahí
   tampoco se puede, esa parte solo se informa;
+- detenido como lo deja el botón «Detener servicio», termina y no lo vuelven a
+  iniciar ni el vigía ni forzar la detención y abrir la app; al iniciarlo de nuevo imprime lo que llegó
+  mientras tanto;
 - MQTT por TLS con una CA propia: no se presenta a un broker cuyo certificado no
   firmó la CA que mandó el servidor, y con la CA correcta se conecta e imprime.
 
@@ -401,8 +407,9 @@ repositorio:
 - **Servicio en primer plano** (`connectedDevice`): Play pide describir para
   qué se usa y un video corto mostrándolo (la app recibiendo una comanda e
   imprimiendo con la pantalla apagada). Conviene contar ahí que el servicio
-  muestra una notificación fija mientras corre y que la app avisa con otra si
-  deja de imprimir.
+  muestra una notificación fija mientras corre, que la app avisa con otra si
+  deja de imprimir, y que se detiene con el botón «Detener servicio» (Google lo
+  exige y conviene que el video lo muestre).
 - **La batería, el vigía y el autocontrol no suman nada que declarar**: la app no
   pide quedar fuera del ahorro de batería ni usa alarmas exactas. Si el permiso
   `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` volviera a aparecer en el manifest (por

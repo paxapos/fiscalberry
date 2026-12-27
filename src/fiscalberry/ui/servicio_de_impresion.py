@@ -9,7 +9,8 @@ Hay dos formas de tenerlo, y la pantalla las usa igual:
   - `ServicioAndroid`: el servicio es otro proceso (el servicio en primer plano
     de Android), dueño de Socket.IO y de MQTT. La pantalla solo lee el estado
     que publica en un archivo y, si deja de publicarlo, le pide a Android que
-    lo inicie. Nunca abre conexiones propias.
+    lo inicie. Nunca abre conexiones propias. Si lo detienen desde la pantalla
+    queda detenido, también al cerrar la app y volver a abrirla.
 
 Nada de lo que hace falta para correr el servicio se importa hasta que se lo
 inicia en este proceso: en Android no se carga nunca.
@@ -18,6 +19,7 @@ inicia en este proceso: en Android no se carga nunca.
 import threading
 import time
 
+from fiscalberry.common import service_status
 from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.reintentos import Reintentos
 from fiscalberry.ui.estado_en_pantalla import CAIDO, DETENIDO, INICIANDO
@@ -40,7 +42,8 @@ def _crear_controlador():
 class ServicioLocal:
     """El servicio dentro de este proceso (escritorio)."""
 
-    se_detiene_desde_la_pantalla = True
+    # Termina con la app: al cerrarla hay que detenerlo.
+    corre_en_este_proceso = True
 
     def __init__(self, crear_controlador=_crear_controlador):
         self._crear_controlador = crear_controlador
@@ -88,6 +91,10 @@ class ServicioLocal:
                 logger.error(f"No se pudo preparar el servicio de impresión: {e}")
                 return False
             return True
+
+    def asegurar(self):
+        """Al abrir la app: que esté corriendo."""
+        self.iniciar()
 
     def iniciar(self):
         """Inicia el servicio en otro hilo. Si ya corre, no hace nada."""
@@ -137,9 +144,10 @@ class ServicioLocal:
 HILO_DEL_PEDIDO = "servicio-android-inicio"
 
 
-def _preparar_el_pedido_a_android():
+def _preparar_los_pedidos_a_android():
     """
-    Devuelve la función que le pide a Android el servicio en primer plano.
+    Devuelve dos funciones: la que le pide a Android el servicio en primer
+    plano y la que le pide que lo termine.
 
     El servicio está declarado en buildozer como `fiscalberryservice`, y
     python-for-android le genera la clase `<paquete>.ServiceFiscalberryservice`.
@@ -147,37 +155,40 @@ def _preparar_el_pedido_a_android():
     Solo desde el hilo principal. pyjnius busca cada clase la primera vez que
     se la nombra, y Android solo encuentra las propias de la app en un hilo
     suyo, como el principal: en uno creado por Python la búsqueda falla
-    siempre. Una vez encontradas pyjnius las recuerda, así que la función que
-    se devuelve se puede llamar desde cualquier hilo.
+    siempre. Una vez encontradas pyjnius las recuerda, así que las funciones
+    que se devuelven se pueden llamar desde cualquier hilo.
     """
     from jnius import autoclass
 
     PythonActivity = autoclass("org.kivy.android.PythonActivity")
     actividad = PythonActivity.mActivity
     if actividad is None:
-        raise RuntimeError("todavía no hay una pantalla de Android desde la cual iniciarlo")
+        raise RuntimeError("todavía no hay una pantalla de Android desde la cual pedirlo")
     Servicio = autoclass(f"{actividad.getPackageName()}.ServiceFiscalberryservice")
 
-    def lanzar():
+    def pantalla():
         actividad = PythonActivity.mActivity
         if actividad is None:
-            raise RuntimeError("no hay una pantalla de Android desde la cual iniciarlo")
+            raise RuntimeError("no hay una pantalla de Android desde la cual pedirlo")
+        return actividad
+
+    def lanzar():
         # Pedirlo con el servicio ya corriendo no hace nada.
-        Servicio.start(actividad, "")
+        Servicio.start(pantalla(), "")
 
-    return lanzar
+    def cortar():
+        # Con el servicio ya terminado solo anula el reinicio que Android
+        # tuviera pendiente.
+        Servicio.stop(pantalla())
 
-
-def _leer_estado_publicado():
-    from fiscalberry.common.service_status import read_status
-
-    return read_status()
+    return lanzar, cortar
 
 
 class ServicioAndroid:
     """El servicio en primer plano de Android, que corre en otro proceso."""
 
-    se_detiene_desde_la_pantalla = False
+    # Sigue imprimiendo con la app cerrada.
+    corre_en_este_proceso = False
 
     # Cuánto se le da a un pedido de inicio para que el servicio publique su
     # primer estado. Arrancar el proceso (desempaquetar, importar) lleva
@@ -190,12 +201,18 @@ class ServicioAndroid:
     # Cuánto tiene que publicar sin cortes para que la próxima caída vuelva a
     # la espera mínima. Uno que arranca y se cae enseguida no la reinicia.
     ESTABLE_SECONDS = 60
+    # Cuánto se espera a que el servicio termine solo (ve el pedido en segundos
+    # y espera al ticket que se esté imprimiendo) antes de que lo corte Android.
+    PLAZO_PARA_TERMINAR_SECONDS = 30
 
-    def __init__(self, reloj=time.monotonic, lanzar=None, leer=None, jitter=0.2):
+    def __init__(self, reloj=time.monotonic, lanzar=None, cortar=None,
+                 leer=None, jitter=0.2, dormir=time.sleep):
         self._reloj = reloj
-        # La función que le hace el pedido a Android; None hasta `preparar`.
+        self._dormir = dormir
+        # Las funciones que le hacen los pedidos a Android; None hasta `preparar`.
         self._lanzar = lanzar
-        self._leer = leer or _leer_estado_publicado
+        self._cortar = cortar
+        self._leer = leer or service_status.read_status
         self._esperas = Reintentos(minimo=self.ESPERA_MINIMA_SECONDS,
                                    maximo=self.ESPERA_MAXIMA_SECONDS, jitter=jitter)
         # Desde cuándo publica sin cortes; None si no está publicando.
@@ -214,10 +231,10 @@ class ServicioAndroid:
 
     def preparar(self):
         """
-        Deja listo el pedido de inicio. Devuelve True si quedó listo.
+        Deja listos los pedidos a Android. Devuelve True si quedaron listos.
 
-        Solo lo prepara en el hilo principal, que es donde Android encuentra
-        las clases de la app (ver `_preparar_el_pedido_a_android`). De paso
+        Solo los prepara en el hilo principal, que es donde Android encuentra
+        las clases de la app (ver `_preparar_los_pedidos_a_android`). De paso
         queda resuelta la clase de la pantalla de Android, que usan los demás
         hilos de la app: los márgenes, los avisos y compartir el registro.
         """
@@ -227,9 +244,9 @@ class ServicioAndroid:
             if threading.current_thread() is not threading.main_thread():
                 return False
             try:
-                self._lanzar = _preparar_el_pedido_a_android()
+                self._lanzar, self._cortar = _preparar_los_pedidos_a_android()
             except Exception as e:
-                logger.error(f"No se pudo preparar el inicio del servicio de impresión: {e}")
+                logger.error(f"No se pudieron preparar los pedidos a Android para el servicio: {e}")
                 return False
             return True
 
@@ -241,6 +258,7 @@ class ServicioAndroid:
         """
         Lo llama el sondeo de la pantalla con el estado recién leído. Devuelve
         None si el servicio está publicando; si no, `(motivo, reinicio_en)`.
+        Uno que detuvieron desde la pantalla queda como está.
 
         Un servicio que no publica está caído, salvo que la pantalla lo acabe
         de pedir: ahí se le da el plazo de gracia. En un equipo vinculado se
@@ -261,6 +279,8 @@ class ServicioAndroid:
                 return None
 
             self._publica_desde = None
+            if service_status.parada_pedida():
+                return DETENIDO, None
             arrancando = (self._pedido_en is not None
                           and ahora - self._pedido_en < self.GRACIA_SECONDS)
             if arrancando and self._pedido_por_la_pantalla:
@@ -275,14 +295,23 @@ class ServicioAndroid:
                 self._proximo_inicio = ahora + self._esperas.proxima_espera()
             return CAIDO, (None if arrancando else self._proximo_inicio - ahora)
 
+    def asegurar(self):
+        """
+        Al abrir la app y cada vez que vuelve al frente, que es cuando Android
+        deja iniciar el servicio: que esté corriendo, salvo que lo hayan
+        detenido.
+        """
+        if not service_status.parada_pedida():
+            self.iniciar()
+
     def iniciar(self):
         """
-        La pantalla pide el servicio: al abrir, al vincular el equipo y cada
-        vez que vuelve al frente, que es cuando Android deja iniciarlo. Si no
+        Lo piden: tocaron «Iniciar servicio» o vincularon el equipo. Si no
         publica dentro del plazo de gracia, los pedidos del sondeo arrancan
         de nuevo desde la espera mínima.
         """
         with self._lock:
+            service_status.levantar_parada()
             self._proximo_inicio = None
             self._esperas.reiniciar()
             self._pedir(self._reloj(), por_la_pantalla=True)
@@ -313,7 +342,27 @@ class ServicioAndroid:
             logger.warning(f"Android no inició el servicio de impresión: {e}")
 
     def detener(self):
-        """Desde la pantalla no se detiene: el servicio maneja su propia vida."""
+        """
+        Detiene el servicio y espera a que termine: no llamar desde el hilo de
+        la pantalla. Termina él, así no corta un ticket por la mitad. Si no lo
+        hace a tiempo (está colgado) lo termina Android.
+        """
+        try:
+            service_status.pedir_parada()
+        except OSError as e:
+            logger.error(f"No se pudo dejar anotado que detuvieron el servicio: {e}")
+        vence = self._reloj() + self.PLAZO_PARA_TERMINAR_SECONDS
+        while self._leer() is not None:
+            if self._reloj() >= vence:
+                logger.warning("El servicio de impresión no terminó a tiempo: lo termina Android.")
+                break
+            self._dormir(0.5)
+        try:
+            if self.preparar():
+                self._cortar()
+        except Exception as e:
+            logger.error(f"Android no terminó el servicio de impresión: {e}")
+        service_status.clear_status()
 
     def reiniciar(self):
         """El reinicio remoto lo atiende el propio servicio."""

@@ -285,7 +285,8 @@ resto de la pantalla no la conoce:
 | --- | --- | --- |
 | Estado | `ServiceController.estado()` más el de impresión | `service_status.read_status()` |
 | Iniciar | `start()` en un hilo de este proceso | le pide a Android el servicio en primer plano, en otro hilo |
-| Detener y reiniciar | sí (`stop_for_gui()`; espera al ticket en vuelo) | no hacen nada: el servicio maneja su propia vida |
+| Detener | `stop_for_gui()`; espera al ticket en vuelo | le deja el pedido en un archivo y espera a que termine (ver "Detenerlo en Android") |
+| Reiniciar | detener e iniciar | no hace nada: el reinicio remoto lo atiende el propio servicio |
 
 En Android la pantalla nunca arma un `ServiceController`, un `FiscalberrySio`
 ni un cliente MQTT: del camino de impresión no carga nada. Lo único que abre es
@@ -366,11 +367,29 @@ Estado ausente o viejo quiere decir que el servicio no está corriendo.
     de nuevo desde el espaciado mínimo: volver al frente es el momento en que
     Android deja iniciarlo.
   - En un equipo sin vincular no se pide nada.
-- **Escritorio**: "Servicio detenido", con el botón "Iniciar servicio". No se
-  inicia solo: lo detuvo quien está frente a la pantalla. Mientras se detiene
-  (espera al ticket que se esté imprimiendo, hasta 10 s) dice "Deteniendo el
+- **Detenido desde la pantalla** (en los dos): "Servicio detenido", con el botón
+  "Iniciar servicio". No se inicia solo: lo detuvo quien está frente a la
+  pantalla. Mientras se detiene (espera al ticket que se esté imprimiendo, hasta
+  10 s en escritorio y 30 s en Android) dice "Deteniendo el
   servicio…" aunque las conexiones sigan arriba, y el botón queda sin efecto
   hasta que termina: dos pedidos de detener nunca corren a la par.
+
+### Detenerlo en Android
+
+Google Play exige que quien usa la app pueda detener su servicio en primer
+plano. El botón "Detener servicio" pide confirmación y deja el archivo
+`detenido_por_el_usuario` al lado del `config.ini` (`service_status.pedir_parada()`).
+
+- **El servicio** lo ve en su próxima vuelta de seguimiento (5 s), termina el
+  ticket en curso y se detiene. Si en 30 s no terminó
+  (`ServicioAndroid.PLAZO_PARA_TERMINAR_SECONDS`), lo termina Android.
+- **Mientras el archivo esté**, no lo inicia nada: ni el sondeo, ni abrir la app
+  o volver a ella, ni el vigía, ni una actualización de la app.
+- **Lo borran** el botón "Iniciar servicio", vincular el equipo y prender el
+  equipo. Esto último es a propósito: si no, quien lo detuvo una noche se
+  encontraría a la mañana con una cocina que no recibe comandas. Desde Android
+  15 el aviso de que el equipo prendió también llega al abrir la app después de
+  forzar su detención: eso no lo borra (`ArranqueDelEquipo.yaAtendido()`).
 
 ### La pantalla de logs
 

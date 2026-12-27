@@ -488,16 +488,17 @@ fi
 # ---------------------------------------------------------------------------
 etapa "Sin vincular, una actualización no deja el servicio corriendo"
 adb logcat -c || true
-antes="$(veces "Equipo sin vincular")"
+NO_QUEDA_CORRIENDO="El servicio no queda corriendo"
+antes="$(veces "$NO_QUEDA_CORRIENDO")"
 # Reinstalar encima es, para Android, una actualización: mata la app y avisa
 # MY_PACKAGE_REPLACED. No se vuelve a abrir la pantalla.
 instalar || falla "no se pudo reinstalar el APK"
-if esperar 300 aparece "Equipo sin vincular" "$antes"; then
+if esperar 300 aparece "$NO_QUEDA_CORRIENDO" "$antes"; then
     bien "el sistema inició el servicio y el servicio vio que el equipo no está vinculado"
 else
     en_logcat "iniciado por android.intent.action.MY_PACKAGE_REPLACED" \
         || echo "  aviso: BootReceiver no registró el aviso de actualización"
-    falla "tras la actualización el servicio no arrancó (o no informó 'Equipo sin vincular')"
+    falla "tras la actualización el servicio no arrancó (o no informó '$NO_QUEDA_CORRIENDO')"
 fi
 servicio_detenido() { ! proceso_vivo "$PROCESO_SERVICIO"; }
 if esperar 90 servicio_detenido; then

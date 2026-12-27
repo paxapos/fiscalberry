@@ -201,6 +201,19 @@ def test_iniciado_por_la_app_sin_vincular_tampoco_se_queda(servicio):
     assert pasos[-1] == "detenido"
 
 
+def test_detenido_desde_la_app_termina_sin_conectarse(servicio, monkeypatch):
+    """Si estaba colgado, su propio control lo mata y Android lo reinicia: tiene
+    que ver que lo habían detenido y no volver a imprimir."""
+    servicio["adoptado"] = [True]
+    monkeypatch.setattr(service, "parada_pedida", lambda: True)
+
+    service.run_service_logic()
+
+    pasos = servicio["pasos"]
+    assert "servicios" not in pasos and "cpu" not in pasos
+    assert pasos[-1] == "detenido"
+
+
 def test_avisarle_a_android_es_lo_ultimo_que_hace(servicio):
     """python-for-android mata el proceso apenas Android destruye el servicio:
     lo que quede por hacer después del stopSelf puede no llegar a hacerse."""
