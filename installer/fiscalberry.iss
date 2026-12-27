@@ -169,9 +169,12 @@ begin
             not EmpiezaCon(Ruta, ExpandConstant('{localappdata}\Fiscalberry\'));
 end;
 
+{ El desinstalador al lado solo lo tiene la instalada: así no se la confunde }
+{ con una vieja aunque la ruta venga escrita de otra forma (JUANPE~1).       }
 function EsDeEstaInstalacion(Ruta: String): Boolean;
 begin
-  Result := EmpiezaCon(Ruta, AddBackslash(ExpandConstant('{app}')));
+  Result := EmpiezaCon(Ruta, AddBackslash(ExpandConstant('{app}'))) or
+            FileExists(AddBackslash(ExtractFileDir(Ruta)) + 'unins000.exe');
 end;
 
 procedure AnotarCopia(Ruta: String);
@@ -192,24 +195,27 @@ end;
 { La ruta viene vacía si se abrió como administrador.                       }
 procedure ProcesosAbiertos(Lista: TStringList);
 var
-  Wmi, Procesos, Proceso: Variant;
-  I: Integer;
-  Sesion, Ruta: String;
+  Localizador, Wmi, Procesos, Proceso: Variant;
+  I, Sesion, Pid: Integer;
+  Ruta: String;
 begin
   Lista.Clear;
   try
-    Wmi := CreateOleObject('WbemScripting.SWbemLocator').ConnectServer('.', 'root\CIMV2');
+    Localizador := CreateOleObject('WbemScripting.SWbemLocator');
+    Wmi := Localizador.ConnectServer('.', 'root\CIMV2');
     Procesos := Wmi.ExecQuery('SELECT SessionId FROM Win32_Process WHERE ProcessId = ' + IntToStr(GetCurrentProcessId()));
-    Sesion := IntToStr(Procesos.ItemIndex(0).SessionId);
-    Procesos := Wmi.ExecQuery('SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name LIKE ''fiscalberry%.exe'' AND SessionId = ' + Sesion);
+    Proceso := Procesos.ItemIndex(0);
+    Sesion := Proceso.SessionId;
+    Procesos := Wmi.ExecQuery('SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name LIKE ''fiscalberry%.exe'' AND SessionId = ' + IntToStr(Sesion));
     for I := 0 to Procesos.Count - 1 do
     begin
       Proceso := Procesos.ItemIndex(I);
       Ruta := '';
       if not VarIsNull(Proceso.ExecutablePath) then
         Ruta := Proceso.ExecutablePath;
+      Pid := Proceso.ProcessId;
       if (Ruta = '') or EsEjecutableDeFiscalberry(Ruta) then
-        Lista.Add(IntToStr(Proceso.ProcessId) + '=' + Ruta);
+        Lista.Add(IntToStr(Pid) + '=' + Ruta);
     end;
   except
     Log('No se pudieron leer los programas abiertos: ' + GetExceptionMessage);
@@ -225,17 +231,21 @@ begin
   try
     ProcesosAbiertos(Lista);
     for I := 0 to Lista.Count - 1 do
-      AnotarCopia(Copy(Lista[I], Pos('=', Lista[I]) + 1, MaxInt));
+      AnotarCopia(Copy(Lista[I], Pos('=', Lista[I]) + 1, Length(Lista[I])));
   finally
     Lista.Free;
   end;
 end;
 
 function DestinoDelAcceso(Lnk: String): String;
+var
+  Shell, Acceso: Variant;
 begin
   Result := '';
   try
-    Result := CreateOleObject('WScript.Shell').CreateShortcut(Lnk).TargetPath;
+    Shell := CreateOleObject('WScript.Shell');
+    Acceso := Shell.CreateShortcut(Lnk);
+    Result := Acceso.TargetPath;
   except
     Log('No se pudo leer el acceso directo ' + Lnk + ': ' + GetExceptionMessage);
   end;
@@ -375,7 +385,7 @@ begin
     ProcesosAbiertos(Lista);
     for I := 0 to Lista.Count - 1 do
     begin
-      Ruta := Copy(Lista[I], Pos('=', Lista[I]) + 1, MaxInt);
+      Ruta := Copy(Lista[I], Pos('=', Lista[I]) + 1, Length(Lista[I]));
       if EsDeEstaInstalacion(Ruta) then
         Continue;
       Result := Result + 1;
@@ -411,7 +421,7 @@ end;
 procedure ActualizarAccesos();
 var
   Lista: TStringList;
-  Acceso: Variant;
+  Shell, Acceso: Variant;
   Carpeta, I: Integer;
 begin
   Lista := TStringList.Create;
@@ -428,7 +438,8 @@ begin
           DeleteFile(Lista[I])
         else
         try
-          Acceso := CreateOleObject('WScript.Shell').CreateShortcut(Lista[I]);
+          Shell := CreateOleObject('WScript.Shell');
+          Acceso := Shell.CreateShortcut(Lista[I]);
           Acceso.TargetPath := ExpandConstant('{app}\{#AppExeName}');
           Acceso.WorkingDirectory := ExpandConstant('{app}');
           Acceso.IconLocation := ExpandConstant('{app}\{#AppExeName}') + ',0';
@@ -523,7 +534,11 @@ begin
   Copias := TStringList.Create;
   { Antes de esperar: el updater de una copia suelta se está cerrando, y con }
   { el programa abierto se sabe dónde está.                                 }
-  BuscarCopias();
+  try
+    BuscarCopias();
+  except
+    Log('No se pudieron buscar todas las versiones anteriores: ' + GetExceptionMessage);
+  end;
   if Copias.Count > 0 then
     Log('Fiscalberry que ya hay en esta PC (versión anterior o esta misma): ' + Copias.CommaText);
   Result := PedirQueSeCierre(WizardSilent(), 'instalación');
@@ -554,7 +569,11 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
+  try
     QuitarAnteriores();
+  except
+    Log('No se pudieron quitar todas las versiones anteriores: ' + GetExceptionMessage);
+  end;
 end;
 
 function InitializeUninstall(): Boolean;
