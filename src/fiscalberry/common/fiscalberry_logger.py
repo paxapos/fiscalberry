@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import logging
 
@@ -83,12 +84,27 @@ def getLogger(name=None):
     return Logger
 
 LOG_FILE_NAME = "fiscalberry.log"
+# En Android la pantalla y el servicio de impresión son dos procesos, y un
+# archivo rotativo no se puede compartir entre procesos: cuando uno rota, el
+# otro sigue escribiendo en el archivo ya renombrado y al rato rota el nuevo, y
+# las líneas del servicio terminan donde nadie las mira. Cada proceso escribe el
+# suyo. El servicio se queda con el nombre de siempre, que es el que leen los
+# scripts y soporte.
+LOG_FILE_NAME_PANTALLA_ANDROID = "fiscalberry-ui.log"
+ROL_DEL_SERVICIO = "service"
 _file_handler = None
 
 # Por qué no hay log en archivo, si es que no lo hay. Sin consola —el .exe de
 # Windows— este error no tenía a dónde ir: el usuario se quedaba sin ningún
 # rastro de lo que pasó Y sin manera de enterarse de que no lo había.
 _motivo_sin_archivo = None
+
+# Cómo empieza un registro (ver el formato en setup_file_logging): la fecha, el
+# rol y el PID del proceso, y el nivel. La fecha sola no alcanza: un mensaje de
+# varias líneas puede traer líneas que empiezan con una (el rastro de una caída
+# anterior, por ejemplo).
+_COMIENZO_DE_REGISTRO = re.compile(
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[[^\]]+:\d+\] [A-Z]+ ")
 
 
 def _log_dir():
@@ -97,8 +113,19 @@ def _log_dir():
     return os.path.join(os.path.dirname(Configberry().getConfigFIle()), "logs")
 
 
+def _nombre_del_archivo(role):
+    from fiscalberry.common.updater.install_kind import is_android
+
+    if is_android() and role != ROL_DEL_SERVICIO:
+        return LOG_FILE_NAME_PANTALLA_ANDROID
+    return LOG_FILE_NAME
+
+
 def getServiceLogFilePath():
-    """Ruta del log en archivo (la escriben tanto la UI como el servicio)."""
+    """
+    Ruta del log principal: el único en escritorio y, en Android, el del
+    servicio de impresión. La devuelve aunque el archivo todavía no exista.
+    """
     try:
         return os.path.join(_log_dir(), LOG_FILE_NAME)
     except Exception:
@@ -113,8 +140,10 @@ def setup_file_logging(role="app", level=logging.INFO):
     proceso y sus logs —los que importan para diagnosticar por qué no imprime—
     no quedan en ningún lado que el usuario pueda ver desde la app.
 
-    Ambos procesos escriben el mismo archivo; por eso cada línea lleva el rol y
-    el PID. Es idempotente: llamarla dos veces no duplica handlers.
+    En Android cada proceso escribe su archivo (ver
+    LOG_FILE_NAME_PANTALLA_ANDROID); en escritorio hay uno solo. Cada línea
+    lleva el rol y el PID. Es idempotente: llamarla dos veces no duplica
+    handlers.
     """
     global _file_handler, _motivo_sin_archivo
 
@@ -126,7 +155,7 @@ def setup_file_logging(role="app", level=logging.INFO):
 
         directorio = _log_dir()
         os.makedirs(directorio, exist_ok=True)
-        ruta = os.path.join(directorio, LOG_FILE_NAME)
+        ruta = os.path.join(directorio, _nombre_del_archivo(role))
 
         handler = RotatingFileHandler(
             ruta, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
@@ -162,6 +191,66 @@ def motivo_sin_log_en_archivo():
     return _motivo_sin_archivo
 
 
+def hay_log_en_archivo():
+    """True si este proceso ya está escribiendo su log en un archivo."""
+    return _file_handler is not None
+
+
+def _logs_de_fiscalberry(ruta):
+    """
+    Los archivos que hay que leer para mostrar `ruta`. Si es un registro de
+    Fiscalberry son los de todos los procesos que escriben en esa carpeta, el
+    del servicio primero; cualquier otro archivo se lee solo.
+    """
+    carpeta, nombre = os.path.split(ruta)
+    if nombre not in (LOG_FILE_NAME, LOG_FILE_NAME_PANTALLA_ANDROID):
+        return [ruta] if os.path.exists(ruta) else []
+    candidatos = [os.path.join(carpeta, n)
+                  for n in (LOG_FILE_NAME, LOG_FILE_NAME_PANTALLA_ANDROID)]
+    return [c for c in candidatos if os.path.exists(c)]
+
+
+def _leer_final(ruta, max_bytes):
+    tamanio = os.path.getsize(ruta)
+    with open(ruta, "rb") as fh:
+        if tamanio > max_bytes:
+            fh.seek(tamanio - max_bytes)
+            # Descartar la primera línea, casi seguro cortada al medio.
+            fh.readline()
+        datos = fh.read()
+    return datos.decode("utf-8", errors="replace")
+
+
+def comienzo_de_registro(linea):
+    """
+    La fecha y hora de `linea` si con ella empieza un registro; None si es la
+    continuación de un mensaje de varias líneas (una traza).
+    """
+    comienzo = _COMIENZO_DE_REGISTRO.match(linea)
+    return comienzo.group(1) if comienzo else None
+
+
+def _juntar_por_hora(textos, max_bytes):
+    """
+    Las líneas de varios registros en el orden en que pasaron. La continuación
+    de un mensaje (una traza) va pegada al comienzo de su registro; con la
+    misma hora, primero las del primer registro.
+    """
+    lineas = []
+    for orden, texto in enumerate(textos):
+        hora = ""
+        for numero, linea in enumerate(texto.splitlines()):
+            hora = comienzo_de_registro(linea) or hora
+            lineas.append((hora, orden, numero, linea))
+    lineas.sort(key=lambda entrada: entrada[:3])
+
+    datos = "".join(linea + "\n" for _, _, _, linea in lineas).encode("utf-8")
+    if len(datos) > max_bytes:
+        datos = datos[len(datos) - max_bytes:]
+        datos = datos[datos.find(b"\n") + 1:]
+    return datos.decode("utf-8", errors="replace")
+
+
 def readLogTail(max_bytes=16384, path=None):
     """
     Devuelve el FINAL del log (por defecto 16 KB).
@@ -169,22 +258,21 @@ def readLogTail(max_bytes=16384, path=None):
     Nunca el archivo entero: la UI refresca cada segundo y el archivo rota
     recién al llegar a 1 MB. Volcar todo eso en un Label de Kivy genera una
     textura enorme en cada refresco y tumba la app.
+
+    En Android el registro de Fiscalberry son dos archivos, el del servicio y
+    el de la pantalla: se devuelven juntos, ordenados por hora.
     """
     ruta = path or getLogFilePath()
-    if not ruta or not os.path.exists(ruta):
+    rutas = _logs_de_fiscalberry(ruta) if ruta else []
+    if not rutas:
         # Una pantalla de registro vacía no distingue "todavía no pasó nada" de
         # "el log nunca se pudo abrir". Si fue lo segundo, decirlo.
         return _motivo_sin_archivo or ""
 
     try:
-        tamanio = os.path.getsize(ruta)
-        with open(ruta, "rb") as fh:
-            if tamanio > max_bytes:
-                fh.seek(tamanio - max_bytes)
-                # Descartar la primera línea, casi seguro cortada al medio.
-                fh.readline()
-            datos = fh.read()
-        return datos.decode("utf-8", errors="replace")
+        if len(rutas) == 1:
+            return _leer_final(rutas[0], max_bytes)
+        return _juntar_por_hora([_leer_final(r, max_bytes) for r in rutas], max_bytes)
     except Exception as e:
         return f"Error al leer log: {e}"
 
@@ -193,12 +281,14 @@ def getLogFilePath():
     """
     Devuelve la ruta del archivo de log a mostrar en la UI.
 
-    Prioriza el log propio de Fiscalberry (que incluye los del proceso del
-    servicio); si todavía no existe, cae al log de Kivy.
+    Prioriza el log propio de Fiscalberry, el del servicio primero; si todavía
+    no existe ninguno, cae al log de Kivy.
     """
     propio = getServiceLogFilePath()
-    if propio and os.path.exists(propio):
-        return propio
+    if propio:
+        existentes = _logs_de_fiscalberry(propio)
+        if existentes:
+            return existentes[0]
 
     try:
         # Intentar obtener la ruta del log desde Kivy Logger
@@ -229,7 +319,7 @@ def getLogFilePath():
         latest_log = max(log_files, key=os.path.getmtime)
         return latest_log
         
-    except Exception as e:
+    except Exception:
         # Si falla (ej: no instalado kivy), retornamos None
         # El caller (GUI) debe manejar el None
         return None

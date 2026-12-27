@@ -4,8 +4,12 @@
 #   build_tools/probar_en_emulador.sh <app.apk> [carpeta_de_salida]
 #
 # La usa .github/workflows/android-play.yml, pero sirve igual con cualquier
-# emulador o equipo conectado por adb (necesita `adb root`, o sea una imagen
-# que no sea "Google Play").
+# emulador conectado por adb que cumpla dos cosas:
+#
+#   - `adb root`, o sea una imagen que no sea "Google Play";
+#   - arrancado con `-dns-server 192.0.2.1`, una dirección que no contesta. Sin
+#     eso la app podría registrar equipos de prueba en el servidor de PaxaPos,
+#     y el script no la instala.
 #
 # Comprueba lo que ningún test de escritorio puede comprobar:
 #
@@ -16,21 +20,33 @@
 #   3. que en un equipo VINCULADO el servicio arranca solo después de REINICIAR
 #      el equipo (BOOT_COMPLETED → BootReceiver), sin que nadie abra la app;
 #   4. que vuelve solo después de una ACTUALIZACIÓN (MY_PACKAGE_REPLACED);
-#   5. que si el proceso del servicio muere con la app en segundo plano y sin el
-#      permiso de "sin restricciones de batería", la app no queda cerrándose con
-#      error una y otra vez (Android 12+ no la deja volver a primer plano);
-#   6. que si justo después de actualizar alguien abre la app, la pantalla y
+#   5. que si el proceso del servicio muere con la app hace rato en segundo
+#      plano, vuelve solo y a primer plano, también la segunda y la tercera vez;
+#   6. que si el servicio se cuelga (el proceso vive y no avanza) se reinicia
+#      solo y deja en el log dónde se colgó;
+#   7. que si justo después de actualizar alguien abre la app, la pantalla y
 #      el servicio no desempaquetan el código Python los dos a la vez;
-#   7. que la pantalla abre con el servicio ya corriendo, y ninguno de los dos
+#   8. que la pantalla abre con el servicio ya corriendo, y ninguno de los dos
 #      procesos deja afuera al otro;
-#   8. y que con la app abierta varios minutos, sin red, nada se cae ni Android
+#   9. que con la app abierta varios minutos, sin red, nada se cae ni Android
 #      se reinicia, y cuánta memoria, hilos y archivos abiertos usa cada proceso
-#      al empezar y al terminar (lo que crece sin parar es una pérdida).
+#      al empezar y al terminar (lo que crece sin parar es una pérdida);
+#  10. y que, ya con red, el servicio se conecta a Socket.IO y a MQTT, imprime,
+#      y vuelve solo de cada falla (servidor caído, red muda, proceso muerto,
+#      equipo en reposo): build_tools/probar_conexion_en_emulador.py, contra
+#      los servidores de build_tools/servidores_de_prueba levantados en esta
+#      máquina. Necesita python3 con python-socketio, aiohttp y paho-mqtt, y
+#      mosquitto. Con SIN_CONEXION=1 esa etapa no se corre.
 #
-# El emulador queda SIN red a propósito: la app no vinculada intentaría
-# registrarse contra el servidor de PaxaPos en cada corrida. De paso se prueba
-# que arranca sin conexión. La vinculación se simula escribiendo un comercio de
-# mentira en el config.ini de la app (por eso hace falta `adb root`).
+# Todo corre sin "sin restricciones de batería", como queda la app al instalarla.
+#
+# El emulador queda SIN red a propósito hasta la última etapa: la app no
+# vinculada intentaría registrarse contra el servidor de PaxaPos en cada
+# corrida. De paso se prueba que arranca sin conexión. La vinculación se simula
+# escribiendo en el config.ini de la app (por eso hace falta `adb root`) un
+# tenant de mentira y, como servidor, una dirección que no contesta. En la
+# última etapa la red vuelve, pero el emulador sigue sin poder resolver nombres
+# de Internet y la app se apunta a esta máquina por su dirección.
 #
 # Deja en la carpeta de salida capturas de pantalla y el logcat de cada etapa, y
 # a la salida un resumen de lo que hace falta para entender una falla.
@@ -42,6 +58,9 @@ SALIDA="${2:-emulador}"
 PKG="com.paxapos.fiscalberry"
 PROCESO_UI="$PKG"
 PROCESO_SERVICIO="$PKG:service_fiscalberryservice"
+
+AQUI="$(cd "$(dirname "$0")" && pwd)"
+PYTHON="${PYTHON:-python3}"
 
 mkdir -p "$SALIDA"
 FALLAS=0
@@ -131,7 +150,7 @@ agrandar_logcat() { adb logcat -G 16M >/dev/null 2>&1 || true; }
 guardar_logcat() {
     adb logcat -d > "$SALIDA/logcat-$1.txt" 2>/dev/null || true
     # Lo de Python y lo nuestro, aparte: el logcat entero son miles de líneas.
-    grep -E "python|Fiscalberry|$PKG|AndroidRuntime|ActivityManager.*(fiscalberry|ANR)" \
+    grep -E "python|Fiscalberry|$PKG|AndroidRuntime|ANR in|ActivityManager.*(fiscalberry|ANR)" \
         "$SALIDA/logcat-$1.txt" > "$SALIDA/logcat-$1-app.txt" 2>/dev/null || true
 }
 
@@ -146,18 +165,68 @@ resumen_de() {
     grep -E "ActivityManager.*($PKG|ANR in)|ActivityTaskManager.*$PKG|FATAL EXCEPTION|Fatal signal|AndroidRuntime|WATCHDOG|Watchdog|Scheduling restart|ForegroundService|not allowed|system_server|lowmemorykiller|Zygote *:" \
         "$archivo" | grep -v "avc: " | tail -n 50
     echo "--- $1: la app ---"
-    grep -E " (python|fiscalberryservice|FiscalberryService|FiscalberryBoot|FiscalberryUnpack) *: " "$archivo" \
+    grep -E " (python|fiscalberryservice|FiscalberryService|FiscalberryBoot|FiscalberryUnpack|FiscalberryVigia|FiscalberryDespertador|FiscalberryAutocontrol|FiscalberryAvisos|FiscalberryEstado) *: " "$archivo" \
         | grep -v -E "DEBUG|Checking pattern|avc: " | tail -n 70
 }
 captura() { adb exec-out screencap -p > "$SALIDA/$1.png" 2>/dev/null || true; }
 
-# hay_red: ¿el equipo resuelve un nombre de Internet? (`ping` muestra la
-# dirección en su primera línea aunque después nadie le conteste).
-hay_red() { adb shell "ping -c 1 -W 3 example.com 2>&1" 2>/dev/null | con "^PING "; }
-# cortar_la_red: Wi-Fi y datos apagados, y modo avión, que se mantienen al
-# reiniciar. Se comprueba: en el emulador de Android 16 apagar el Wi-Fi y los
-# datos no alcanzó, y la app llegó al servidor. El workflow además arranca el
-# emulador con un DNS que no contesta.
+# Reservada para documentación: ahí no hay nadie.
+DIRECCION_QUE_NO_CONTESTA="192.0.2.1"
+
+# no_resuelve_nombres: ¿`ping` dijo que no pudo con un nombre de Internet? Sin
+# nombres, la app no llega a PaxaPos. Que no diga nada no prueba que no
+# resuelva. Lo que dijo queda en PING.
+PING=""
+no_resuelve_nombres() {
+    PING="$(adb shell "ping -c 1 -W 3 example.com 2>&1" 2>/dev/null | tr -d '\r')"
+    con -E '^([^ ]*/)?ping: .*example\.com' <<< "$PING"
+}
+# seguro_que_no_resuelve: lo mismo, con otra oportunidad si adb no contestó bien.
+seguro_que_no_resuelve() {
+    local intento
+    for intento in 1 2 3; do
+        no_resuelve_nombres && return 0
+        sleep 5
+    done
+    return 1
+}
+
+# llega_al_anfitrion: ¿una conexión TCP abierta desde el equipo llega a esta
+# máquina (10.0.2.2 para el emulador)? Lo dice quien la recibe, no el equipo:
+# que no resuelva nombres no prueba que la red esté cortada. La "sonda" es una
+# impresora de mentira que anota lo que le mandan. Que no llegue nada solo dice
+# algo si antes, con la red prendida, llegó (SONDA_SIRVE).
+SONDA_EVENTOS="$SALIDA/sonda.jsonl"
+PUERTO_SONDA=""
+PID_SONDA=""
+SONDA_SIRVE=0
+levantar_sonda() {
+    PUERTO_SONDA="$("$PYTHON" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' 2>/dev/null)"
+    [ -n "$PUERTO_SONDA" ] || return 1
+    "$PYTHON" "$AQUI/servidores_de_prueba/impresora.py" --puerto "$PUERTO_SONDA" \
+        --eventos "$SONDA_EVENTOS" >/dev/null 2>&1 &
+    PID_SONDA=$!
+    trap 'kill "$PID_SONDA" 2>/dev/null' EXIT
+    sleep 1
+    kill -0 "$PID_SONDA" 2>/dev/null && return 0
+    PID_SONDA=""
+    return 1
+}
+llega_al_anfitrion() {
+    [ -n "$PID_SONDA" ] || return 1
+    local marca="sonda-$$-$RANDOM-$SECONDS"
+    # En segundo plano y con su propio límite: el nc de Android 7 no termina
+    # solo, ni cuando del otro lado ya le cerraron la conexión.
+    timeout 30 "$ADB" shell "echo $marca | nc -w 3 10.0.2.2 $PUERTO_SONDA >/dev/null 2>&1 & sleep 2; kill -9 \$! 2>/dev/null" >/dev/null 2>&1
+    sleep 1
+    grep -q -- "$marca" "$SONDA_EVENTOS" 2>/dev/null
+}
+
+# cortar_la_red: Wi-Fi y datos apagados, y modo avión. Se comprueba: en el
+# emulador de Android 16 apagar el Wi-Fi y los datos no alcanzó, y la app llegó
+# al servidor; y en el de Android 7 la red vuelve sola al reiniciar. Cortada
+# quiere decir que no resuelve nombres y que sus conexiones TCP no llegan a
+# ningún lado. El workflow además arranca el emulador con un DNS que no contesta.
 cortar_la_red() {
     local intento
     for intento in 1 2 3 4; do
@@ -167,7 +236,8 @@ cortar_la_red() {
         adb shell settings put global airplane_mode_on 1 >/dev/null 2>&1 || true
         adb shell am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true >/dev/null 2>&1 || true
         sleep 5
-        hay_red || return 0
+        no_resuelve_nombres || continue
+        llega_al_anfitrion || return 0
     done
     return 1
 }
@@ -185,27 +255,52 @@ etapa() {
 # el equipo, Android se reinició solo: algo lo tiró o lo dejó colgado.
 SISTEMA=""
 anotar_sistema() { SISTEMA="$(pid_de system_server)"; }
+# bloqueo_de_android <logcat>: si a Android lo reinició un error propio de
+# Android 11. Al abrir una app justo cuando se actualiza, dos hilos de
+# system_server piden los mismos dos candados en distinto orden
+# (LoadedApk.updateApplicationInfo y LoadedApk.createOrUpdateClassLoaderLocked)
+# y su Watchdog lo termina. Le puede pasar a cualquier app.
+bloqueo_de_android() {
+    con "WATCHDOG KILLING SYSTEM PROCESS" "$1" \
+        && con "Watchdog:.*LoadedApk.updateApplicationInfo" "$1" \
+        && con "Watchdog:.*LoadedApk.createOrUpdateClassLoaderLocked" "$1"
+}
 # sistema_estable <etapa del logcat>
 sistema_estable() {
     local ahora; ahora="$(pid_de system_server)"
     [ -n "$ahora" ] && [ -n "$SISTEMA" ] || return 0
     [ "$ahora" = "$SISTEMA" ] && return 0
-    falla "Android se reinició solo durante la etapa '$1' (system_server $SISTEMA -> $ahora)"
-    resumen_de "$1"
+    if bloqueo_de_android "$SALIDA/logcat-$1.txt"; then
+        echo "  aviso: Android se reinició solo durante la etapa '$1' por un error suyo (ver bloqueo_de_android)"
+    else
+        falla "Android se reinició solo durante la etapa '$1' (system_server $SISTEMA -> $ahora)"
+        resumen_de "$1"
+    fi
     SISTEMA="$ahora"
 }
 
+# no_dormirse: que la CPU del emulador no se suspenda aunque ninguna app la
+# retenga. En la imagen de Android 7, después de suspenderse y despertar, adb no
+# contesta más (también sin Fiscalberry instalado) y la corrida no puede seguir.
+# Las imágenes más nuevas ya vienen con este mismo candado del kernel puesto.
+no_dormirse() { adb shell 'echo emulator_wake_lock > /sys/power/wake_lock' >/dev/null 2>&1 || true; }
+
 arranque_completo() { [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; }
 
-# reinstalar: instala el APK encima del que está, que para Android es una
-# actualización (mata la app y avisa MY_PACKAGE_REPLACED). Recién reiniciado, el
+# instalar: instala el APK, también encima del que está, que para Android es una
+# actualización (mata la app y avisa MY_PACKAGE_REPLACED). Recién arrancado, el
 # emulador de Android 7 puede tardar minutos en atender una instalación, o no
-# atenderla nunca: más margen que a los demás comandos, y un segundo intento.
-reinstalar() {
-    local intento
+# atenderla nunca: más margen que a los demás comandos, y un segundo intento. Si
+# Android rechaza el APK no se insiste: se muestra el motivo.
+# -g: concede los permisos que piden diálogo, para que ninguno tape la pantalla.
+instalar() {
+    local intento respuesta="$SALIDA/instalacion.txt"
     for intento in 1 2; do
-        LIMITE_ADB=240 adb install -r -g "$APK" >/dev/null 2>&1 && return 0
-        echo "  aviso: la reinstalación no terminó (intento $intento de 2)"
+        LIMITE_ADB=240 adb install -r -g "$APK" > "$respuesta" 2>&1
+        con "^Success" "$respuesta" && return 0
+        sed 's/^/    /' "$respuesta"
+        con "Failure" "$respuesta" && return 1
+        echo "  aviso: la instalación no terminó (intento $intento de 2)"
         responde || return 1
         sleep 10
     done
@@ -227,7 +322,7 @@ terminar() {
     [ -n "$LOG_DE_LA_APP" ] && adb shell "cat '$LOG_DE_LA_APP' 2>/dev/null" > "$SALIDA/fiscalberry.log" 2>/dev/null
 
     paso "Errores en el registro"
-    local etapas="pantalla sin-vincular reinicio actualizacion sin-permiso-de-bateria abrir-al-actualizar abierta"
+    local etapas="pantalla sin-vincular reinicio actualizacion segundo-plano colgado abrir-al-actualizar abierta conexion"
     local nombre archivo terminado trazas reinicios
     for nombre in $etapas; do
         archivo="$SALIDA/logcat-$nombre.txt"
@@ -236,10 +331,16 @@ terminar() {
             grep -A25 "FATAL EXCEPTION" "$archivo" | head -60
             falla "excepción fatal de Android en la etapa '$nombre'"
         fi
-        # Que Python termine es un error, salvo en dos etapas: sin vincular el
-        # servicio termina a propósito, y sin permiso de batería lo mata la prueba.
-        terminado="FATAL ERROR in|Python for android ended"
-        case "$nombre" in sin-vincular|sin-permiso-de-bateria) terminado="FATAL ERROR in" ;; esac
+        # La pantalla o el servicio que dejan de contestarle a Android ("la
+        # aplicación no responde"): es la pantalla trabada que ve el usuario.
+        if grep -E "ANR in $PKG|Input dispatching timed out.*$PKG" "$archivo" > "$SALIDA/.anr" 2>/dev/null; then
+            head -n 5 "$SALIDA/.anr" | cut -c1-300 | sed 's/^/    /'
+            falla "la app dejó de responder (ANR) en la etapa '$nombre'"
+        fi
+        # Que Python termine es un error, salvo donde termina a propósito: sin
+        # vincular; y donde la prueba mata o detiene el servicio.
+        terminado="La pantalla de Fiscalberry no pudo abrir|Python for android ended"
+        case "$nombre" in sin-vincular|segundo-plano|colgado|conexion) terminado="La pantalla de Fiscalberry no pudo abrir" ;; esac
         if grep -qE "$terminado" "$archivo"; then
             grep -B30 -E "$terminado" "$archivo" | grep python | tail -45
             falla "Python terminó con error en la etapa '$nombre'"
@@ -254,10 +355,10 @@ terminar() {
         fi
         # El servicio reintenta solo cuando sus tareas se caen; que haya pasado
         # no es una falla, pero conviene verlo.
-        reinicios="$(grep -c "Error en servicio" "$archivo" || true)"
+        reinicios="$(grep -c "Los servicios se detuvieron" "$archivo" || true)"
         if [ "${reinicios:-0}" -gt 0 ]; then
             echo "  aviso: en '$nombre' el servicio reinició sus tareas $reinicios vez/veces:"
-            grep "Error en servicio" "$archivo" | tail -n 3 | cut -c1-240 | sed 's/^/    /'
+            grep "Los servicios se detuvieron" "$archivo" | tail -n 3 | cut -c1-240 | sed 's/^/    /'
         fi
         trazas="$(grep -c "Traceback (most recent call last)" "$archivo" || true)"
         if [ "${trazas:-0}" -gt 0 ]; then
@@ -298,9 +399,32 @@ desbloquear
 anotar_sistema
 
 # Sin red: ver el comentario de arriba. Si no se puede cortar, no se instala la
-# app: registraría equipos de prueba en el servidor.
+# app: registraría equipos de prueba en el servidor. Y cortarla no alcanza,
+# porque puede volver sola al reiniciar el equipo: tampoco se instala si, con la
+# red todavía prendida, el emulador resuelve nombres de Internet.
+if levantar_sonda; then
+    if esperar 60 llega_al_anfitrion; then
+        SONDA_SIRVE=1
+    else
+        echo "  aviso: con la red prendida, las conexiones TCP del emulador no llegan a esta máquina"
+    fi
+else
+    echo "  aviso: no se pudo levantar la sonda de red (¿falta $PYTHON?)"
+fi
+if ! seguro_que_no_resuelve; then
+    echo "  \`ping example.com\` dijo: ${PING:-(nada)}"
+    falla "no es seguro que el emulador no llegue a Internet: no se instala la app. Hay que arrancarlo con -dns-server $DIRECCION_QUE_NO_CONTESTA"
+    echo
+    echo "RESULTADO: $FALLAS falla/s en Android API $API"
+    exit 1
+fi
 if cortar_la_red; then
-    bien "el emulador quedó sin red (no resuelve nombres de Internet)"
+    if [ "$SONDA_SIRVE" -eq 1 ]; then
+        bien "el emulador quedó sin red (no resuelve nombres y sus conexiones TCP no llegan a esta máquina)"
+    else
+        bien "el emulador no resuelve nombres de Internet"
+        echo "  aviso: sin una sonda que ande, no se sabe si sus conexiones TCP salen"
+    fi
 else
     adb shell 'dumpsys connectivity 2>/dev/null | grep -m1 -i "Active default network"; ip -o -4 addr show 2>/dev/null | grep -v " lo "' 2>/dev/null | sed 's/^/    /'
     falla "no se pudo dejar el emulador sin red: no se instala la app"
@@ -311,17 +435,19 @@ fi
 
 # ---------------------------------------------------------------------------
 etapa "Instalación"
-# -g: concede los permisos que piden diálogo, para que ninguno tape la pantalla.
-if adb install -g "$APK" 2>&1 | tee "$SALIDA/instalacion.txt" | con "^Success"; then
+if instalar; then
     bien "el APK instala en Android API $API"
 else
-    cat "$SALIDA/instalacion.txt"
     falla "el APK no instala en Android API $API"
     exit 1
 fi
-# Como si el usuario ya hubiera aceptado "sin restricciones de batería": si no,
-# el diálogo del sistema tapa la app en la captura.
-adb shell dumpsys deviceidle whitelist "+$PKG" >/dev/null 2>&1 || true
+# Toda la corrida va sin "sin restricciones de batería": la app tiene que andar
+# sin que nadie toque un ajuste. Desde Android 12 es además la situación en la que
+# menos se le permite a una app en segundo plano.
+adb shell dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1 || true
+if adb shell dumpsys deviceidle whitelist 2>/dev/null | con -F ",$PKG,"; then
+    falla "la app quedó con \"sin restricciones de batería\": la corrida no probaría lo que tiene que probar"
+fi
 
 # ---------------------------------------------------------------------------
 etapa "La pantalla arranca"
@@ -365,7 +491,7 @@ adb logcat -c || true
 antes="$(veces "Equipo sin vincular")"
 # Reinstalar encima es, para Android, una actualización: mata la app y avisa
 # MY_PACKAGE_REPLACED. No se vuelve a abrir la pantalla.
-reinstalar || falla "no se pudo reinstalar el APK"
+instalar || falla "no se pudo reinstalar el APK"
 if esperar 300 aparece "Equipo sin vincular" "$antes"; then
     bien "el sistema inició el servicio y el servicio vio que el equipo no está vinculado"
 else
@@ -391,20 +517,30 @@ sistema_estable sin-vincular
 
 # ---------------------------------------------------------------------------
 etapa "Vinculación simulada"
-if [ -n "$CONFIG" ]; then
-    # Un comercio de mentira: alcanza para que la app se considere vinculada.
-    # Sin red no llega a ningún servidor; el servicio queda reintentando.
-    if adb shell "cat '$CONFIG'" | con -F "[Paxaprinter]"; then
-        falla "el equipo recién instalado ya tiene una sección [Paxaprinter] en $CONFIG"
-    fi
-    adb shell "printf '\n[Paxaprinter]\ntenant = emulador-ci\n' >> '$CONFIG'"
-    if adb shell "cat '$CONFIG'" | con "emulador-ci"; then
-        bien "equipo vinculado a un comercio de prueba"
-    else
-        falla "no se pudo escribir la vinculación de prueba en $CONFIG"
-    fi
-else
+# Un tenant de mentira: alcanza para que la app se considere vinculada. Y otro
+# servidor: vinculada, la app se registra apenas arranca, y con el reinicio que
+# viene la red puede volver. El servicio queda reintentando. Se escribe sobre el
+# mismo archivo, que así conserva dueño, permisos y etiqueta.
+SERVIDOR_DE_MENTIRA="http://$DIRECCION_QUE_NO_CONTESTA"
+leer_config() { adb shell "cat '$CONFIG'" 2>/dev/null | tr -d '\r'; }
+if [ -z "$CONFIG" ]; then
     falla "sin config.ini no se puede simular la vinculación"
+    terminar
+fi
+original="$(leer_config)"
+if con -F "[Paxaprinter]" <<< "$original"; then
+    falla "el equipo recién instalado ya tiene una sección [Paxaprinter] en $CONFIG"
+fi
+{
+    sed -E "s|^[[:space:]]*sio_host[[:space:]]*[=:].*|sio_host = $SERVIDOR_DE_MENTIRA|" <<< "$original"
+    printf '\n[Paxaprinter]\ntenant = emulador-ci\n'
+} | adb shell "cat > '$CONFIG'"
+escrito="$(leer_config)"
+if con -xF "tenant = emulador-ci" <<< "$escrito" && con -xF "sio_host = $SERVIDOR_DE_MENTIRA" <<< "$escrito"; then
+    bien "equipo vinculado a un tenant de prueba y apuntado a una dirección que no contesta"
+else
+    falla "no se pudo escribir la vinculación de prueba en $CONFIG"
+    terminar
 fi
 
 ARRANQUE="Comercio adoptado. Iniciando servicios"
@@ -427,9 +563,15 @@ else
     agrandar_logcat
     desbloquear
     anotar_sistema
-    if hay_red; then
-        falla "después del reinicio el emulador volvió a tener red: no se sigue"
+    if ! seguro_que_no_resuelve; then
+        falla "después del reinicio no es seguro que el emulador no llegue a Internet (\`ping example.com\` dijo: ${PING:-nada}): no se sigue"
         terminar
+    fi
+    if llega_al_anfitrion; then
+        echo "  aviso: con el reinicio el emulador volvió a tener red (sus conexiones TCP salen): se la corta de nuevo"
+        # No es una falla: sin nombres la app no llega a ningún servidor, que es
+        # lo que estas etapas necesitan. En el emulador de Android 7 no hay caso.
+        cortar_la_red || echo "  aviso: no se pudo; el emulador sigue sin resolver nombres y la prueba sigue"
     fi
     if esperar 300 servicio_arranco_vinculado; then
         bien "el servicio de impresión arrancó solo tras el reinicio"
@@ -447,7 +589,7 @@ sistema_estable reinicio
 etapa "Vinculado: después de una actualización el servicio vuelve solo"
 adb logcat -c || true
 antes="$(veces "$ARRANQUE")"
-reinstalar || falla "no se pudo reinstalar el APK"
+instalar || falla "no se pudo reinstalar el APK"
 if esperar 300 servicio_arranco_vinculado; then
     bien "el servicio de impresión volvió solo tras la actualización"
 else
@@ -459,40 +601,121 @@ guardar_logcat actualizacion
 sistema_estable actualizacion
 
 # ---------------------------------------------------------------------------
-etapa "Vinculado, sin permiso de batería: el servicio muere con la app en segundo plano"
+etapa "Vinculado: el servicio muere con la app hace rato en segundo plano"
 # El servicio es "sticky": si su proceso muere, Android lo vuelve a levantar por
-# su cuenta. Desde Android 12 una app en segundo plano no puede pasar un servicio
-# a primer plano, salvo excepciones; la que tiene esta app es "sin restricciones
-# de batería", que el usuario puede no haber dado. Android puede entonces no
-# dejarlo volver: lo que NO puede pasar es que la app quede cerrándose con error
-# una y otra vez (android_src/.../FiscalberryService.java).
-adb shell dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1 || true
+# su cuenta, y desde Android 12 ese reinicio no cuenta como un arranque en
+# segundo plano. Lo inició la actualización, no una pantalla. Se espera más de un
+# minuto porque recién salida de la pantalla la app tiene unos segundos de gracia,
+# y se lo mata más de una vez porque lo que se mata después es ya un reinicio.
 adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
 sleep 5
+adb shell input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true
+sleep 70
+no_dormirse
 adb logcat -c || true
+en_primer_plano() {
+    adb shell dumpsys activity services "$PKG" 2>/dev/null | con "isForeground=true"
+}
+SONO_LA_ALARMA="FiscalberryDespertador: El servicio de impresión dejó de correr"
+veces_que_sono() { adb logcat -d 2>/dev/null | sed 's/FiscalberryDespertador *:/FiscalberryDespertador:/' | grep -cF -- "$SONO_LA_ALARMA"; }
+# Python arrancó de nuevo: se mira el archivo, que cuenta. En logcat la línea de
+# la muerte anterior sigue estando.
+volvio() {
+    proceso_vivo "$PROCESO_SERVICIO" && [ "$(veces "$ARRANQUE")" -gt "$antes" ]
+}
+for muerte in 1 2 3; do
+    antes="$(veces "$ARRANQUE")"
+    sonaron="$(veces_que_sono)"
+    PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
+    if [ -z "$PID_SERVICIO" ]; then
+        falla "el servicio no estaba corriendo antes de matarlo (vez $muerte)"
+        break
+    fi
+    desde=$SECONDS
+    adb shell kill -9 "$PID_SERVICIO" >/dev/null 2>&1 || true
+    if esperar 120 volvio && esperar 20 en_primer_plano; then
+        tardo=$((SECONDS - desde))
+        como="sin la alarma"
+        [ "$(veces_que_sono)" -gt "$sonaron" ] && como="con la alarma"
+        bien "Android volvió a levantar el servicio en primer plano (vez $muerte, $tardo s, $como)"
+    else
+        falla "el servicio murió en segundo plano y no volvió a primer plano (vez $muerte)"
+        break
+    fi
+    sleep 10
+done
+proceso_vivo "$PROCESO_SERVICIO" || falla "el servicio se cayó después de la última vez que volvió"
+
+# Con el emulador siempre despierto el servicio vuelve sin ayuda de la alarma. Se
+# la prueba aparte: con el proceso detenido (no muerto) nadie la pospone y tiene
+# que sonar.
+PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
+sonaron="$(veces_que_sono)"
+sono_otra_vez() { [ "$(veces_que_sono)" -gt "$sonaron" ]; }
+if [ -n "$PID_SERVICIO" ] && adb shell kill -STOP "$PID_SERVICIO" >/dev/null 2>&1; then
+    desde=$SECONDS
+    if esperar 400 sono_otra_vez; then
+        bien "si nadie la pospone, la alarma que cuida al servicio suena ($((SECONDS - desde)) s)"
+    else
+        falla "nadie pospuso la alarma que cuida al servicio y no sonó"
+    fi
+    adb shell kill -CONT "$PID_SERVICIO" >/dev/null 2>&1 || true
+else
+    falla "no se pudo detener el proceso del servicio para probar la alarma que lo cuida"
+fi
+guardar_logcat segundo-plano
+if grep -A3 "FATAL EXCEPTION" "$SALIDA/logcat-segundo-plano.txt" | con "$PKG"; then
+    falla "al reiniciarse en segundo plano el servicio se cerró con error"
+else
+    bien "la app no se cerró con error al reiniciarse el servicio en segundo plano"
+fi
+resumen_de segundo-plano
+sistema_estable segundo-plano
+
+# ---------------------------------------------------------------------------
+etapa "Vinculado: el servicio se cuelga y se reinicia solo"
+# Colgado, no muerto: el proceso sigue y Android no se entera. Se lo cuelga de
+# verdad: donde el bucle del servicio busca un pedido de la pantalla encuentra un
+# caño que nadie escribe, y abrirlo no termina nunca. A los cinco minutos sin
+# avanzar, Autocontrol.java termina el proceso y Android lo levanta de nuevo.
+adb logcat -c || true
+PEDIDO="$(dirname "$CONFIG")/service_request.json"
 antes="$(veces "$ARRANQUE")"
 PID_SERVICIO="$(pid_de "$PROCESO_SERVICIO")"
-if [ -n "$PID_SERVICIO" ]; then
-    adb shell kill -9 "$PID_SERVICIO" >/dev/null 2>&1 || true
-    if esperar 150 servicio_arranco_vinculado; then
-        bien "Android volvió a levantar el servicio y quedó imprimiendo"
-    else
-        # No es una falla: es lo que Android 12+ hace sin el permiso de batería.
-        echo "  aviso: el servicio no volvió solo; vuelve cuando se abre la app"
-    fi
-    sleep 20
-    guardar_logcat sin-permiso-de-bateria
-    if grep -A3 "FATAL EXCEPTION" "$SALIDA/logcat-sin-permiso-de-bateria.txt" | con "$PKG"; then
-        falla "al reiniciarse en segundo plano el servicio se cerró con error"
-    else
-        bien "la app no se cerró con error al reiniciarse el servicio en segundo plano"
-    fi
-    resumen_de sin-permiso-de-bateria
-    sistema_estable sin-permiso-de-bateria
+# Que siga estando system_server dice que adb contestó: sin eso, un comando que
+# falla parecería el proceso muerto.
+es_otro_proceso() { [ "$(pid_de "$PROCESO_SERVICIO")" != "$PID_SERVICIO" ] && proceso_vivo system_server; }
+if [ -z "$PID_SERVICIO" ]; then
+    falla "el servicio no estaba corriendo antes de colgarlo"
+elif ! colgar="$(adb shell "rm -f '$PEDIDO'; mknod '$PEDIDO' p && chmod 666 '$PEDIDO'" 2>&1)" || [ -n "$colgar" ]; then
+    falla "no se pudo colgar el servicio: $colgar"
 else
-    echo "  aviso: el servicio no estaba corriendo; no se puede probar su reinicio"
+    desde=$SECONDS
+    if esperar 420 es_otro_proceso; then
+        tardo=$((SECONDS - desde))
+        adb shell "rm -f '$PEDIDO'" >/dev/null 2>&1 || true
+        if [ "$tardo" -lt 240 ]; then
+            falla "el proceso del servicio terminó a los $tardo s de colgarse: no fue el autocontrol"
+        elif esperar 120 volvio && esperar 20 en_primer_plano; then
+            bien "el servicio colgado se terminó a los $tardo s y Android lo levantó en primer plano"
+        else
+            falla "el servicio colgado se terminó y no volvió a primer plano"
+        fi
+        # En qué estaba cada hilo tiene que llegar al log, que es lo que ve soporte.
+        if [ "$(veces "estaba colgado")" -gt 0 ] && [ "$(veces "in atender_pedido")" -gt 0 ]; then
+            bien "en el log de la app quedó dónde se colgó"
+        else
+            falla "en el log de la app no quedó dónde se colgó"
+        fi
+    else
+        falla "el servicio quedó colgado y nadie lo reinició"
+    fi
 fi
-adb shell dumpsys deviceidle whitelist "+$PKG" >/dev/null 2>&1 || true
+adb shell "rm -f '$PEDIDO'" >/dev/null 2>&1 || true
+guardar_logcat colgado
+resumen_de colgado
+sistema_estable colgado
+desbloquear
 
 # ---------------------------------------------------------------------------
 etapa "Actualización con código nuevo, abriendo la app enseguida"
@@ -510,7 +733,7 @@ if adb shell "[ -f '$MARCA' ] && rm -f '$MARCA' && echo borrada" 2>/dev/null | c
     "$ADB" logcat -s pythonutil:V FiscalberryUnpack:V > "$SALIDA/desempaquetado.txt" 2>/dev/null &
     SEGUIDOR=$!
     antes="$(veces "$ARRANQUE")"
-    reinstalar || falla "no se pudo reinstalar el APK"
+    instalar || falla "no se pudo reinstalar el APK"
     adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
 
     if esperar 400 servicio_arranco_vinculado; then
@@ -600,6 +823,34 @@ if [ "$sigue" -eq 1 ]; then
 fi
 captura abierta
 guardar_logcat abierta
+if grep -F FiscalberryDespertador "$SALIDA/logcat-abierta.txt" | con -F "dejó de correr"; then
+    falla "la alarma que cuida al servicio sonó con el servicio vivo"
+else
+    bien "con el servicio vivo la alarma que lo cuida no suena"
+fi
 sistema_estable abierta
+
+# ---------------------------------------------------------------------------
+etapa "Conexiones: Socket.IO, MQTT e impresión contra servidores de prueba"
+# Lo único que le importa al local: que el servicio esté conectado e imprima,
+# y que vuelva solo de cada falla. Acá la red del emulador vuelve; la app se
+# apunta a servidores de prueba levantados en esta máquina.
+if [ "${SIN_CONEXION:-0}" = "1" ]; then
+    echo "  aviso: SIN_CONEXION=1, no se prueban las conexiones"
+elif [ -z "$CONFIG" ]; then
+    falla "sin config.ini no se puede apuntar la app a los servidores de prueba"
+else
+    adb logcat -c || true
+    if "$PYTHON" "$AQUI/probar_conexion_en_emulador.py" --config "$CONFIG" --salida "$SALIDA/conexion"; then
+        bien "las conexiones de la app pasaron todas las pruebas"
+    else
+        falla "la prueba de las conexiones no pasó (el detalle está arriba)"
+    fi
+    responde || falla "el emulador dejó de responder durante la prueba de las conexiones"
+    desbloquear
+    captura conexion
+    guardar_logcat conexion
+    sistema_estable conexion
+fi
 
 terminar

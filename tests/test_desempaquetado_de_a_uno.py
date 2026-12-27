@@ -27,14 +27,13 @@ JDK; sin JDK esos tests se saltean) y dobles de las clases de Android
 
 import importlib.util
 import os
-import shutil
 import subprocess
 
 import pytest
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FUENTES_ANDROID = os.path.join(RAIZ, "android_src", "com", "paxapos", "fiscalberry")
-DOBLES = os.path.join(RAIZ, "tests", "android_java")
+import soporte_java_android as soporte
+
+RAIZ = soporte.RAIZ
 
 # Lo que hace la pantalla de python-for-android v2026.05.09 (PythonActivity.java).
 PYTHON_ACTIVITY_P4A = """\
@@ -70,9 +69,7 @@ def hook():
     return modulo
 
 
-def _fuente(nombre):
-    with open(os.path.join(FUENTES_ANDROID, nombre), encoding="utf-8") as archivo:
-        return archivo.read()
+_fuente = soporte.fuente
 
 
 # ---------------------------------------------------------------------------
@@ -128,25 +125,13 @@ def test_el_servicio_desempaqueta_con_el_mismo_candado():
 # El candado, con dos procesos de verdad
 # ---------------------------------------------------------------------------
 
-JDK = shutil.which("javac") and shutil.which("java")
-con_jdk = pytest.mark.skipif(not JDK, reason="hace falta un JDK (javac y java)")
+con_jdk = pytest.mark.skipif(not soporte.JDK, reason="hace falta un JDK (javac y java)")
 
 
 @pytest.fixture(scope="module")
-def clases(tmp_path_factory):
-    """Compila Desempaquetado.java (el real) contra los dobles de Android.
-
-    El servicio va también porque uno de los dobles lo usa
-    (ver test_servicio_android_reinicio.py)."""
-    salida = tmp_path_factory.mktemp("clases")
-    fuentes = [os.path.join(FUENTES_ANDROID, "Desempaquetado.java"),
-               os.path.join(FUENTES_ANDROID, "FiscalberryService.java")]
-    for carpeta, _, archivos in os.walk(DOBLES):
-        fuentes += [os.path.join(carpeta, a) for a in archivos if a.endswith(".java")]
-    resultado = subprocess.run(["javac", "-nowarn", "-d", str(salida)] + fuentes,
-                               capture_output=True, text=True)
-    assert resultado.returncode == 0, resultado.stderr
-    return str(salida)
+def clases():
+    """Desempaquetado.java (el real) compilado contra los dobles de Android."""
+    return soporte.clases()
 
 
 def _proceso(clases, archivos, nombre, demora_ms, espera_maxima_ms=None):

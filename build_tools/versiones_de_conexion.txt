@@ -1,0 +1,22 @@
+# Las versiones de las bibliotecas con las que Fiscalberry habla con el
+# servidor: Socket.IO, MQTT y el binding AMQP. Un solo lugar para todos:
+#
+#   - requirements.txt, requirements.cli.txt y requirements.kivy.txt lo usan
+#     con "-c" (lo que corren los tests y lo que va en los binarios de PC);
+#   - el build de Android lo usa a través de build_tools/p4a_pip_constraints.txt;
+#   - build_tools/verificar_android_play.py lee del APK las versiones que
+#     quedaron adentro y corta el build si alguna no es la de acá.
+#
+# Sin esto, cada build llevaba lo último que hubiera ese día: los tests podían
+# pasar con una versión y el equipo del local reconectar con otra.
+#
+# Para subir una versión: cambiarla acá, correr `pytest tests` y
+# `pytest tests/integracion -m integracion`, y dejar que la CI de Android la
+# pruebe en el emulador. certifi no va acá a propósito: son los certificados
+# raíz y tienen que estar siempre al día.
+python-socketio==5.20.0
+python-engineio==4.15.3
+websocket-client==1.9.2
+simple-websocket==1.2.2
+paho-mqtt==2.2.0
+pika==1.5.2

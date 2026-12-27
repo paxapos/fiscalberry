@@ -59,10 +59,12 @@ def pantalla_principal(monkeypatch):
     from kivy.properties import BooleanProperty, NumericProperty, StringProperty
 
     # Registran en Kivy las clases que usa main.kv.
-    from fiscalberry.ui import adopt_screen, log_screen, login_screen  # noqa: F401
+    from fiscalberry.ui import adopt_screen, log_screen  # noqa: F401
     from fiscalberry.ui import main_screen
 
     class AppMinima(App):
+        queued_jobs = NumericProperty(0)
+        queue_busy = BooleanProperty(False)
         inset_top = NumericProperty(0)
         inset_bottom = NumericProperty(0)
         siteName = StringProperty("Pizzeria")
@@ -70,15 +72,20 @@ def pantalla_principal(monkeypatch):
         version = StringProperty("3.7.0")
         uuid = StringProperty("0123456789abcdef")
         host = StringProperty("")
-        logo_image = StringProperty("")
         status_level = StringProperty("ok")
         status_message = StringProperty("Listo para imprimir")
+        status_detail = StringProperty("")
+        servidor_texto = StringProperty("conectado")
+        servidor_nivel = StringProperty("ok")
+        impresion_texto = StringProperty("conectada")
+        impresion_nivel = StringProperty("ok")
+        salud_mensaje = StringProperty("")
+        salud_boton = StringProperty("")
         printer_problem_title = StringProperty("")
         printer_problem_message = StringProperty("")
         printer_problem_hint = StringProperty("")
-        sioConnected = BooleanProperty(True)
-        rabbitMqConnected = BooleanProperty(True)
         serviceRunning = BooleanProperty(True)
+        deteniendo_servicio = BooleanProperty(False)
         printer_wizard_available = BooleanProperty(False)
         service_toggle_available = BooleanProperty(True)
 
@@ -114,15 +121,25 @@ def _acomodar(pantalla, ancho=360, alto=640):
     """Hace el layout como si la pantalla midiera `ancho` x `alto`."""
     from kivy.base import EventLoop
     from kivy.clock import Clock
+    from kivy.uix.recyclelayout import RecycleLayout
+
+    def pasar_el_tiempo():
+        for _ in range(5):
+            Clock.tick()
+            EventLoop.idle() if EventLoop.window else None
 
     pantalla.size = (ancho, alto)
-    for _ in range(5):
-        Clock.tick()
-        EventLoop.idle() if EventLoop.window else None
+    pasar_el_tiempo()
     pantalla.do_layout()
+    listas = False
     for hijo in pantalla.walk():
-        if hasattr(hijo, "do_layout"):
+        if isinstance(hijo, RecycleLayout):
+            # A los renglones de una lista los acomoda la lista, con el reloj.
+            listas = True
+        elif hasattr(hijo, "do_layout"):
             hijo.do_layout()
+    if listas:
+        pasar_el_tiempo()
 
 
 def test_en_android_no_se_muestra_el_boton_de_detener(pantalla_principal):

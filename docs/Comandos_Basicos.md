@@ -1,5 +1,11 @@
 # Compilar APK
 
+`buildozer` lee siempre `buildozer.spec`: antes de compilar hay que copiarle
+encima el spec de la variante que se quiere (ver "Comandos de Build" en
+[FISCALBERRY_ANDROID_CONTEXT.md](FISCALBERRY_ANDROID_CONTEXT.md)).
+
+cp buildozer.play.android.spec buildozer.spec
+
 source venv.buildozer/bin/activate
 
 # Limpiar build anterior
@@ -121,10 +127,12 @@ Mismo requisito que `reboot`: `[Paxaprinter] remote_power_commands = true` en el
   el que se está imprimiendo, para que no salga dos veces; lo demás queda en la
   cola y se imprime al volver. Lo mismo pasa al cerrar por `upgrade` o por el
   apagado del sistema (`reboot`).
-- Si el equipo no corre bajo systemd ni con GUI, no hay quién lo vuelva a
-  levantar: devuelve un `err` y no hace nada. Es el caso de Android: el servicio
-  corre en un proceso aparte, sin la App de Kivy, y no hay systemd, así que
-  `restart` responde ese `err`.
+- En Android (el servicio de impresión corre en un proceso aparte, sin la App de
+  Kivy y sin systemd) reinicia los servicios dentro de ese mismo proceso, a los
+  3 segundos: corta Socket.IO, MQTT y el spooler y los vuelve a levantar
+  enseguida, sin cerrar el proceso ni perder la notificación del servicio.
+- Si el equipo no corre bajo systemd, ni con GUI, ni es Android, no hay quién lo
+  vuelva a levantar: devuelve un `err` y no hace nada.
 
 ## `upgrade` — buscar la última versión y aplicarla ya
 
@@ -145,7 +153,10 @@ minutos si hay que descargar):
 ```
 
 - `accepted: false` trae un `reason`; el caso típico es `"ya hay un chequeo en
-  curso"` (el periódico o un pedido anterior). Reintentar más tarde.
+  curso"` (el periódico o un pedido anterior). Reintentar más tarde. En Android
+  también lo trae cuando el equipo no se actualiza solo: lo actualiza Google
+  Play, o es un APK instalado a mano que no puede completar una instalación
+  (las versiones nuevas se instalan a mano).
 - Mantiene las garantías de siempre: checksum `SHA256SUMS`, selftest del binario
   nuevo, no se aplica con impresiones pendientes (queda en `ocupado` y el
   periódico reintenta) y reversión automática si no arranca.

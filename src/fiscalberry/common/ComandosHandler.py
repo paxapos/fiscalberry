@@ -8,12 +8,13 @@ import time
 import queue
 from fiscalberry.common.FiscalberryComandos import FiscalberryComandos
 from fiscalberry.common.Configberry import Configberry
-from fiscalberry.common.print_spooler import PermanentJobError, compute_job_id
+from fiscalberry.common.print_spooler import PermanentJobError, TrabajoColgado, compute_job_id
+from fiscalberry.common.confirmacion_impresion import errores_en_resultado
 from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.EscPComandos import EscPComandos
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.printer_error_detector import PrinterErrorDetector, analyze_printer_response
-from fiscalberry.common.printer_health import get_printer_health
+from fiscalberry.common.printer_health import NO_RESPONDE, PrinterProblem, get_printer_health
 from fiscalberry.common import buscar_impresoras, probar_impresora, respuestas
 from escpos import printer
 from queue import Queue
@@ -60,6 +61,30 @@ class PrintJobError(Exception):
     excepciones: sin convertirlo, daba el ticket por impreso y lo descartaba.
     """
     pass
+
+
+# Una impresora caída o sin configurar falla igual en cada reintento del
+# spooler, durante horas: el mismo error se anota una vez y después, como
+# mucho, cada tanto. Sin esto el log (acotado) se llena de la misma línea y se
+# pierde lo demás.
+INTERVALO_ERROR_REPETIDO = 300.0
+_MAX_ERRORES_RECORDADOS = 200
+_errores_anotados = {}
+_errores_anotados_lock = threading.Lock()
+
+
+def _anotar_error(impresora, clase, mensaje):
+    """Anota `mensaje` como error, o en debug si ya se anotó hace poco uno de
+    la misma `clase` para esa impresora."""
+    clave = (str(impresora), clase)
+    ahora = time.monotonic()
+    with _errores_anotados_lock:
+        ultimo = _errores_anotados.pop(clave, None)
+        repetido = ultimo is not None and ahora - ultimo < INTERVALO_ERROR_REPETIDO
+        _errores_anotados[clave] = ultimo if repetido else ahora
+        while len(_errores_anotados) > _MAX_ERRORES_RECORDADOS:
+            del _errores_anotados[next(iter(_errores_anotados))]
+    (logger.debug if repetido else logger.error)(mensaje)
 
 
 # Cola de trabajos de impresión optimizada - mayor capacidad y procesamiento más rápido  
@@ -132,7 +157,8 @@ def process_print_jobs(worker_id=0):
             try:
                 result = runTraductor(jsonTicket, q)
                 processing_time = time.time() - start_time
-                get_printer_health().reportar_ok(printer_name)
+                if not errores_en_resultado(result):
+                    get_printer_health().reportar_ok(printer_name)
                 
                 # Respuesta optimizada sin nested dicts innecesarios
                 q.put({"success": True, "result": result, "processing_time": processing_time})
@@ -290,6 +316,52 @@ class LPVerificado(printer.LP):
             raise OSError(f"lp terminó con código {lp.returncode}: el trabajo no se encoló")
 
 
+# Plazo (segundos) de una impresora de red sin `timeout` propio: para conectar
+# y para cada tanda del envío (ver NetworkPorTandas).
+TIMEOUT_NETWORK = 10.0
+TANDA_NETWORK = 4096
+
+# Cuánto se espera, recién conectada, a ver si la impresora cierra la conexión
+# (ver NetworkPorTandas.comprobar_recien_conectada). Es lo que tarda en llegar
+# su cierre por la red local; una impresora sana solo demora esto.
+ESPERA_CIERRE_AL_CONECTAR = 0.05
+
+
+class NetworkPorTandas(printer.Network):
+    """Impresora de red cuyo `timeout` es el plazo SIN AVANZAR, no el del ticket.
+
+    socket.sendall() cuenta el timeout desde que empieza hasta que entregó
+    todo: con un ticket largo en una impresora lenta (un logo, un comprobante
+    de varias hojas) se vencía con parte ya impresa, y el reintento volvía a
+    imprimir el comienzo. Por tandas, cada una tiene su plazo: solo se corta
+    una impresora que dejó de recibir.
+    """
+
+    def _raw(self, msg):
+        for desde in range(0, len(msg), TANDA_NETWORK):
+            self.device.sendall(msg[desde:desde + TANDA_NETWORK])
+
+    def comprobar_recien_conectada(self):
+        """Lanza OSError si la impresora aceptó la conexión y ya la cerró.
+
+        Es lo que hace una impresora ocupada. Hay que mirarlo ANTES de mandar
+        el primer byte: el envío a una conexión que el otro lado cerró entra
+        igual al buffer del sistema, sin error, y la falla aparece recién en
+        el siguiente, cuando ya no se distingue de un ticket cortado a medias.
+        """
+        sock = self.device
+        sock.settimeout(ESPERA_CIERRE_AL_CONECTAR)
+        try:
+            cerro = sock.recv(1, socket.MSG_PEEK) == b""
+        except socket.timeout:
+            cerro = False
+        finally:
+            sock.settimeout(self.timeout)
+        if cerro:
+            raise ConnectionResetError(
+                "la impresora aceptó la conexión y la cerró sin recibir nada")
+
+
 def build_driver(driver_config):
     """
     Crea el driver de impresión para una configuración, sin leer ni escribir
@@ -349,8 +421,11 @@ def build_driver(driver_config):
         # Del config.ini todo llega como texto, y python-escpos se lo pasa tal
         # cual a socket.settimeout(), que exige un número: un `timeout = 10`
         # en la sección de la impresora rompía cada impresión.
-        if 'timeout' in driverOps:
-            driverOps['timeout'] = float(driverOps['timeout'])
+        # Sin timeout en la sección vale el del asistente, no los 60 s de
+        # python-escpos: una impresora que no contesta tenía a su carril un
+        # minuto entero por intento.
+        driverOps['timeout'] = float(driverOps.get('timeout', TIMEOUT_NETWORK))
+        driver_class = NetworkPorTandas
         driverName = "Network"
 
     elif driverName == "Serial".lower():
@@ -434,7 +509,7 @@ def build_driver(driver_config):
     else:
         raise DriverError(f"Invalid driver: {driverName}")
     
-    # Los drivers propios (Bluetooth, UsbPrint, Cups, LP) ya tienen driver_class.
+    # Los drivers propios (Network, Bluetooth, UsbPrint, Cups, LP) ya tienen driver_class.
     if driver_class is None:
         try:
             driver_class = getattr(printer, driverName)
@@ -589,14 +664,16 @@ def _print_raw(driver, raw_cmd, printerName, driverName):
             driver.close()
         except Exception:
             pass
-        logger.error(f"Impresión RAW falló en '{printerName}': {e}")
+        _anotar_error(printerName, type(e).__name__,
+                      f"Impresión RAW falló en '{printerName}': {e}")
         _publicar_error_de_impresion(e, {
             "command": "printRaw", "printer_name": printerName, "driver": driverName})
         raise
     try:
         driver.close()
     except Exception as e:
-        logger.error(f"Impresión RAW falló al cerrar en '{printerName}': {e}")
+        _anotar_error(printerName, type(e).__name__,
+                      f"Impresión RAW falló al cerrar en '{printerName}': {e}")
         _publicar_error_de_impresion(e, {
             "command": "printRaw", "printer_name": printerName, "driver": driverName})
         raise
@@ -624,6 +701,20 @@ def _contexto_de_comando(jsonTicket, job_id=None):
     }
 
 
+def _resumen_del_ticket(jsonTicket):
+    """Qué trae un ticket, para el log: sus acciones y su jobId, nunca el contenido.
+
+    Un printRaw son hasta 3 MB de base64 en una sola línea: con el ticket
+    entero en el log, uno solo borraba todo el historial (el log es acotado).
+    """
+    acciones = [str(k) for k in jsonTicket if k not in ("printerName", "jobId")]
+    resumen = "acciones=%s jobId=%s" % (",".join(acciones) or "-", jsonTicket.get("jobId"))
+    contexto = _contexto_de_comando(jsonTicket)
+    if contexto is not jsonTicket:
+        resumen += " bytes=%s" % contexto["payload_size"]
+    return resumen
+
+
 def runTraductor(jsonTicket, queue):
     printerName = jsonTicket.pop('printerName')
     job_id = jsonTicket.get('jobId')
@@ -635,7 +726,7 @@ def runTraductor(jsonTicket, queue):
         dictSectionConf = configberry.get_config_for_printer(printerName)
     except KeyError as e:
         error_msg = f"Printer not found in configuration: '{printerName}'"
-        logger.error(error_msg)
+        _anotar_error(printerName, "sin-configurar", error_msg)
         
         # Publicar error a RabbitMQ
         publish_error(
@@ -651,7 +742,7 @@ def runTraductor(jsonTicket, queue):
         return {"error": f"Impresora no encontrada: {printerName}"}
     except Exception as e:
         error_msg = f"Error reading printer configuration: '{printerName}' - {str(e)}"
-        logger.error(error_msg)
+        _anotar_error(printerName, "config", error_msg)
         
         # Publicar error a RabbitMQ
         publish_error(
@@ -681,7 +772,7 @@ def runTraductor(jsonTicket, queue):
         try:
             result = FiscalberryComandos().run(host, jsonTicket)
         except Exception as e:
-            logger.error(f"Error FiscalberryComandos: {e}")
+            _anotar_error(printerName, type(e).__name__, f"Error FiscalberryComandos: {e}")
             _publicar_error_de_impresion(e, {"printer_name": printerName, "driver": "Fiscalberry", "host": host})
             raise
         return {"message": "Reenviado a otro Fiscalberry", "result": result}
@@ -709,11 +800,15 @@ def runTraductor(jsonTicket, queue):
         result = comando.run(jsonTicket)
         
         analyze_printer_response(result, printerName)
-        
+        if comando.falla_de_conexion is not None:
+            # El ticket salió a medias y no se reintenta (saldría dos veces),
+            # pero la impresora no está bien: que se vea en pantalla.
+            get_printer_health().reportar_falla(printerName, comando.falla_de_conexion)
+
         return {"message": "Impresión exitosa", "result": result}
     except Exception as e:
         error_msg = f"Print error: {str(e)}"
-        logging.error(error_msg)
+        _anotar_error(printerName, type(e).__name__, error_msg)
         
         # Detectar tipo específico de error y publicar
         error_type, description = PrinterErrorDetector.detect_and_publish_error(
@@ -743,21 +838,11 @@ _print_spooler_lock = threading.Lock()
 def _spooler_print_fn(ticket):
     """Imprime un ticket ya persistido. Lanza excepcion si falla (-> reintento).
 
-    Integra el circuit breaker por impresora (Fase 8): si el circuito de esa
-    impresora esta abierto, no se toca el driver y se lanza CircuitOpenError para
-    que el spooler reprograme con backoff. Exito -> cierra circuito; fallo -> lo
-    registra (puede abrirlo tras varios fallos consecutivos).
+    No decide cuándo volver a probar una impresora que falla: eso es del
+    spooler, que hace esperar al carril entero. Acá solo se deja asentado cómo
+    está la impresora, para la pantalla.
     """
-    from fiscalberry.common.printer_circuit_breaker import (
-        get_circuit_breaker, CircuitOpenError)
-
     printer_name = ticket.get("printerName")
-    breaker = get_circuit_breaker()
-
-    if printer_name and not breaker.allow(printer_name):
-        raise CircuitOpenError(
-            f"Circuito abierto para '{printer_name}': impresora con fallos recientes")
-
     health = get_printer_health()
 
     try:
@@ -772,19 +857,18 @@ def _spooler_print_fn(ticket):
         # reintentaba, ni siquiera después de configurar la impresora.
         if isinstance(result, dict) and result.get("error"):
             raise PrintJobError(str(result["error"]))
-
-        if printer_name:
-            breaker.record_success(printer_name)
-        health.reportar_ok(printer_name)
-        return result
     except PermanentJobError:
-        # El trabajo es invalido, no la impresora: no cuenta para el breaker.
+        # El trabajo es invalido, no la impresora.
         raise
     except Exception as e:
-        if printer_name:
-            breaker.record_failure(printer_name)
         health.reportar_falla(printer_name, e)
         raise
+
+    # Un ticket que salió con acciones fallidas no prueba que la impresora
+    # ande: no borra el problema que tuviera anotado.
+    if not errores_en_resultado(result):
+        health.reportar_ok(printer_name)
+    return result
 
 
 def _carril_de_impresora(printer_name):
@@ -825,6 +909,21 @@ def _carril_de_impresora(printer_name):
     return (driver,) + destino
 
 
+def _avisar_fallo(confirmador):
+    """Callback `on_failure` del spooler: le avisa al servidor y, si el envío
+    quedó colgado, también a la pantalla.
+
+    Las demás fallas ya las anota _spooler_print_fn al salir con la excepción;
+    de un envío colgado no sale nada, y sin esto la impresora se vería sana.
+    """
+    def avisar(job_id, ticket, exc, intentos, final):
+        if isinstance(exc, TrabajoColgado) and isinstance(ticket, dict):
+            get_printer_health().reportar_falla(
+                ticket.get("printerName"), PrinterProblem(NO_RESPONDE, str(exc)))
+        confirmador.reportar_fallo(job_id, ticket, exc, intentos, final)
+    return avisar
+
+
 def print_status_snapshot():
     """
     Estado de impresión para la pantalla: problemas activos por impresora (con
@@ -846,25 +945,40 @@ def print_status_snapshot():
     return snap
 
 
+def revivir_print_spooler():
+    """Vuelve a levantar el despachador si murió. No crea el spooler si todavía
+    no existe ni reanuda uno detenido."""
+    sp = _print_spooler
+    if sp is not None:
+        sp.revivir_despachador()
+
+
 def get_print_spooler():
-    """Spooler durable (singleton, lazy)."""
+    """Spooler durable del proceso (uno solo, se crea al primer uso).
+
+    Si un cierre lo dejó en pausa porque había un trabajo imprimiéndose, se
+    reanuda ese mismo: uno nuevo sobre la misma base no sabría que el trabajo
+    ya está en la impresora y lo mandaría otra vez.
+    """
     global _print_spooler
-    if _print_spooler is None:
-        with _print_spooler_lock:
-            if _print_spooler is None:
-                from fiscalberry.common.print_spooler import DurablePrintSpooler
-                from fiscalberry.common.confirmacion_impresion import get_confirmador
-                # Cada trabajo con `jobId` se le confirma al servidor al terminar
-                # (impreso o con error). Los callbacks solo encolan: no demoran la
-                # impresión (ver confirmacion_impresion.py).
-                confirmador = get_confirmador()
-                _print_spooler = DurablePrintSpooler(
-                    _spooler_print_fn,
-                    on_success=confirmador.reportar_exito,
-                    on_failure=confirmador.reportar_fallo,
-                    on_discard=confirmador.reportar_descartado,
-                    lane_fn=_carril_de_impresora)
-    return _print_spooler
+    with _print_spooler_lock:
+        sp = _print_spooler
+        if sp is not None and not sp.cerrado:
+            sp.reanudar()
+            return sp
+        from fiscalberry.common.print_spooler import DurablePrintSpooler
+        from fiscalberry.common.confirmacion_impresion import get_confirmador
+        # Cada trabajo con `jobId` se le confirma al servidor al terminar
+        # (impreso o con error). Los callbacks solo encolan: no demoran la
+        # impresión (ver confirmacion_impresion.py).
+        confirmador = get_confirmador()
+        _print_spooler = DurablePrintSpooler(
+            _spooler_print_fn,
+            on_success=confirmador.reportar_exito,
+            on_failure=_avisar_fallo(confirmador),
+            on_discard=confirmador.reportar_descartado,
+            lane_fn=_carril_de_impresora)
+        return _print_spooler
 
 
 # Tope (segundos) para esperar al trabajo en vuelo al cerrar el servicio (#224).
@@ -883,24 +997,32 @@ def shutdown_print_spooler():
 
     Espera hasta ESPERA_TRABAJO_EN_VUELO al trabajo que se está imprimiendo
     (#224). Mientras tanto el spooler sigue siendo el del proceso: lo que llega
-    se persiste en él y no en uno nuevo que se pondría a imprimir.
+    se persiste en él y no en uno nuevo que se pondría a imprimir. Si el
+    trabajo no termina a tiempo el spooler queda en pausa y sigue siendo el del
+    proceso (ver get_print_spooler); solo se suelta cuando cerró del todo.
     """
     global _print_spooler
     sp = _print_spooler
     if sp is None:
         return
     try:
-        sp.stop(timeout=ESPERA_TRABAJO_EN_VUELO)
+        cerrado = sp.stop(timeout=ESPERA_TRABAJO_EN_VUELO)
     except Exception as e:
         logger.debug("Error deteniendo el spooler durable: %s", e)
-    with _print_spooler_lock:
-        if _print_spooler is sp:
-            _print_spooler = None
+        cerrado = sp.cerrado
+    if cerrado:
+        with _print_spooler_lock:
+            if _print_spooler is sp:
+                _print_spooler = None
 
 
 _REMOTE_POWER_DISABLED_MSG = (
     "reboot/restart remotos deshabilitados en este equipo "
     "([Paxaprinter] remote_power_commands = false)")
+
+
+# Demora entre aceptar un `restart` remoto y cortar el servicio (segundos).
+DEMORA_REINICIO_SEG = 3.0
 
 
 def _remote_power_commands_enabled():
@@ -1067,9 +1189,7 @@ class ComandosHandler:
             # esto se debe ejecutar antes que cualquier otro comando
             if 'printerName' in jsonTicket:
                 printer_name = jsonTicket.get('printerName')
-                # Log con JSON compacto del ticket
-                ticket_copy = {k: v for k, v in jsonTicket.items() if k != 'printerName'}
-                logger.info(f"Imprimiendo: '{printer_name}' {json.dumps(ticket_copy, ensure_ascii=False)}")
+                logger.info("Imprimiendo: '%s' %s", printer_name, _resumen_del_ticket(jsonTicket))
 
                 # Camino DURABLE por defecto: persistir en el spooler y responder
                 # "aceptado" de inmediato. La impresion real se hace con reintentos
@@ -1295,11 +1415,27 @@ class ComandosHandler:
         """
         Comando remoto `restart`: reinicia el servicio Fiscalberry (no la máquina).
 
-        Con la GUI abierta (incluida Android) reinicia los servicios dentro del
-        mismo proceso. Sin GUI se cierra el proceso y lo levanta quien lo
-        supervisa, que hoy es systemd (`Restart=always`); donde no hay
-        supervisor, salir dejaría al local sin imprimir, así que se rechaza.
+        En Android se reinician los servicios dentro del mismo proceso: el
+        comando llega al proceso del servicio, que no tiene GUI ni supervisor,
+        y su bucle vuelve a levantar todo apenas se lo piden.
+
+        En escritorio, con la GUI abierta también es dentro del mismo proceso.
+        Sin GUI se cierra el proceso y lo levanta quien lo supervisa, que hoy
+        es systemd (`Restart=always`); donde no hay supervisor, salir dejaría
+        al local sin imprimir, así que se rechaza.
         """
+        from fiscalberry.common.updater.install_kind import is_android
+        if is_android():
+            # En otro hilo: el comando llega por el hilo de la conexión que el
+            # reinicio va a cortar. Con Thread(target=...) y no con Timer:
+            # pyjnius solo desengancha de la máquina de Java a los hilos que
+            # corren Thread.run, y uno que termina enganchado tira abajo el
+            # proceso.
+            threading.Thread(target=self._reiniciar_servicios_android,
+                             name="reinicio-remoto", daemon=True).start()
+            return {"action": "restart",
+                    "rta": "Reiniciando servicios en %d segundos" % DEMORA_REINICIO_SEG}
+
         app = self._app_gui_en_ejecucion()
         if app is not None:
             app.restart_service()
@@ -1313,10 +1449,21 @@ class ComandosHandler:
 
         # Con demora para que la respuesta del comando alcance a salir antes
         # de cerrar el proceso.
-        timer = threading.Timer(3.0, self._cerrar_para_reinicio)
+        timer = threading.Timer(DEMORA_REINICIO_SEG, self._cerrar_para_reinicio)
         timer.daemon = True
         timer.start()
         return {"action": "restart", "rta": "Reiniciando el servicio en 3 segundos"}
+
+    @staticmethod
+    def _reiniciar_servicios_android():
+        # La misma demora que en escritorio: que la respuesta del comando
+        # alcance a salir antes de cortar las conexiones.
+        time.sleep(DEMORA_REINICIO_SEG)
+        try:
+            from fiscalberry.common.service_controller import ServiceController
+            ServiceController().solicitar_reinicio("comando remoto restart")
+        except Exception as e:
+            logger.error("No se pudieron reiniciar los servicios: %s", e, exc_info=True)
 
     @staticmethod
     def _cerrar_para_reinicio():
@@ -1404,20 +1551,13 @@ class ComandosHandler:
     def _imprimirPendientes(self):
         """Comando remoto 'imprimir todos' (issue #166): reintenta YA la cola.
 
-        Re-encola los 'failed' (dead-letter) y anula la espera de los 'pending'
-        en backoff (#226). Antes cierra el circuit breaker de las impresoras con
-        trabajos en cola: abierto, el reintento fallaría sin tocar la impresora.
+        Re-encola los 'failed' (dead-letter) y anula la espera de las impresoras
+        que venían fallando (#226).
         """
-        from fiscalberry.common.printer_circuit_breaker import get_circuit_breaker
-
         spooler = get_print_spooler()
-        breaker = get_circuit_breaker()
-        impresoras = spooler.printers_in_queue()
-        for impresora in impresoras:
-            breaker.record_success(impresora)    # cierra el circuito y pone en 0 los fallos
         requeued, retried = spooler.retry_now()
-        logger.info("imprimirPendientes: %d 'failed' re-encolados, %d 'pending' reintentados ya "
-                    "(circuito cerrado en: %s)", requeued, retried, ", ".join(impresoras) or "-")
+        logger.info("imprimirPendientes: %d 'failed' re-encolados, %d 'pending' reintentados ya",
+                    requeued, retried)
         return {
             "action": "imprimirPendientes",
             "rta": {

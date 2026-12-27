@@ -146,8 +146,11 @@ def test_el_hilo_del_actualizador_no_queda_dando_vueltas(desde_play, monkeypatch
 
 
 def test_el_apk_de_github_sigue_consultando_releases(android, monkeypatch):
-    """El corte es solo para Play."""
+    """El corte es solo para Play (y para el APK que no puede instalar nada:
+    ver test_updater_apk_de_github.py)."""
     consultas = []
+    monkeypatch.setattr(service.appliers, "android_puede_completar_la_instalacion",
+                        lambda: True)
 
     def fetch_latest(repo=None, session=None):
         consultas.append(repo)

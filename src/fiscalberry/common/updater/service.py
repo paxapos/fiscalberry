@@ -67,6 +67,18 @@ def spooler_idle():
 
 
 MOTIVO_TIENDA = "a esta instalación la actualiza Google Play"
+MOTIVO_A_MANO = ("este APK no puede completar una instalación en Android: "
+                 "las versiones nuevas se instalan a mano")
+
+
+def _por_que_no_se_actualiza(kind):
+    """(estado, motivo) si esta instalación no se actualiza sola; None si sí."""
+    if not install_kind.updates_itself(kind):
+        return ("tienda", MOTIVO_TIENDA)
+    if (kind == install_kind.ANDROID
+            and not appliers.android_puede_completar_la_instalacion()):
+        return ("manual", MOTIVO_A_MANO)
+    return None
 
 
 class UpdaterService:
@@ -134,9 +146,9 @@ class UpdaterService:
                 resultado = ("error", str(e))
             self.last_result = resultado
 
-            if resultado and resultado[0] == "tienda":
-                # A esta instalación la actualiza Google Play: no hay nada que
-                # volver a chequear, el hilo termina acá.
+            if resultado and resultado[0] in ("tienda", "manual"):
+                # A esta instalación la actualiza Google Play, o se actualiza
+                # a mano: no hay nada que volver a chequear, el hilo termina acá.
                 return
 
             espera = (BUSY_RETRY_SECONDS if resultado and resultado[0] == "ocupado"
@@ -156,8 +168,9 @@ class UpdaterService:
         `{"accepted", "current"}` (y "reason" si no se aceptó); el resultado
         del chequeo queda en `last_result` y en el log.
         """
-        if not install_kind.updates_itself(install_kind.detect()):
-            return {"accepted": False, "current": VERSION, "reason": MOTIVO_TIENDA}
+        impedimento = _por_que_no_se_actualiza(install_kind.detect())
+        if impedimento:
+            return {"accepted": False, "current": VERSION, "reason": impedimento[1]}
 
         # El lock se toma acá y lo suelta el hilo al terminar: así "aceptado"
         # significa que el chequeo realmente va a correr.
@@ -188,7 +201,8 @@ class UpdaterService:
         Un ciclo completo. Devuelve (estado, detalle) para logs y tests.
 
         Estados: al-dia, revertida, sin-artefacto, sin-checksums, ocupado,
-                 descartado, aplicado, error, tienda (la actualiza Google Play).
+                 descartado, aplicado, error, tienda (la actualiza Google Play),
+                 manual (este APK no puede instalar: se actualiza a mano).
         """
         if not _CHECK_LOCK.acquire(blocking=False):
             # "ocupado" hace que el bucle periódico reintente pronto.
@@ -201,16 +215,15 @@ class UpdaterService:
     def _check_once_sin_lock(self):
         kind = install_kind.detect()
 
-        if not install_kind.updates_itself(kind):
+        impedimento = _por_que_no_se_actualiza(kind)
+        if impedimento:
             # Antes de tocar la red: ni consultar el release ni bajar el APK.
             logger.info("Actualizaciones automáticas propias desactivadas: %s.",
-                        MOTIVO_TIENDA)
-            return ("tienda", MOTIVO_TIENDA)
+                        impedimento[1])
+            return impedimento
 
-        # Restos de ciclos anteriores. Importa sobre todo en Android: el APK no
-        # se puede borrar al terminar el ciclo (lo lee el instalador del sistema
-        # después), así que si el usuario posterga la instalación queda ocupando
-        # ~44 MB, y el chequeo siguiente baja otro.
+        # Restos de un ciclo que no llegó a terminar (el proceso murió con la
+        # descarga a medias).
         try:
             staging.cleanup_stale()
         except Exception as e:
@@ -355,9 +368,8 @@ class UpdaterService:
             logger.info("Hay impresiones pendientes: se pospone la actualización.")
             staging.cleanup(dir_staging)
             return ("ocupado", "cola de impresión no vacía")
-        # El APK NO se limpia: el instalador del sistema lo necesita después de
-        # que esta función retorne.
         appliers.apply_android(apk, release.version, VERSION)
+        staging.cleanup(dir_staging)
         return ("aplicado", release.version)
 
     def _aplicar_source(self, tarball, release, dir_staging):

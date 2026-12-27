@@ -101,8 +101,10 @@ cambiar `version.py` en `v3.0.x`.
    - Secretos: `ES_USERNAME`, `ES_PASSWORD`, `ES_CREDENTIAL_ID`, `ES_TOTP_SECRET`.
    - Variables: `WINDOWS_SIGNING_SUBJECT` (por ejemplo `Plus Abstracta`) y
      `WINDOWS_SIGNING_THUMBPRINT` (la huella del certificado).
-4. En `build-release.yml`, fijar `sslcom/esigner-codesign@develop` al SHA de un
-   commit verificado: esa action recibe las credenciales de firma.
+4. En `build-release.yml`, `sslcom/esigner-codesign` está fijo al último commit
+   de `develop` del 23/12/2026 (`b7f8ff36fc0de8690fbbab8e5b4421d29802f747`), que
+   nadie auditó: revisarlo, o cambiarlo por uno verificado, antes de cargar las
+   credenciales de firma, que esa action recibe.
 5. Correr el workflow a mano (*workflow_dispatch*) y revisar el paso **Verify
    Authenticode signatures**. Hacerlo con una versión de `version.py` que ya
    tenga su tag: así compila y firma, pero no publica un release. Instalar el

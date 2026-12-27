@@ -10,22 +10,25 @@
 > | Clave          | Valores            | Default                | Descripción                              |
 > | -------------- | ------------------ | ---------------------- | ---------------------------------------- |
 > | `use_tls`      | `true` / `false`   | `false`                | Activa TLS.                              |
-> | `port`         | ej. `8883`         | `8883` si TLS, `1883` si no | Si se define, se respeta (override).  |
+> | `port`         | ej. `8883`         | (vacío)                | Ya no decide el puerto de conexión (ver abajo). |
 > | `ca_cert`      | `/ruta/ca.pem`     | (vacío)                | CA propia (backend con CA privada).      |
-> | `tls_insecure` | `true` / `false`   | `false`                | No verificar cert. **Solo pruebas.**     |
+> | `tls_insecure` | `true` / `false`   | `false`                | No controla el nombre del host del certificado (la cadena se verifica igual). **Solo pruebas.** |
 >
 > **Ejemplo (sin secretos):**
 > ```ini
 > [RabbitMq]
 > host = broker.midominio.com
 > use_tls = true
-> port = 8883
 > ca_cert = /etc/fiscalberry/ca.pem
 > ```
-> El default de puerto lo fija `process_handler.configure_and_restart()`:
-> `8883` si `use_tls=true`, `1883` si no, salvo que `port` ya esté en `config.ini`.
-> Verificar con: `python -m fiscalberry.diagnostics.rabbitmq_check --from-config`
-> (o `--tls --ca-cert /ruta/ca.pem`).
+> El puerto lo resuelve `config_del_servidor.broker_efectivo()`: el `mqtt_port`
+> que manda el servidor y, si no manda, `8883` si `use_tls=true` o `1883` si no.
+> El `port` de `config.ini` ya no se usa para conectar (para forzar uno, exportar
+> `FISCALBERRY_MQTT_PORT`).
+> Verificar con: `python -m fiscalberry.diagnostics.rabbitmq_check --host
+> broker.midominio.com --tls --ca-cert /ruta/ca.pem --user usuario --password clave`
+> (puerto 8883). `--from-config` no sirve: las credenciales las manda el servidor
+> y no se guardan en `config.ini`.
 >
 > **TLS informado por el servidor** (evento `start_rabbit`, objeto `RabbitMq`):
 > `use_tls` (`true`/`false`), `mqtt_port` y, opcional, `ca_cert` con la CA en
@@ -36,6 +39,12 @@
 > se puede aplicar o falla el handshake, no se conecta y queda el error en el
 > log: nunca cae a texto plano. Si el servidor no manda `use_tls`, todo sigue
 > como antes.
+>
+> Con TLS, el binding AMQP legacy (`create_amqp_binding`) también va cifrado:
+> puerto 5671 con el mismo certificado, para que usuario y contraseña no viajen
+> en claro por el 5672. Si el broker no escucha AMQPS, el binding hay que
+> crearlo del lado del servidor. `tls_insecure` vale lo mismo en los dos: deja
+> de controlar el nombre del host, nunca la cadena del certificado.
 >
 > ---
 

@@ -15,6 +15,11 @@ TITULO_AL_COMPARTIR = "Logs de Fiscalberry"
 # Escape en la PC; el botón o el gesto de "Atrás" en Android.
 TECLA_ATRAS = 27
 
+# Cada cuánto se relee el log mientras la pantalla está a la vista.
+INTERVALO_SEGUNDOS = 1
+# Tope de renglones en pantalla, por si las líneas son muy cortas.
+MAX_LINEAS = 300
+
 
 def _equipo_android():
     """Marca, modelo y versión de Android: lo primero que pregunta soporte."""
@@ -50,7 +55,8 @@ def _compartir_texto_android(titulo, texto):
 
 
 class LogScreen(Screen):
-    logs = StringProperty("")  # Propiedad para almacenar los logs
+    # El final del log tal como se leyó; es también lo que se comparte.
+    logs = StringProperty("")
     logFilePath = StringProperty("")  # Propiedad para almacenar la ruta del log
     # En un teléfono "Abrir archivo" no hacía nada: no hay con qué abrir un
     # archivo de la carpeta privada de la app. Ahí el botón es "Compartir".
@@ -60,9 +66,10 @@ class LogScreen(Screen):
     # logs desde la pantalla de vinculación quedaba sin salida.
     volver_a = StringProperty("main")
 
-    def on_kv_post(self, base_widget):
-        # Se garantiza que los ids están disponibles
-        Clock.schedule_interval(self.update_logs, 1)  # Actualizar cada segundo
+    # El log se relee solo mientras la pantalla está a la vista: oculta no
+    # hay nadie que lo lea, y armar renglones en el hilo de la pantalla traba
+    # a la principal justo cuando hay movimiento.
+    _reloj = None
 
     # -- "Atrás" ----------------------------------------------------------------
     # En Android el botón o el gesto de "Atrás" llega como la tecla 27 (Escape),
@@ -72,9 +79,21 @@ class LogScreen(Screen):
 
     def on_pre_enter(self, *args):
         self._escuchar_teclado(True)
+        self._seguir_el_log(True)
 
     def on_leave(self, *args):
         self._escuchar_teclado(False)
+        self._seguir_el_log(False)
+        # Sin texto no quedan renglones dibujados ocupando memoria.
+        self._mostrar("")
+
+    def _seguir_el_log(self, activo):
+        if self._reloj is not None:
+            self._reloj.cancel()
+            self._reloj = None
+        if activo:
+            self.update_logs(0)
+            self._reloj = Clock.schedule_interval(self.update_logs, INTERVALO_SEGUNDOS)
 
     def _escuchar_teclado(self, activo):
         try:
@@ -130,41 +149,52 @@ class LogScreen(Screen):
                     # xdg-open opens the file with the default application on Linux
                     subprocess.Popen(["xdg-open", self.logFilePath])
             except FileNotFoundError:
-                self.logs = f"Error: No se encontró el archivo de log en {self.logFilePath}"
+                self._mostrar(f"Error: No se encontró el archivo de log en {self.logFilePath}")
             except OSError as e:
                 # Catch errors like 'xdg-open' or 'open' not found, or no default app associated
-                self.logs = f"Error al abrir el log con la aplicación predeterminada: {e}"
+                self._mostrar(f"Error al abrir el log con la aplicación predeterminada: {e}")
             except Exception as e:
-                self.logs = f"Error inesperado al abrir el log: {e}"
+                self._mostrar(f"Error inesperado al abrir el log: {e}")
         else:
-            self.logs = "No se ha encontrado la ruta del archivo de log."
+            self._mostrar("No se ha encontrado la ruta del archivo de log.")
 
     def update_logs(self, dt):
-        """Lee el archivo de logs y actualiza la propiedad `logs`."""
-        # Esto corre en un Clock cada segundo: una excepción acá se propaga y
-        # tumba la app. Todo el cuerpo va protegido.
+        """Relee el final del log y, si cambió, lo muestra."""
+        # Corre en un Clock: una excepción acá se propaga y tumba la app. Todo
+        # el cuerpo va protegido.
         try:
-            # DEFENSIVE: StringProperty no acepta None, convertir a string vacío
             log_path = getLogFilePath()
         except Exception as e:
-            self.logs = f"Error obteniendo la ruta del log: {e}"
+            self._mostrar(f"Error obteniendo la ruta del log: {e}")
             return
         self.logFilePath = log_path if log_path else ""
-        
-        # Si no hay archivo de log configurado, mostrar mensaje
+
         if not self.logFilePath:
-            self.logs = "No hay archivo de log configurado.\nLos logs se muestran solo en consola."
+            self._mostrar("No hay archivo de log configurado.\n"
+                          "Los logs se muestran solo en consola.")
             return
-        
+
         try:
-            # Solo el final del archivo: leerlo entero cada segundo genera una
-            # textura de texto enorme en Kivy y tumba la app.
-            log_data = readLogTail(path=self.logFilePath)
-            if log_data == self.logs:
-                return
-            self.logs = log_data
-            # Actualizar el scroll si existe el ScrollView
-            if "scroll_view" in self.ids:
-                self.ids.scroll_view.scroll_y = 0
+            # Solo el final del archivo, nunca entero.
+            self._mostrar(readLogTail(path=self.logFilePath))
         except Exception as e:
-            self.logs = f"Error al leer log: {e}"
+            self._mostrar(f"Error al leer log: {e}")
+
+    def _mostrar(self, texto):
+        """
+        Pone `texto` en la lista, un renglón por línea. La lista solo dibuja
+        los renglones que se ven, así que una línea nueva cuesta un renglón y
+        no volver a dibujar todo el log.
+        """
+        if texto == self.logs:
+            return
+        self.logs = texto
+        lista = self.ids.get("lista")
+        if lista is None:
+            return
+        # Quien subió a leer algo no es arrastrado al final con cada línea.
+        estaba_al_final = lista.scroll_y <= 0.01 or not lista.data
+        lineas = [linea for linea in texto.splitlines() if linea.strip()]
+        lista.data = [{"text": linea} for linea in lineas[-MAX_LINEAS:]]
+        if estaba_al_final:
+            lista.scroll_y = 0
