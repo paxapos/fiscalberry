@@ -192,6 +192,7 @@ Paso "4. Actualización silenciosa con Fiscalberry abierto"
 $arranquesAntes = ArranquesRegistrados
 $logActualizacion = Join-Path $tmp "fiscalberry-update.log"
 # Así deja el arranque la 3.7.0.
+if (-not (Test-Path $runKey)) { New-Item $runKey | Out-Null }
 Set-ItemProperty $runKey -Name "Fiscalberry" -Value "`"$exe`" --minimized"
 # Este mutex es el que tendría tomado un Fiscalberry abierto.
 $abierto = New-Object System.Threading.Mutex($false, $mutexName)
