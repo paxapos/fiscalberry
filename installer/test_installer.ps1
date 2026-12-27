@@ -15,6 +15,9 @@
 #   5. Con /RELAUNCH=1 el setup vuelve a abrir Fiscalberry.
 #   6. La desinstalación borra el programa y el arranque con la sesión, pero
 #      conserva el config.ini (la vinculación con el comercio).
+#   7. Instalar en una PC con versiones anteriores sueltas (un .exe o la carpeta
+#      del zip) las cierra y las borra, apunta sus accesos directos a la nueva
+#      y no toca la vinculación ni archivos ajenos.
 #
 # Detalles que no son obvios y que ya hicieron fallar esta prueba antes:
 #
@@ -212,6 +215,101 @@ foreach ($config in $configs) {
     if (-not (Test-Path $config.FullName)) {
         throw "La desinstalación borró $($config.FullName): se perdería la vinculación"
     }
+}
+
+# ---------------------------------------------------------------------------
+Paso "7. Instalación en una PC con versiones anteriores sueltas"
+$escritorio = [Environment]::GetFolderPath("Desktop")
+$inicio = [Environment]::GetFolderPath("Startup")
+$descargas = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")."{374DE290-123F-4565-9164-39C4925E467B}"
+if (-not $descargas) { $descargas = Join-Path $env:USERPROFILE "Downloads" }
+$local = Join-Path $env:SystemDrive "\Local"
+$muiCache = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache"
+$shell = New-Object -ComObject WScript.Shell
+
+# Un programa que solo espera hace de versión anterior: las de verdad se
+# registrarían contra paxapos.com.
+$fuente = Join-Path $tmp "falso.cs"
+$falso = Join-Path $tmp "falso.exe"
+Set-Content $fuente "class P { static void Main() { System.Threading.Thread.Sleep(600000); } }"
+$csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+& $csc /nologo /target:winexe "/out:$falso" $fuente | Out-Host
+if (-not (Test-Path $falso)) { throw "No se pudo compilar el programa de prueba" }
+
+function CrearArchivo([string]$Ruta) {
+    New-Item -ItemType Directory -Force (Split-Path $Ruta) | Out-Null
+    Set-Content $Ruta "x"
+}
+function CrearCopia([string]$Ruta, [switch]$Carpeta, [switch]$Abrir) {
+    New-Item -ItemType Directory -Force (Split-Path $Ruta) | Out-Null
+    Copy-Item $falso $Ruta
+    if ($Carpeta) { CrearArchivo (Join-Path (Split-Path $Ruta) "_internal\escpos\capabilities.json") }
+    if ($Abrir) { Start-Process $Ruta }
+}
+function CrearAcceso([string]$Lnk, [string]$Destino) {
+    $acceso = $shell.CreateShortcut($Lnk)
+    $acceso.TargetPath = $Destino
+    $acceso.WorkingDirectory = Split-Path $Destino
+    $acceso.Save()
+}
+
+$zip = Join-Path $descargas "fiscalberry-windows-gui"
+$enEscritorio = Join-Path $escritorio "fiscalberry-win.exe"
+$enDescargas = Join-Path $zip "fiscalberry-gui\fiscalberry-gui.exe"
+$delInicio = Join-Path $local "impresion\fiscalberry-gui.exe"
+$delRegistro = Join-Path $local "otra\fiscalberry-cli.exe"
+$delAcceso = Join-Path $local "copia\fiscalberry-gui (1).exe"
+$delRun = Join-Path $local "run\fiscalberry-gui.exe"
+CrearCopia $enEscritorio -Abrir
+CrearCopia $enDescargas -Carpeta -Abrir
+CrearCopia (Join-Path $zip "fiscalberry-gui.fb-backup\fiscalberry-gui.exe") -Carpeta
+CrearCopia $delInicio -Abrir
+CrearCopia $delRegistro -Carpeta
+CrearCopia $delAcceso
+CrearCopia $delRun
+$lnkInicio = Join-Path $inicio "Impresora.lnk"
+$lnkEscritorio = Join-Path $escritorio "Tickets.lnk"
+CrearAcceso $lnkInicio $delInicio
+CrearAcceso $lnkEscritorio $delAcceso
+if (-not (Test-Path $muiCache)) { New-Item $muiCache -Force | Out-Null }
+Set-ItemProperty $muiCache -Name "$delRegistro.FriendlyAppName" -Value "fiscalberry-cli.exe"
+Set-ItemProperty $runKey -Name "Impresion" -Value "`"$delRun`" --algo"
+
+$ajenos = @(
+    (Join-Path $zip "fiscalberry-gui\notas.txt"),
+    (Join-Path $descargas "FiscalberrySetup.exe"),
+    (Join-Path $descargas "otra-app\_internal\escpos\otra.dll"),
+    (Join-Path $local "impresion\_internal\ajeno.dll"),
+    (Join-Path $local "impresion\factura.pdf")
+)
+$ajenos | ForEach-Object { CrearArchivo $_ }
+$hashes = @{}
+$configs | ForEach-Object { $hashes[$_.FullName] = (Get-FileHash $_.FullName).Hash }
+
+$logLimpieza = Join-Path $tmp "fiscalberry-limpieza.log"
+$codigo = Ejecutar $setupPath ($silencioso + @("/LOG=`"$logLimpieza`""))
+Get-Content $logLimpieza -Encoding UTF8 | Select-String -SimpleMatch "ersión anterior" | ForEach-Object { Write-Host "log del setup: $($_.Line.Trim())" }
+if ($codigo -ne 0) { throw "El instalador terminó con código $codigo" }
+if (-not (Test-Path $exe)) { throw "Falta $exe después de instalar" }
+
+$abiertos = @(Get-Process -Name "fiscalberry*" -ErrorAction SilentlyContinue)
+if ($abiertos.Count -gt 0) { throw "Quedó abierta una versión anterior: $($abiertos.Path -join ', ')" }
+$viejas = @($enEscritorio, $enDescargas, (Join-Path $zip "fiscalberry-gui\_internal"), (Join-Path $zip "fiscalberry-gui.fb-backup"),
+    $delInicio, (Split-Path $delRegistro), $delAcceso, $delRun, $lnkInicio)
+$quedaron = @($viejas | Where-Object { Test-Path $_ })
+if ($quedaron.Count -gt 0) { throw "No se borró: $($quedaron -join ', ')" }
+$perdidos = @($ajenos | Where-Object { -not (Test-Path $_) })
+if ($perdidos.Count -gt 0) { throw "Se borraron archivos ajenos: $($perdidos -join ', ')" }
+
+foreach ($lnk in @($lnkEscritorio, (Join-Path $escritorio "Fiscalberry.lnk"))) {
+    if (-not (Test-Path $lnk)) { throw "Falta el acceso directo $lnk" }
+    $destino = $shell.CreateShortcut($lnk).TargetPath
+    if ($destino -ne $exe) { throw "$lnk no abre la versión nueva sino '$destino'" }
+}
+if ((Get-ItemProperty $runKey).PSObject.Properties.Name -contains "Impresion") { throw "Quedó el arranque de la versión anterior" }
+if (-not (ValorDeArranque)) { throw "La versión nueva no quedó arrancando con la sesión" }
+foreach ($ruta in $hashes.Keys) {
+    if ((Get-FileHash $ruta).Hash -ne $hashes[$ruta]) { throw "Se modificó ${ruta}: se perdería la vinculación" }
 }
 
 Write-Host ""

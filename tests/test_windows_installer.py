@@ -124,3 +124,17 @@ def test_release_publica_el_instalador():
 
     assert "name: fiscalberry-windows-installer" in contenido
     assert "./artifacts/FiscalberrySetup.exe" in contenido
+
+
+def test_instalador_quita_las_versiones_anteriores_y_la_ci_lo_prueba():
+    contenido = INSTALLER.read_text(encoding="utf-8-sig")
+    script = PRUEBA_INSTALADOR.read_text(encoding="utf-8")
+
+    # Se cierran antes de copiar y se borran recién con la nueva instalada.
+    assert "function PrepareToInstall(" in contenido
+    assert "CurStep = ssPostInstall" in contenido
+    # La vinculación, las impresoras y los setups del updater viven ahí.
+    assert "{localappdata}\\Fiscalberry" in contenido
+    assert "No se borró: " in script
+    assert "Se borraron archivos ajenos" in script
+    assert "se perdería la vinculación" in script
