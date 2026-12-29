@@ -22,8 +22,7 @@ source.main_py = main.py
 source.include_exts = py,png,jpg,kv,atlas,json,svg,pem,crt,ico # Add other extensions if needed (e.g., fonts, sounds)
 
 # (list) List of inclusions using pattern matching (relative to source.dir)
-# Include assets and the capabilities.json at the root of src
-source.include_patterns = assets/*, capabilities.json
+source.include_patterns = assets/*
 
 # (list) Source files to exclude (let empty to not exclude anything)
 # source.exclude_exts = spec
@@ -49,6 +48,7 @@ version.filename = %(source.dir)s/fiscalberry/version.py
 # NOTE: Dependencias COMPLETAS verificadas del proyecto:
 # - python-escpos: appdirs, argcomplete, importlib-resources, Pillow, python-barcode, PyYAML, qrcode, setuptools, six
 # - python-socketio: python-engineio, bidict, simple-websocket, wsproto, h11
+# - bidict: typing-extensions (la pide en Python menor a 3.12, y este APK lleva 3.11)
 # - websocket-client: SIN esto engineio cae a HTTP long-polling (un request
 #   nuevo cada pocos segundos: despierta la radio y castiga la batería, y es
 #   más frágil con la pantalla apagada). Con él usa WebSocket, una sola
@@ -60,11 +60,11 @@ version.filename = %(source.dir)s/fiscalberry/version.py
 # NOTA: SQLite3 viene integrado con python3, no se especifica separadamente
 
 # GUI MODE (default) - CON Kivy:
-requirements = hostpython3,python3,kivy,python-escpos,python-barcode,appdirs,argcomplete,importlib-resources,pyyaml,setuptools,six,qrcode,pillow,pyserial,pyusb,python-socketio[client],python-engineio,websocket-client,bidict,simple-websocket,wsproto,h11,requests,urllib3,certifi,idna,chardet,platformdirs,pyjnius,pika,filetype,paho-mqtt
+requirements = hostpython3,python3,kivy,python-escpos,python-barcode,appdirs,argcomplete,importlib-resources,pyyaml,setuptools,six,qrcode,pillow,pyserial,pyusb,python-socketio[client],python-engineio,websocket-client,bidict,typing-extensions,simple-websocket,wsproto,h11,requests,urllib3,certifi,idna,chardet==5.2.0,platformdirs,pyjnius,pika,filetype,paho-mqtt
 
 # CLI MODE - SIN Kivy (descomentar y comentar línea arriba):
 # APK resultante: ~12-15 MB vs ~49 MB (GUI)
-#requirements = hostpython3,python3,pyjnius,pika,python-socketio[client],python-engineio,python-escpos,qrcode,pillow,pyserial,pyusb,requests,platformdirs,bidict,simple-websocket,wsproto,h11,urllib3,certifi,idna,chardet,python-barcode,appdirs,setuptools,six,pyyaml,importlib-resources,filetype,argcomplete
+#requirements = hostpython3,python3,pyjnius,pika,python-socketio[client],python-engineio,python-escpos,qrcode,pillow,pyserial,pyusb,requests,platformdirs,bidict,typing-extensions,simple-websocket,wsproto,h11,urllib3,certifi,idna,chardet,python-barcode,appdirs,setuptools,six,pyyaml,importlib-resources,filetype,argcomplete
 
 
 # (str) Presplash of the application
@@ -107,7 +107,7 @@ android.presplash_color = purple
 #   Un servicio de impresión no necesita ubicación en segundo plano.
 # - SCHEDULE_EXACT_ALARM, USE_EXACT_ALARM: Para reconexiones programadas (API 31+)
 # Nota: Los permisos específicos de versión se manejan en runtime
-android.permissions = INTERNET,FOREGROUND_SERVICE,FOREGROUND_SERVICE_DATA_SYNC,FOREGROUND_SERVICE_CONNECTED_DEVICE,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,WAKE_LOCK,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,BLUETOOTH,BLUETOOTH_ADMIN,BLUETOOTH_SCAN,BLUETOOTH_CONNECT,ACCESS_COARSE_LOCATION,ACCESS_FINE_LOCATION,REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,RECEIVE_BOOT_COMPLETED,POST_NOTIFICATIONS,SCHEDULE_EXACT_ALARM,USE_EXACT_ALARM,CHANGE_WIFI_STATE,CHANGE_NETWORK_STATE,REQUEST_INSTALL_PACKAGES
+android.permissions = INTERNET,FOREGROUND_SERVICE,FOREGROUND_SERVICE_DATA_SYNC,FOREGROUND_SERVICE_CONNECTED_DEVICE,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,WAKE_LOCK,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,BLUETOOTH,BLUETOOTH_ADMIN,BLUETOOTH_SCAN,BLUETOOTH_CONNECT,ACCESS_COARSE_LOCATION,ACCESS_FINE_LOCATION,RECEIVE_BOOT_COMPLETED,POST_NOTIFICATIONS,SCHEDULE_EXACT_ALARM,USE_EXACT_ALARM,CHANGE_WIFI_STATE,CHANGE_NETWORK_STATE,REQUEST_INSTALL_PACKAGES
 
 # (list) features (adds uses-feature tags to manifest)
 # Habilitar soporte para impresoras USB y Bluetooth

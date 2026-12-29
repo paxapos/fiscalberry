@@ -71,3 +71,40 @@ def test_write_status_nunca_lanza(monkeypatch):
 
     monkeypatch.setattr(service_status, "_status_file_path", explota)
     service_status.write_status(sio_connected=True, mqtt_connected=True)
+
+
+def test_estado_con_fecha_futura_se_ignora(status_en_tmp):
+    """Si el reloj del equipo se atrasa (tablets con mala pila lo hacen al
+    sincronizar la hora), el archivo de un servicio que ya murió quedaba
+    "fresco" hasta que el reloj lo alcanzara, y la pantalla mostraba
+    "conectado" sin nadie detrás."""
+    service_status.write_status(sio_connected=True, mqtt_connected=True)
+
+    payload = json.loads(status_en_tmp.read_text())
+    payload["ts"] += 3600
+    status_en_tmp.write_text(json.dumps(payload))
+
+    assert service_status.read_status() is None
+
+
+def test_un_desfasaje_minimo_del_reloj_no_da_el_servicio_por_caido(status_en_tmp):
+    service_status.write_status(sio_connected=True, mqtt_connected=True)
+
+    payload = json.loads(status_en_tmp.read_text())
+    payload["ts"] += 0.5
+    status_en_tmp.write_text(json.dumps(payload))
+
+    assert service_status.read_status() is not None
+
+
+def test_lo_que_se_agrega_viaja_pero_no_pisa_lo_basico(status_en_tmp):
+    service_status.write_status(
+        sio_connected=True, mqtt_connected=False,
+        extra={"fase": "conectado", "salud": {"notificaciones": True},
+               "ts": 1, "pid": 1, "mqtt_connected": True})
+
+    estado = service_status.read_status()
+    assert estado["fase"] == "conectado"
+    assert estado["salud"] == {"notificaciones": True}
+    assert estado["pid"] == os.getpid()
+    assert estado["mqtt_connected"] is False

@@ -13,6 +13,8 @@ directorio de config, que ambos procesos comparten (misma app, mismo UID).
 
 El estado se considera VENCIDO si nadie lo actualizó hace más de
 STATUS_MAX_AGE_SECONDS: un archivo viejo significa servicio caído, no conectado.
+
+Qué trae el archivo está en docs/conexion-y-estado-del-servicio.md.
 """
 
 import json
@@ -29,12 +31,19 @@ STATUS_FILE_NAME = "service_status.json"
 # Ventana de gracia: el servicio escribe cada ~5s, así que 20s tolera un par de
 # ciclos perdidos (GC, Doze) sin reportar "caído" en falso.
 STATUS_MAX_AGE_SECONDS = 20
+# Cuánto puede estar "en el futuro" la marca de tiempo sin darla por inválida:
+# alcanza para un ajuste fino del reloj entre que se escribe y se lee.
+STATUS_FUTURE_TOLERANCE_SECONDS = 2
 
 # Pedidos de la UI al servicio (cola de impresión). Uno más viejo que esto no se
 # ejecuta: nadie está esperando la respuesta.
 REQUEST_FILE_NAME = "service_request.json"
 RESPONSE_FILE_NAME = "service_response.json"
 REQUEST_MAX_AGE_SECONDS = 30
+
+# Está mientras alguien haya detenido el servicio desde la pantalla de Android.
+# También lo mira el Java (EstadoEnDisco.detenidoPorElUsuario).
+STOP_FILE_NAME = "detenido_por_el_usuario"
 
 
 def _status_file_path():
@@ -49,14 +58,14 @@ def write_status(sio_connected, mqtt_connected, extra=None):
     Publica el estado actual. Nunca lanza: es telemetría, no puede tumbar el
     servicio de impresión.
     """
-    payload = {
+    # Lo básico va al final: nada de lo que se agregue puede pisarlo.
+    payload = dict(extra or {})
+    payload.update({
         "ts": time.time(),
         "pid": os.getpid(),
         "sio_connected": bool(sio_connected),
         "mqtt_connected": bool(mqtt_connected),
-    }
-    if extra:
-        payload.update(extra)
+    })
 
     try:
         _escribir_json(_status_file_path(), payload)
@@ -97,7 +106,16 @@ def read_status(max_age_seconds=STATUS_MAX_AGE_SECONDS):
     ts = payload.get("ts")
     if not isinstance(ts, (int, float)):
         return None
-    if max_age_seconds is not None and (time.time() - ts) > max_age_seconds:
+    if max_age_seconds is None:
+        return payload
+    edad = time.time() - ts
+    if edad > max_age_seconds:
+        return None
+    # Una marca del futuro significa que el reloj se atrasó después de
+    # escribirla: no se puede saber qué tan vieja es. Con el servicio vivo se
+    # corrige sola en la próxima escritura; con el servicio muerto, darla por
+    # buena mostraría "conectado" hasta que el reloj la alcance.
+    if edad < -STATUS_FUTURE_TOLERANCE_SECONDS:
         return None
     return payload
 
@@ -114,6 +132,31 @@ def clear_status():
 
 def _ruta_junto_al_estado(nombre):
     return os.path.join(os.path.dirname(_status_file_path()), nombre)
+
+
+def pedir_parada():
+    """
+    Deja dicho que el servicio de Android tiene que terminar y no volver a
+    iniciarse. Vale hasta que alguien toque «Iniciar servicio» o se reinicie el
+    equipo.
+    """
+    path = _ruta_junto_al_estado(STOP_FILE_NAME)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8"):
+        pass
+
+
+def parada_pedida():
+    return os.path.exists(_ruta_junto_al_estado(STOP_FILE_NAME))
+
+
+def levantar_parada():
+    try:
+        os.unlink(_ruta_junto_al_estado(STOP_FILE_NAME))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.error(f"No se pudo borrar que el servicio estaba detenido: {e}")
 
 
 def pedir_al_servicio(comando):

@@ -180,17 +180,20 @@ def main():
     # Si se especifica --from-config, intentar leer del archivo de configuración
     if args.from_config:
         config = get_config_from_file()
-        if config:
-            args.host = config['host']
-            args.port = config['port']
-            args.user = config['user']
-            args.password = config['password']
-            if config.get('tls', {}).get('use_tls'):
-                tls_cfg = config['tls']
-            print(f"Usando configuración de Fiscalberry:")
-            print(f"  Host: {args.host}")
-            print(f"  Puerto: {args.port}")
-            print(f"  Usuario: {args.user}\n")
+        if not config.get('host'):
+            print("config.ini no tiene los datos del broker: los manda el servidor y no se "
+                  "guardan. Pasalos con --host, --port, --user y --password.")
+            return 1
+        args.host = config['host']
+        args.port = config['port']
+        args.user = config['user']
+        args.password = config['password']
+        if config.get('tls', {}).get('use_tls'):
+            tls_cfg = config['tls']
+        print(f"Usando configuración de Fiscalberry:")
+        print(f"  Host: {args.host}")
+        print(f"  Puerto: {args.port}")
+        print(f"  Usuario: {args.user}\n")
     
     print(f"Probando conexión a {args.host}:{args.port}...\n")
     

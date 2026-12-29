@@ -9,6 +9,7 @@ from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.printer_error_detector import PrinterErrorDetector, analyze_printer_response
 from escpos.escpos import EscposIO
 from escpos.constants import QR_ECLEVEL_H,CD_KICK_2
+from escpos.exceptions import DeviceNotFoundError
 
 logger = getLogger()
 
@@ -153,6 +154,46 @@ class PrinterException(Exception):
     pass
 
 
+# Errores que son de la conexión con la impresora y no del contenido del
+# ticket. OSError incluye timeouts, "broken pipe" y los de USB y Bluetooth.
+FALLAS_DE_CONEXION = (OSError, DeviceNotFoundError)
+
+
+class _BytesEnviados:
+    """Cuenta los bytes que el driver dio por mandados mientras dura el `with`.
+
+    Que el driver los haya aceptado no prueba que la impresora los recibió
+    (en red quedan en el buffer del sistema): cero es "no salió nada" seguro,
+    más de cero es "puede haber salido algo".
+
+    python-escpos no avisa cuánto llegó a mandar: se envuelve el `_raw` de ESE
+    driver (no el de la clase) y al salir se lo deja como estaba.
+    """
+
+    _SIN_ATRIBUTO = object()
+
+    def __init__(self, impresora):
+        self._impresora = impresora
+        self.total = 0
+
+    def __enter__(self):
+        self._previo = vars(self._impresora).get("_raw", self._SIN_ATRIBUTO)
+        enviar = self._impresora._raw
+
+        def enviar_y_contar(msg):
+            enviar(msg)
+            self.total += len(msg)
+
+        self._impresora._raw = enviar_y_contar
+        return self
+
+    def __exit__(self, *exc):
+        if self._previo is self._SIN_ATRIBUTO:
+            vars(self._impresora).pop("_raw", None)
+        else:
+            self._impresora._raw = self._previo
+
+
 class EscPComandos():
 
     __preFillTrailer = None
@@ -166,6 +207,10 @@ class EscPComandos():
 
     def __init__(self, printer, columns=None):
         self.printer = printer
+        # La primera falla de conexión que run() atajó con parte del ticket ya
+        # enviada (None si no hubo): el ticket no se reintenta, pero quien
+        # llama tiene que saber que la impresora no quedó bien.
+        self.falla_de_conexion = None
         
         # Usar columns del parámetro, o default 40 (80mm según v1.0.26)
         self.total_cols = int(columns) if columns else self.DEFAULT_COLUMNS
@@ -250,10 +295,21 @@ class EscPComandos():
 
     def run(self, jsonTicket):
         # Se abre antes de escribir: si la impresora no está, no salió nada y la
-        # excepción llega al spooler, que reintenta sin riesgo de duplicar.
+        # excepción llega al spooler, que reintenta sin riesgo de duplicar. Lo
+        # mismo si el driver sabe ver que la impresora conectó y cortó.
         self.printer.open()
+        comprobar = getattr(self.printer, "comprobar_recien_conectada", None)
+        if comprobar is not None:
+            try:
+                comprobar()
+            except Exception:
+                self.printer.close()
+                raise
+        self.falla_de_conexion = None
+        sin_imprimir = None
         try:
-            with EscposIO(self.printer, autocut=False, autoclose=True) as escpos:
+            with _BytesEnviados(self.printer) as enviados, \
+                    EscposIO(self.printer, autocut=False, autoclose=True) as escpos:
                 actions = jsonTicket.keys()
                 rta = []
                 
@@ -264,8 +320,10 @@ class EscPComandos():
                         params = jsonTicket[action]
 
                         if action == "openDrawer":
-                            # LOG 1: JSON completo que llega a fiscalberry
-                            logger.info("[CAJON] JSON recibido en fiscalberry: %s" % jsonTicket)
+                            # LOG 1: llegó un ticket que abre el cajón. Solo sus
+                            # acciones: el contenido son datos de la venta.
+                            logger.info("[CAJON] ticket con openDrawer recibido (acciones: %s)"
+                                        % ", ".join(str(k) for k in jsonTicket))
 
                         try:
                             if isinstance(params, list):
@@ -280,6 +338,17 @@ class EscPComandos():
                                 logger.info("[CAJON] openDrawer ejecutado correctamente. Resultado: %s" % res)
                             rta.append({"action": action, "rta": res})
                         except Exception as e:
+                            if isinstance(e, FALLAS_DE_CONEXION):
+                                if not enviados.total:
+                                    # La impresora cortó sin recibir un solo
+                                    # byte: no hay nada impreso que duplicar,
+                                    # así que el spooler lo reintenta, igual
+                                    # que si no hubiera abierto.
+                                    sin_imprimir = e
+                                    raise
+                                if self.falla_de_conexion is None:
+                                    self.falla_de_conexion = e
+
                             # LOG 2: Donde se produce el error
                             if action == "openDrawer":
                                 logger.error("[CAJON] ERROR al ejecutar openDrawer. Tipo: %s | Detalle: %s" % (type(e).__name__, e))
@@ -316,6 +385,8 @@ class EscPComandos():
                 return rta
                 
         except Exception as e:
+            if e is sin_imprimir:
+                raise
             error_msg = f"Error crítico en EscPComandos.run: {e}"
             logger.error(error_msg, exc_info=True)
             

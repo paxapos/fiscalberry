@@ -1,31 +1,16 @@
 # src/main.py
 """
-Android UI Entry Point
+Punto de entrada de la pantalla en Android.
 
-Buildozer requires main.py in the root of source.dir.
-Redirects to the Android UI entry point.
+Buildozer exige un main.py en la raíz de source.dir; el arranque de verdad
+está en fiscalberry.android.app.main, que deja en el log por qué no pudo abrir.
 """
-import runpy
 import os
+import runpy
 import sys
 
-try:
-    src_dir = os.path.dirname(os.path.abspath(__file__))
-    if src_dir not in sys.path:
-        sys.path.insert(0, src_dir)
-    
-    runpy.run_module('fiscalberry.android.app.main', run_name='__main__')
-    
-except Exception as e:
-    print(f"FATAL ERROR in main.py: {e}")
-    import traceback
-    traceback.print_exc()
-    
-    try:
-        with open('/sdcard/fiscalberry_crash.log', 'w') as f:
-            f.write(f"FATAL ERROR: {e}\n")
-            f.write(traceback.format_exc())
-    except:
-        pass
-    
-    sys.exit(1)
+src_dir = os.path.dirname(os.path.abspath(__file__))
+if src_dir not in sys.path:
+    sys.path.insert(0, src_dir)
+
+runpy.run_module('fiscalberry.android.app.main', run_name='__main__')

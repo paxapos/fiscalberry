@@ -406,9 +406,48 @@ def _proceso_vivo(pid):
 # Android
 # --------------------------------------------------------------------------
 
+def _intent_del_resultado(contexto):
+    """
+    El aviso con el que Android informa cómo va la instalación (entre otras
+    cosas, que falta la confirmación del usuario).
+
+    Va dirigido a la propia app: Android 14 rechaza, para las apps que apuntan
+    a esa versión, un PendingIntent modificable cuyo Intent no dice a quién va.
+    """
+    from jnius import autoclass
+
+    paquete = contexto.getPackageName()
+    intent = autoclass("android.content.Intent")(paquete + ".APK_INSTALL_RESULT")
+    intent.setPackage(paquete)
+    return intent
+
+
+def android_puede_completar_la_instalacion():
+    """
+    True si este APK trae quién reciba el aviso de `_intent_del_resultado`.
+
+    Sin ese receptor la pantalla de confirmación no se abre nunca y la
+    instalación no puede terminar: bajar el APK es gastar datos y disco para
+    nada. Si no se puede averiguar se devuelve False por lo mismo.
+    """
+    try:
+        from fiscalberry.common.android_context import get_android_context
+
+        contexto = get_android_context()
+        if contexto is None:
+            return False
+        receptores = contexto.getPackageManager().queryBroadcastReceivers(
+            _intent_del_resultado(contexto), 0)
+        return receptores is not None and not receptores.isEmpty()
+    except Exception as e:
+        logger.debug("No se pudo consultar quién recibe el resultado de instalar: %s", e)
+        return False
+
+
 def apply_android(apk_path, version, version_previa):
     """
-    Lanza el instalador del sistema con el APK ya descargado y verificado.
+    Le entrega al instalador del sistema el APK ya descargado y verificado.
+    El instalador se queda con su copia: el archivo se puede borrar al volver.
 
     Limitaciones que NO son nuestras y conviene tener presentes:
     - El usuario tiene que aceptar. No existe instalación silenciosa sideload.
@@ -434,7 +473,7 @@ def apply_android(apk_path, version, version_previa):
     except Exception as e:
         raise ApplyError(f"no se pudo abrir el instalador de Android: {e}")
 
-    logger.info("Instalador de Android abierto para la versión %s. "
+    logger.info("Versión %s entregada al instalador de Android. "
                 "Falta que el usuario acepte.", version)
     return True
 
@@ -454,7 +493,6 @@ def _instalar_con_package_installer(contexto, apk_path):
     """
     from jnius import autoclass
 
-    Intent = autoclass("android.content.Intent")
     PendingIntent = autoclass("android.app.PendingIntent")
     SessionParams = autoclass("android.content.pm.PackageInstaller$SessionParams")
     BuildVersion = autoclass("android.os.Build$VERSION")
@@ -481,8 +519,8 @@ def _instalar_con_package_installer(contexto, apk_path):
         # le agrega extras al confirmar. Con FLAG_IMMUTABLE, commit() falla.
         FLAG_MUTABLE = 0x02000000
         flags = FLAG_MUTABLE if BuildVersion.SDK_INT >= 31 else 0
-        intent = Intent(contexto.getPackageName() + ".APK_INSTALL_RESULT")
-        pending = PendingIntent.getBroadcast(contexto, session_id, intent, flags)
+        pending = PendingIntent.getBroadcast(
+            contexto, session_id, _intent_del_resultado(contexto), flags)
         session.commit(pending.getIntentSender())
     except Exception:
         try:

@@ -29,7 +29,8 @@ def _pasos(job):
     return {p.get("name", p.get("uses")): (i, p) for i, p in enumerate(job["steps"])}
 
 
-FIRMAS = ("Sign Windows GUI", "Sign Windows CLI", "Sign Windows Installer")
+FIRMAS = ("Sign Windows GUI", "Sign Windows CLI", "Sign Windows Installer",
+          "Sign Windows CLI Installer")
 
 
 def test_sin_secretos_no_se_intenta_firmar(job):
@@ -66,7 +67,8 @@ def test_se_verifican_editor_huella_y_todos_los_binarios(job):
     assert "verify-signatures.ps1" in script
     assert "vars.WINDOWS_SIGNING_SUBJECT" in script
     assert "vars.WINDOWS_SIGNING_THUMBPRINT" in script
-    for binario in ("fiscalberry-gui.exe", "fiscalberry-cli.exe", "FiscalberrySetup.exe"):
+    for binario in ("fiscalberry-gui.exe", "fiscalberry-cli.exe", "FiscalberrySetup.exe",
+                    "FiscalberrySetup-CLI.exe"):
         assert binario in script
 
 

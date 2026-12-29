@@ -9,6 +9,7 @@ public final class Log {
     public static int i(String tag, String msg) { return escribir(tag, msg, null); }
     public static int w(String tag, String msg) { return escribir(tag, msg, null); }
     public static int w(String tag, String msg, Throwable e) { return escribir(tag, msg, e); }
+    public static int e(String tag, String msg) { return escribir(tag, msg, null); }
     public static int e(String tag, String msg, Throwable e) { return escribir(tag, msg, e); }
 
     private static int escribir(String tag, String msg, Throwable e) {

@@ -24,6 +24,7 @@ Con la variable:
 
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -196,8 +197,8 @@ class AppFalsa:
         self._is_android = android
         self.root = ScreenManagerFalso(actual, con_asistente)
         self.servicios = 0
-        self.servicio_android = 0
         self.tenant = "pizzeria"
+        self._servicio = SimpleNamespace(corre_en_este_proceso=not android)
 
     def updatePropertiesWithConfig(self):
         pass
@@ -207,9 +208,6 @@ class AppFalsa:
 
     def on_stop_service(self):
         self.servicios = 0
-
-    def _start_android_service(self):
-        self.servicio_android += 1
 
     def _pantalla_tras_adopcion(self):
         return self._cls._pantalla_tras_adopcion(self)
@@ -250,13 +248,13 @@ def test_sin_el_asistente_despues_de_vincular_va_a_la_principal(app_cls, store):
     assert store.read() == {}  # ni siquiera se deja la marca
 
 
-def test_en_android_se_arranca_tambien_el_servicio_foreground(app_cls, store):
+def test_en_android_despues_de_vincular_tambien_se_inicia_el_servicio(app_cls, store):
     app = AppFalsa(app_cls, ConfigFalso(), con_asistente=False, android=True)
 
     app.after_adoption()
 
     assert app.root.current == "main"
-    assert app.servicio_android == 1
+    assert app.servicios == 1
 
 
 def test_si_ya_hay_impresoras_despues_de_vincular_va_a_la_principal(app_cls, store, con_la_variable):

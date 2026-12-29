@@ -1,5 +1,6 @@
 """
-Actualizar la GUI de Windows con el instalador (FiscalberrySetup.exe).
+Actualizar Fiscalberry en Windows con su instalador: FiscalberrySetup.exe la GUI
+y FiscalberrySetup-CLI.exe la consola (el nombre lo da install_kind.asset_name).
 
 Por qué no se sigue reemplazando la carpeta con el zip: el instalador de Inno
 Setup deja `unins000.exe/.dat` y la entrada en "Aplicaciones" de Windows. El
@@ -53,8 +54,9 @@ def installer_dir():
     return d
 
 
-def setup_path(version):
-    return os.path.join(installer_dir(), f"FiscalberrySetup-{version}.exe")
+def setup_path(version, asset=SETUP_ASSET):
+    nombre, extension = os.path.splitext(asset)
+    return os.path.join(installer_dir(), f"{nombre}-{version}{extension}")
 
 
 def log_path(version):
@@ -114,7 +116,7 @@ def _sha256(ruta):
     return h.hexdigest()
 
 
-def preparar_respaldo(version_actual, repo=release_source.DEFAULT_REPO):
+def preparar_respaldo(version_actual, repo=release_source.DEFAULT_REPO, asset=SETUP_ASSET):
     """
     Deja guardado y verificado el setup de la versión que está corriendo.
 
@@ -125,20 +127,20 @@ def preparar_respaldo(version_actual, repo=release_source.DEFAULT_REPO):
     """
     tag = f"v{version_actual}"
     release = release_source.release_for_tag(
-        tag, [SETUP_ASSET, release_source.CHECKSUMS_ASSET], repo)
+        tag, [asset, release_source.CHECKSUMS_ASSET], repo)
 
     # El SHA256SUMS del tag dice si esa versión publicó instalador: las
     # anteriores al instalador no lo listan. Sin checksum tampoco se guarda
     # nada: un respaldo que no se puede verificar no sirve para revertir.
-    esperado = release_source.fetch_checksums(release).get(SETUP_ASSET)
+    esperado = release_source.fetch_checksums(release).get(asset)
     if not esperado:
         logger.warning("La versión %s no publicó %s (o no se pudo verificar): "
                        "esta actualización no va a tener reversión local.",
-                       version_actual, SETUP_ASSET)
+                       version_actual, asset)
         return None
-    asset = release.asset(SETUP_ASSET)
+    publicado = release.asset(asset)
 
-    destino = setup_path(version_actual)
+    destino = setup_path(version_actual, asset)
     if os.path.isfile(destino):
         try:
             if _sha256(destino) == esperado.lower():
@@ -148,8 +150,8 @@ def preparar_respaldo(version_actual, repo=release_source.DEFAULT_REPO):
 
     parcial = destino + ".part"
     try:
-        staging.download(asset["url"], parcial, esperado,
-                         expected_size=asset.get("size"))
+        staging.download(publicado["url"], parcial, esperado,
+                         expected_size=publicado.get("size"))
         os.replace(parcial, destino)
     except (staging.StagingError, OSError) as e:
         logger.warning("No se pudo guardar el setup de %s como respaldo (%s): "
@@ -191,7 +193,7 @@ def aplicar(setup_descargado, destino_dir, version, version_previa, respaldo):
     conserva: cuando salga la versión siguiente, ése va a ser su respaldo sin
     tener que bajarlo de nuevo.
     """
-    copia = setup_path(version)
+    copia = setup_path(version, os.path.basename(setup_descargado))
     try:
         if os.path.abspath(setup_descargado) != os.path.abspath(copia):
             shutil.copy2(setup_descargado, copia)
