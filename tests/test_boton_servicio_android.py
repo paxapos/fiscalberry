@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 La botonera de la pantalla principal: "Iniciar/Detener servicio", "Ver Logs" y,
-en Windows, "Impresoras".
+si se pidió el asistente, "Impresoras".
 
 En Android el botón de detener estuvo oculto, porque no detenía nada. Google
 Play exige que quien usa la app pueda detener su servicio en primer plano: ahora

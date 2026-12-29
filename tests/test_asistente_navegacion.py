@@ -390,7 +390,8 @@ def abrir_app(app_cls, store, monkeypatch):
     pystray = _pystray_falso()
     monkeypatch.setitem(sys.modules, "pystray", pystray)
     monkeypatch.setattr(modulo, "Configberry", ConfigVinculada)
-    monkeypatch.setattr(modulo, "ServiceController", lambda: None)
+    monkeypatch.setattr(modulo.servicio_de_impresion, "crear",
+                        lambda es_android: SimpleNamespace(preparar=lambda: None, asegurar=lambda: None))
     monkeypatch.setattr(AdoptScreen, "on_enter", lambda self: None)
     monkeypatch.setattr(app_cls, "_setup_signal_handlers", lambda self: None)
     monkeypatch.setattr(app_cls, "on_start_service", lambda self: None)
