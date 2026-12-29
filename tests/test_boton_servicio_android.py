@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 La botonera de la pantalla principal: "Iniciar/Detener servicio", "Ver Logs" y,
-en Windows, "Impresoras".
+si se pidió el asistente, "Impresoras".
 
 En Android el botón de detener estuvo oculto, porque no detenía nada. Google
 Play exige que quien usa la app pueda detener su servicio en primer plano: ahora
@@ -120,8 +120,8 @@ def test_el_boton_de_detener_se_ve_y_se_puede_tocar(pantalla_principal):
     assert boton.width == pytest.approx(botones["Ver Logs"].width, abs=1)
 
 
-def test_sin_asistente_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
-    """Sin asistente de impresoras (Linux y Android) no queda un hueco a la derecha."""
+def test_en_escritorio_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
+    """Donde estaba el botón "Impresoras" no queda un hueco ni nada que tocar."""
     app, pantalla = pantalla_principal
 
     app.printer_wizard_available = False
@@ -133,9 +133,11 @@ def test_sin_asistente_los_dos_botones_llegan_a_los_bordes(pantalla_principal):
     assert detener.x == pytest.approx(botonera.x, abs=0.5)
     assert logs.right == pytest.approx(botonera.right, abs=0.5)
     assert logs.x - detener.right == pytest.approx(14, abs=1)
+    impresoras = botones["Impresoras"]
+    assert (impresoras.width, impresoras.opacity, impresoras.disabled) == (0, 0, True)
 
 
-def test_en_windows_los_tres_botones_se_reparten_la_fila(pantalla_principal):
+def test_con_el_asistente_pedido_los_tres_botones_se_reparten_la_fila(pantalla_principal):
     app, pantalla = pantalla_principal
 
     app.printer_wizard_available = True
