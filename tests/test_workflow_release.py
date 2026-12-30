@@ -132,6 +132,68 @@ def test_el_apk_lleva_las_versiones_de_conexion_fijadas(android, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Nada se publica sin haberlo abierto
+# ---------------------------------------------------------------------------
+
+def test_sin_todas_las_pruebas_en_verde_no_se_publica_nada(workflow):
+    """v3.7.0 se publicó y no pasaba del ícono. `always()`, `!cancelled()` o
+    `continue-on-error` dejarían salir un release con algo roto."""
+    jobs = workflow["jobs"]
+    assert {"tests", "build-linux", "build-windows", "build-android",
+            "probar-android"} <= set(jobs["create-release"]["needs"])
+    assert "probar-android" in jobs["completar-release"]["needs"]
+    for job in ("create-release", "completar-release", "probar-android"):
+        assert not re.search(r"always\(|cancelled\(|failure\(", jobs[job].get("if", "")), job
+    for job in ("build-linux", "build-windows", "build-android", "probar-android"):
+        assert "continue-on-error" not in yaml.safe_dump(jobs[job]), job
+
+
+def test_se_prueba_el_mismo_apk_que_se_publica(workflow):
+    probar = workflow["jobs"]["probar-android"]
+    subido = _paso(workflow["jobs"]["build-android"], "Upload Android Artifact")["with"]["name"]
+    publicado = _paso(workflow["jobs"]["create-release"], "Download Android Artifact")["with"]["name"]
+    assert probar["with"]["artefacto"] == subido == publicado
+
+    with open(os.path.join(RAIZ, probar["uses"]), encoding="utf-8") as archivo:
+        prueba = yaml.safe_load(archivo)["jobs"]["emulador"]
+    # Android 11 es el de las tablets de los locales.
+    assert "'[30, 34]'" in prueba["strategy"]["matrix"]["api"]
+    emulador = _paso(prueba, "Probar en el emulador")
+    assert re.search(r"@[0-9a-f]{40}$", emulador["uses"])
+    assert "VARIANTE=github" in emulador["with"]["script"]
+    # La app no puede llegar al PaxaPos de verdad.
+    assert "-dns-server 192.0.2.1" in emulador["with"]["emulator-options"]
+
+
+@pytest.mark.parametrize("artefacto, codigo, fallas, pasa", [
+    ("fiscalberry-android-gui", "0", "", True),
+    ("fiscalberry-android-gui", "1", "la pantalla no abrió: quedó en el ícono\n", False),
+    # El control con v3.7.0: tiene que fallar, y por eso y no por otra cosa.
+    ("", "1", "la pantalla no abrió: quedó en el ícono\n", True),
+    ("", "1", "el APK no instala en Android API 30\n", False),
+    ("", "0", "", False),
+])
+def test_el_resultado_del_emulador_decide(tmp_path, artefacto, codigo, fallas, pasa):
+    with open(os.path.join(RAIZ, ".github", "workflows", "probar-apk-android.yml"),
+              encoding="utf-8") as archivo:
+        paso = _paso(yaml.safe_load(archivo)["jobs"]["emulador"], "Resultado")
+    (tmp_path / "codigo.txt").write_text(codigo + "\n")
+    (tmp_path / "resultado-emulador").mkdir()
+    (tmp_path / "resultado-emulador" / "fallas.txt").write_text(fallas, encoding="utf-8")
+
+    resultado = _correr(paso["run"], tmp_path, ARTEFACTO=artefacto)
+
+    assert (resultado.returncode == 0) is pasa, resultado.stdout + resultado.stderr
+
+
+def test_los_binarios_de_linux_se_abren_antes_de_dejarlos_para_publicar(workflow):
+    orden = _orden(workflow["jobs"]["build-linux"])
+    assert (orden.index("Package Linux Binaries")
+            < orden.index("Probar que los binarios de Linux arrancan")
+            < orden.index("Upload Linux GUI Artifact"))
+
+
+# ---------------------------------------------------------------------------
 # La suite que tiene que pasar antes (tests.yml)
 # ---------------------------------------------------------------------------
 

@@ -1234,7 +1234,10 @@ def correr(opciones, adb=None, plazos=None):
         conectada = etapa.correr(
             "Se conecta a Socket.IO y a MQTT e imprime",
             lambda: etapa.conecta_e_imprime(abierta), sanear=False)
-        if conectada:
+        if conectada and opciones.solo_lo_basico:
+            etapa.correr("Se cae la pasarela y vuelve", etapa.se_cae_la_pasarela)
+            etapa.correr("Se cae el broker y vuelve", etapa.se_cae_el_broker)
+        elif conectada:
             etapa.correr("Candados, notificación y vigía", etapa.lo_que_mantiene_vivo_al_servicio)
             etapa.correr("Se cae la pasarela y vuelve", etapa.se_cae_la_pasarela)
             etapa.correr("Se cae el broker y vuelve", etapa.se_cae_el_broker)
@@ -1272,6 +1275,9 @@ def leer_opciones(argv=None):
                         help="ruta del config.ini de la app dentro del equipo")
     parser.add_argument("--salida", required=True,
                         help="carpeta donde quedan los eventos de los servidores y las mediciones")
+    parser.add_argument("--solo-lo-basico", action="store_true",
+                        help="conectarse, imprimir y volver de un servidor caído; sin lo que "
+                             "hace el Java de la variante de Google Play")
     return parser.parse_args(argv)
 
 

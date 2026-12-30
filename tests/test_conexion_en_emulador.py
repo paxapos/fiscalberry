@@ -751,7 +751,7 @@ def test_si_la_red_no_vuelve_queda_a_la_vista_como_estaba(adb, tmp_path, monkeyp
 # Un equipo recién creado, con su red prendida. Al reiniciarlo deja de
 # responder (124, como un `adb` que pasó su límite) y el script termina ahí.
 ADB_DEL_SCRIPT = r"""
-import json, os, re, socket, sys
+import json, os, re, socket, struct, sys
 AQUI = os.path.dirname(os.path.abspath(__file__))
 CONFIG = "/data/data/com.paxapos.fiscalberry/files/Fiscalberry/config.ini"
 EN_DISCO = os.path.join(AQUI, "config.ini")
@@ -767,6 +767,12 @@ elif argumentos[0] == "install":
     print("Success")
 elif argumentos[0] == "logcat":
     print("I python: Start application main loop\nI python: El servicio no queda corriendo")
+    if os.environ.get("VARIANTE") == "github":
+        print("I python: Comercio adoptado. Iniciando servicios")
+elif argumentos[0] == "exec-out" and argumentos[-1] == "screencap":
+    # Ancho, alto, formato y espacio de color, y los píxeles.
+    color = bytes(json.loads(os.environ.get("COLOR_DE_LA_PANTALLA", "[250, 250, 250, 255]")))
+    sys.stdout.buffer.write(struct.pack("<IIII", 200, 300, 1, 0) + color * 200 * 300)
 elif argumentos[0] == "shell":
     comando = " ".join(argumentos[1:])
     if "ro.build.version.sdk" in comando:
@@ -774,7 +780,10 @@ elif argumentos[0] == "shell":
     elif "sys.boot_completed" in comando:
         print("1")
     elif comando.startswith("ps -A"):
-        print("system 500 1 0 0 x 0 S system_server\nu0 900 1 0 0 x 0 S com.paxapos.fiscalberry")
+        print("system 500 1 0 0 x 0 S system_server\nu0 900 1 0 0 x 0 S com.paxapos.fiscalberry"
+              .replace("900", str(os.getpid()) if "SE_REABRE_SOLA" in os.environ else "900"))
+        if os.environ.get("VARIANTE") == "github":
+            print("u0 901 1 0 0 x 0 S com.paxapos.fiscalberry:service_fiscalberryservice")
     elif comando.startswith("find "):
         print(CONFIG)
     elif comando.startswith("ping "):
@@ -948,3 +957,38 @@ def test_detenido_desde_la_app_tiene_que_seguir_detenido(armar_etapa, capsys):
 def test_un_servicio_que_no_queda_detenido_es_una_falla(armar_etapa, como, falla):
     with pytest.raises(prueba.Falla, match=falla):
         _lo_detienen(armar_etapa, **como)
+
+
+# --- probar_en_emulador.sh con VARIANTE=github: el APK de GitHub Releases ----------
+
+def test_el_apk_de_github_se_abre_se_vincula_y_se_vuelve_a_abrir(correr_el_script):
+    resultado, comandos, config = correr_el_script(VARIANTE="github", SIN_CONEXION="1")
+
+    assert resultado.returncode == 0, resultado.stdout
+    for etapa in ("(pantalla)", "(vinculado)", "(con-servicio)"):
+        assert f"OK    la pantalla abrió y sigue viva {etapa}" in resultado.stdout
+    # Ese APK no trae el Java que arranca el servicio solo: no se le exige.
+    assert "reboot" not in comandos
+    assert _leer(config)["SERVIDOR"]["sio_host"] == "http://192.0.2.1"
+
+
+@pytest.mark.parametrize("entorno, motivo", [
+    # Lo que se ve de v3.7.0: el ícono sobre el violeta de carga.
+    ({"COLOR_DE_LA_PANTALLA": "[128, 0, 128, 255]"}, "quedó en el ícono de carga"),
+    # El proceso muere y Android lo vuelve a abrir: siempre hay uno vivo.
+    ({"SE_REABRE_SOLA": "1"}, "se cerró apenas arrancó"),
+])
+def test_una_app_que_no_pasa_del_icono_no_pasa_la_prueba(correr_el_script, tmp_path, entorno,
+                                                         motivo):
+    resultado, _comandos, _config = correr_el_script(VARIANTE="github", SIN_CONEXION="1", **entorno)
+
+    assert resultado.returncode == 1
+    fallas = (tmp_path / "salida" / "fallas.txt").read_text(encoding="utf-8")
+    # Es lo que busca el control de probar-apk-android.yml.
+    assert fallas.startswith("la pantalla no abrió") and motivo in fallas
+
+
+def test_el_violeta_que_se_busca_es_el_de_la_pantalla_de_carga():
+    for spec in ("buildozer.ui.android.spec", "buildozer.play.android.spec"):
+        with open(os.path.join(_RAIZ, spec), encoding="utf-8") as archivo:
+            assert re.search(r"^android\.presplash_color = purple$", archivo.read(), re.M), spec

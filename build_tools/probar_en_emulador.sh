@@ -3,15 +3,23 @@
 #
 #   build_tools/probar_en_emulador.sh <app.apk> [carpeta_de_salida]
 #
-# La usa .github/workflows/android-play.yml, pero sirve igual con cualquier
-# emulador conectado por adb que cumpla dos cosas:
+# La usan android-play.yml (la variante de Google Play) y probar-apk-android.yml
+# (el APK de GitHub Releases, con VARIANTE=github: sin esa prueba en verde no se
+# publica un release). Sirve igual con cualquier emulador conectado por adb que
+# cumpla dos cosas:
 #
 #   - `adb root`, o sea una imagen que no sea "Google Play";
 #   - arrancado con `-dns-server 192.0.2.1`, una dirección que no contesta. Sin
 #     eso la app podría registrar equipos de prueba en el servidor de PaxaPos,
 #     y el script no la instala.
 #
-# Comprueba lo que ningún test de escritorio puede comprobar:
+# Con VARIANTE=github prueba lo que ese APK sí hace (no trae el Java de
+# android_src/): que instala, que abre la pantalla de verdad y no queda en el
+# ícono, que vinculado arranca el servicio, que la pantalla vuelve a abrir con el
+# servicio ya corriendo, y que se conecta e imprime.
+#
+# Con VARIANTE=play (lo de siempre, si no se dice nada) comprueba lo que ningún
+# test de escritorio puede comprobar:
 #
 #   1. que la app instala y la pantalla (proceso de Kivy) arranca y no se cae;
 #   2. que en un equipo SIN VINCULAR una actualización no deja el servicio de
@@ -55,6 +63,8 @@ set -uo pipefail
 
 APK="${1:?uso: probar_en_emulador.sh <app.apk> [carpeta_de_salida]}"
 SALIDA="${2:-emulador}"
+VARIANTE="${VARIANTE:-play}"
+case "$VARIANTE" in play|github) ;; *) echo "VARIANTE tiene que ser play o github, no '$VARIANTE'"; exit 2 ;; esac
 PKG="com.paxapos.fiscalberry"
 PROCESO_UI="$PKG"
 PROCESO_SERVICIO="$PKG:service_fiscalberryservice"
@@ -64,6 +74,8 @@ PYTHON="${PYTHON:-python3}"
 
 mkdir -p "$SALIDA"
 FALLAS=0
+# Una falla por línea: lo lee el control de probar-apk-android.yml.
+: > "$SALIDA/fallas.txt"
 
 # Ningún comando de adb puede colgar la corrida. Si el emulador se congela,
 # `adb shell` espera para siempre y la corrida muere por tiempo sin decir nada.
@@ -86,7 +98,7 @@ responde() {
 
 paso()  { echo; echo "=== $* ==="; }
 bien()  { echo "  OK    $*"; }
-falla() { echo "  FALLA $*"; echo "::error::$*"; FALLAS=$((FALLAS + 1)); }
+falla() { echo "  FALLA $*"; echo "::error::$*"; echo "$*" >> "$SALIDA/fallas.txt"; FALLAS=$((FALLAS + 1)); }
 
 # esperar <segundos> <comando...>: reintenta hasta que el comando termine bien.
 esperar() {
@@ -169,6 +181,53 @@ resumen_de() {
         | grep -v -E "DEBUG|Checking pattern|avc: " | tail -n 70
 }
 captura() { adb exec-out screencap -p > "$SALIDA/$1.png" 2>/dev/null || true; }
+
+# sigue_en_el_icono: ¿la pantalla todavía es la de carga (el ícono sobre el
+# violeta de `android.presplash_color`)? Kivy la saca al dibujar por primera vez.
+# Es lo que ve quien abre una app que no terminó de arrancar, y desde afuera el
+# proceso puede parecer vivo.
+sigue_en_el_icono() {
+    adb exec-out screencap 2>/dev/null | "$PYTHON" -c '
+import struct, sys
+datos = sys.stdin.buffer.read()
+if len(datos) < 16:
+    sys.exit(1)
+ancho, alto = struct.unpack("<II", datos[:8])
+pixeles = datos[len(datos) - ancho * alto * 4:]
+violetas = total = 0
+for i in range(0, len(pixeles) - 3, 4 * 97):
+    r, g, b = pixeles[i:i + 3]
+    total += 1
+    violetas += abs(r - 128) < 12 and g < 12 and abs(b - 128) < 12
+sys.exit(0 if total and violetas > total * 0.3 else 1)'
+}
+
+# la_pantalla_abre <segundos> <captura>: que la app llegue a dibujar su pantalla y
+# se quede ahí. Que el proceso exista no alcanza: si Python muere al arrancar,
+# Android puede volver a abrir la app, y siempre hay un proceso vivo mostrando el
+# ícono (así salió v3.7.0).
+la_pantalla_abre() {
+    local pid ahora
+    if ! esperar "$1" en_logcat "Start application main loop"; then
+        captura "$2"
+        falla "la pantalla no abrió: Kivy no llegó a su bucle principal en $1 s ($2)"
+        return 1
+    fi
+    pid="$(pid_de "$PROCESO_UI")"
+    # Que no se caiga apenas arranca.
+    sleep 20
+    captura "$2"
+    ahora="$(pid_de "$PROCESO_UI")"
+    if [ -z "$pid" ] || [ "$pid" != "$ahora" ]; then
+        falla "la pantalla no abrió: se cerró apenas arrancó ($2, proceso ${pid:-ninguno} -> ${ahora:-ninguno})"
+        return 1
+    fi
+    if sigue_en_el_icono; then
+        falla "la pantalla no abrió: quedó en el ícono de carga ($2)"
+        return 1
+    fi
+    bien "la pantalla abrió y sigue viva ($2)"
+}
 
 # Reservada para documentación: ahí no hay nadie.
 DIRECCION_QUE_NO_CONTESTA="192.0.2.1"
@@ -322,7 +381,7 @@ terminar() {
     [ -n "$LOG_DE_LA_APP" ] && adb shell "cat '$LOG_DE_LA_APP' 2>/dev/null" > "$SALIDA/fiscalberry.log" 2>/dev/null
 
     paso "Errores en el registro"
-    local etapas="pantalla sin-vincular reinicio actualizacion segundo-plano colgado abrir-al-actualizar abierta conexion"
+    local etapas="pantalla vinculado con-servicio sin-vincular reinicio actualizacion segundo-plano colgado abrir-al-actualizar abierta conexion"
     local nombre archivo terminado trazas reinicios
     for nombre in $etapas; do
         archivo="$SALIDA/logcat-$nombre.txt"
@@ -380,6 +439,31 @@ terminar() {
         resumen_de "$nombre"
     done
     exit 1
+}
+
+# probar_las_conexiones [opciones de probar_conexion_en_emulador.py]
+probar_las_conexiones() {
+    etapa "Conexiones: Socket.IO, MQTT e impresión contra servidores de prueba"
+    # Lo único que le importa al local: que el servicio esté conectado e imprima,
+    # y que vuelva solo de cada falla. Acá la red del emulador vuelve; la app se
+    # apunta a servidores de prueba levantados en esta máquina.
+    if [ "${SIN_CONEXION:-0}" = "1" ]; then
+        echo "  aviso: SIN_CONEXION=1, no se prueban las conexiones"
+    elif [ -z "$CONFIG" ]; then
+        falla "sin config.ini no se puede apuntar la app a los servidores de prueba"
+    else
+        adb logcat -c || true
+        if "$PYTHON" "$AQUI/probar_conexion_en_emulador.py" --config "$CONFIG" --salida "$SALIDA/conexion" "$@"; then
+            bien "las conexiones de la app pasaron todas las pruebas"
+        else
+            falla "la prueba de las conexiones no pasó (el detalle está arriba)"
+        fi
+        responde || falla "el emulador dejó de responder durante la prueba de las conexiones"
+        desbloquear
+        captura conexion
+        guardar_logcat conexion
+        sistema_estable conexion
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -455,23 +539,9 @@ adb logcat -c || true
 adb shell am start -W -n "$PKG/org.kivy.android.PythonActivity" 2>&1 | sed 's/^/  /'
 
 # La primera vez desempaqueta el código Python: en un emulador sin aceleración
-# gráfica puede tardar más de un minuto.
-if esperar 240 en_logcat "Start application main loop"; then
-    bien "Kivy llegó a su bucle principal"
-else
-    # No es falla por sí solo (depende de que el log de Kivy llegue a logcat):
-    # lo que decide es que el proceso siga vivo y no haya errores fatales.
-    echo "  aviso: no apareció 'Start application main loop' en logcat"
-fi
-# Que no se caiga apenas arranca.
-sleep 20
-captura pantalla
+# gráfica puede tardar más de un minuto, y más si traduce de ARM.
+la_pantalla_abre 400 pantalla
 guardar_logcat pantalla
-if proceso_vivo "$PROCESO_UI"; then
-    bien "la pantalla sigue viva"
-else
-    falla "el proceso de la pantalla se cayó (ver logcat-pantalla-app.txt)"
-fi
 sistema_estable pantalla
 
 # El config.ini lo crea la pantalla al arrancar; al lado está el log de la app.
@@ -486,6 +556,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+if [ "$VARIANTE" = play ]; then
 etapa "Sin vincular, una actualización no deja el servicio corriendo"
 adb logcat -c || true
 NO_QUEDA_CORRIENDO="El servicio no queda corriendo"
@@ -515,6 +586,7 @@ else
 fi
 guardar_logcat sin-vincular
 sistema_estable sin-vincular
+fi
 
 # ---------------------------------------------------------------------------
 etapa "Vinculación simulada"
@@ -528,6 +600,8 @@ if [ -z "$CONFIG" ]; then
     falla "sin config.ini no se puede simular la vinculación"
     terminar
 fi
+# La app cerrada: abierta podría volver a escribir su config.ini encima.
+[ "$VARIANTE" = github ] && adb shell am force-stop "$PKG" >/dev/null 2>&1
 original="$(leer_config)"
 if con -F "[Paxaprinter]" <<< "$original"; then
     falla "el equipo recién instalado ya tiene una sección [Paxaprinter] en $CONFIG"
@@ -548,6 +622,38 @@ ARRANQUE="Comercio adoptado. Iniciando servicios"
 servicio_arranco_vinculado() {
     proceso_vivo "$PROCESO_SERVICIO" && aparece "$ARRANQUE" "$antes"
 }
+
+# ---------------------------------------------------------------------------
+if [ "$VARIANTE" = github ]; then
+    etapa "Vinculado: al abrir la app arrancan la pantalla y el servicio"
+    antes="$(veces "$ARRANQUE")"
+    adb logcat -c || true
+    adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
+    la_pantalla_abre 300 vinculado
+    if esperar 180 servicio_arranco_vinculado; then
+        bien "el servicio de impresión arrancó"
+    else
+        falla "con el equipo vinculado el servicio de impresión no arrancó"
+    fi
+    guardar_logcat vinculado
+    sistema_estable vinculado
+
+    etapa "Vinculado: la pantalla vuelve a abrir con el servicio ya corriendo"
+    # Lo de todos los días: el servicio sigue y alguien vuelve a abrir la app.
+    PID_PANTALLA="$(pid_de "$PROCESO_UI")"
+    [ -n "$PID_PANTALLA" ] && adb shell kill -9 "$PID_PANTALLA" >/dev/null 2>&1
+    sleep 5
+    adb logcat -c || true
+    proceso_vivo "$PROCESO_SERVICIO" || falla "al cerrarse la pantalla el servicio dejó de correr"
+    adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
+    la_pantalla_abre 300 con-servicio
+    proceso_vivo "$PROCESO_SERVICIO" || falla "el servicio se cayó al volver a abrir la pantalla"
+    guardar_logcat con-servicio
+    sistema_estable con-servicio
+
+    probar_las_conexiones --solo-lo-basico
+    terminar
+fi
 
 # ---------------------------------------------------------------------------
 etapa "Vinculado: después de reiniciar el equipo el servicio arranca solo"
@@ -831,27 +937,6 @@ else
 fi
 sistema_estable abierta
 
-# ---------------------------------------------------------------------------
-etapa "Conexiones: Socket.IO, MQTT e impresión contra servidores de prueba"
-# Lo único que le importa al local: que el servicio esté conectado e imprima,
-# y que vuelva solo de cada falla. Acá la red del emulador vuelve; la app se
-# apunta a servidores de prueba levantados en esta máquina.
-if [ "${SIN_CONEXION:-0}" = "1" ]; then
-    echo "  aviso: SIN_CONEXION=1, no se prueban las conexiones"
-elif [ -z "$CONFIG" ]; then
-    falla "sin config.ini no se puede apuntar la app a los servidores de prueba"
-else
-    adb logcat -c || true
-    if "$PYTHON" "$AQUI/probar_conexion_en_emulador.py" --config "$CONFIG" --salida "$SALIDA/conexion"; then
-        bien "las conexiones de la app pasaron todas las pruebas"
-    else
-        falla "la prueba de las conexiones no pasó (el detalle está arriba)"
-    fi
-    responde || falla "el emulador dejó de responder durante la prueba de las conexiones"
-    desbloquear
-    captura conexion
-    guardar_logcat conexion
-    sistema_estable conexion
-fi
+probar_las_conexiones
 
 terminar

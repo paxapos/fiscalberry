@@ -1,0 +1,118 @@
+name: Probar el APK en Android
+
+# Instala y abre en un emulador el APK que se va a publicar en GitHub Releases, el
+# mismo archivo. Lo llama build-release.yml: si esto no pasa, no se publica nada.
+# v3.6.5, v3.6.8, v3.6.9 y v3.7.0 compilaron bien, pasaron los tests y no
+# pasaban del ícono: nadie había abierto el APK terminado.
+#
+# Al cambiar la prueba corre el control: se la hace contra el APK de v3.7.0, que
+# está roto, y tiene que darse cuenta.
+on:
+  workflow_call:
+    inputs:
+      artefacto:
+        description: "Artefacto de esta corrida que trae fiscalberry-android-gui.apk"
+        type: string
+        required: true
+  push:
+    paths:
+      - ".github/workflows/probar-apk-android.yml"
+      - "build_tools/probar_en_emulador.sh"
+      - "build_tools/probar_conexion_en_emulador.py"
+      - "build_tools/servidores_de_prueba/**"
+
+permissions:
+  contents: read
+
+jobs:
+  emulador:
+    name: ${{ inputs.artefacto && 'Abrir el APK' || 'Control con el APK roto de v3.7.0' }} (Android API ${{ matrix.api }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # El APK es solo ARM y los emuladores de GitHub son x86_64: hace falta una
+        # imagen que traduzca ARM, y las hay desde Android 11 (API 30). 30 es
+        # además el de las tablets Telpo; 34 es desde donde Android exige el tipo
+        # de servicio en primer plano. Android 5.1 a 10 no se puede probar acá.
+        api: ${{ fromJSON(inputs.artefacto && '[30, 34]' || '[30]') }}
+    env:
+      ARTEFACTO: ${{ inputs.artefacto }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download APK a publicar
+        if: inputs.artefacto
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artefacto }}
+          path: apk
+
+      - name: Bajar el APK roto de v3.7.0
+        if: ${{ !inputs.artefacto }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v3.7.0 --pattern fiscalberry-android-gui.apk --dir apk
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Igual que en android-play.yml: ahí está el porqué de cada cosa.
+      - name: Servidores de prueba
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mosquitto
+          sudo systemctl disable --now mosquitto || true
+          for perfil in /etc/apparmor.d/*mosquitto*; do
+            if [ -f "$perfil" ]; then sudo apparmor_parser -R "$perfil" || true; fi
+          done
+          pip install -q -c build_tools/versiones_de_conexion.txt python-socketio aiohttp paho-mqtt
+
+      - name: Habilitar KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Probar en el emulador
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          ram-size: 3072M
+          disk-size: 4096M
+          disable-animations: true
+          # -dns-server: una dirección que no contesta. Sin eso la app registraría
+          # equipos de prueba en el servidor de PaxaPos.
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -dns-server 192.0.2.1
+          # El código de salida se mira en el paso siguiente: el control espera
+          # una falla.
+          script: VARIANTE=github bash build_tools/probar_en_emulador.sh apk/fiscalberry-android-gui.apk resultado-emulador; echo $? > codigo.txt
+
+      - name: Resultado
+        run: |
+          CODIGO="$(cat codigo.txt)"
+          cat resultado-emulador/fallas.txt
+          if [ -n "$ARTEFACTO" ]; then
+            if [ "$CODIGO" != 0 ]; then
+              echo "::error::El APK no pasó la prueba en el emulador: no se publica. El detalle está en el paso anterior."
+              exit 1
+            fi
+          elif [ "$CODIGO" = 0 ] || ! grep -q '^la pantalla no abrió' resultado-emulador/fallas.txt; then
+            echo "::error::La prueba no se dio cuenta de que el APK de v3.7.0 no abre: así como está no sirve para dejar salir un release."
+            exit 1
+          fi
+
+      - name: Upload resultado del emulador
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prueba-del-apk-api-${{ matrix.api }}
+          path: resultado-emulador
+          retention-days: 14
+          if-no-files-found: ignore

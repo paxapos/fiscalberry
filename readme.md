@@ -127,7 +127,12 @@ y se pushea a la rama `v3.0.x`.** Commitear sin cambiar la versión NO publica n
    > Instalación de la tool (una vez): `pipx install bump-my-version`
    > (o `pip install -r requirements.dev.txt` dentro de un venv).
 
-3. **Pusheá** a la rama de release:
+3. **Ensayá el release** antes de publicarlo: **Actions → Build and Release
+   Fiscalberry → Run workflow** sobre tu rama. Compila todo y abre los archivos
+   terminados en cada plataforma (el APK, en emuladores). Tiene que quedar todo
+   en verde: ver [docs/probar-antes-de-publicar.md](docs/probar-antes-de-publicar.md).
+
+4. **Pusheá** a la rama de release:
 
    ```sh
    git push origin v3.0.x
@@ -147,13 +152,12 @@ Action**, no hace falta crearlo a mano.
 - También se puede disparar manualmente desde la pestaña **Actions → Build and
   Release Fiscalberry → Run workflow** (`workflow_dispatch`). Si la versión ya
   está publicada, compila todo pero no publica nada: sirve para probar el build.
-- **Si falla el build de Android, el release se publica igual sin el APK**, con
-  un aviso arriba de las notas. Mientras tanto el link de descarga del APK da
-  404. Arreglado el build, se
-  completa con **Run workflow** sobre `v3.0.x` poniendo en `completar_tag` el
-  tag del release (ej. `v3.6.7`): compila Android con el código de ese tag, sube
-  el APK, agrega su línea a `SHA256SUMS` y saca el aviso. No toca los binarios
-  de Linux ni Windows.
+- **Si algo no compila o no pasa su prueba, no se publica nada**, en ninguna
+  plataforma. Si fue una descarga que falló, alcanza con **Re-run failed jobs**.
+- A los releases viejos que salieron sin APK (v3.6.6 y v3.6.7) se les puede
+  agregar con **Run workflow** sobre `v3.0.x`, poniendo el tag en
+  `completar_tag`: compila Android con el código de ese tag, lo prueba, sube el
+  APK y agrega su línea a `SHA256SUMS`.
 
 
 # ¿Qué es?

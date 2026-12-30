@@ -195,6 +195,11 @@ jobs:
           tar -czf fiscalberry-linux-gui.tar.gz fiscalberry-gui
           tar -czf fiscalberry-linux-cli.tar.gz fiscalberry-cli
 
+      # Que compile no quiere decir que arranque: se abren los mismos .tar.gz que
+      # se publican.
+      - name: Probar que los binarios de Linux arrancan
+        run: bash build_tools/probar_binarios_linux.sh dist "${{ needs.version.outputs.version }}"
+
       - name: Upload Linux GUI Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -629,23 +634,31 @@ jobs:
           path: ./fiscalberry-android-gui.apk
 
   # ============================================
+  # PRUEBA DEL APK: se instala y se abre en un emulador el mismo archivo que se
+  # va a publicar.
+  # ============================================
+  probar-android:
+    needs: [version, build-android]
+    uses: ./.github/workflows/probar-apk-android.yml
+    with:
+      artefacto: fiscalberry-android-gui
+
+  # ============================================
   # CREATE GITHUB RELEASE
   # ============================================
   create-release:
-    needs: [version, tests, build-linux, build-windows, build-android]
+    needs: [version, tests, build-linux, build-windows, build-android, probar-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    # Publicar el release aunque Android falle: con que Linux y Windows compilen,
-    # se publica con los binarios disponibles. Android es best-effort (su build es
-    # frágil) y NO debe bloquear el release del resto de plataformas.
-    # Solo desde la rama de release: a mano se puede correr sobre cualquiera.
+    # Todo o nada: si algo no compiló o no pasó su prueba, no sale el release de
+    # ninguna plataforma (sin `always()`, GitHub exige que todos los `needs`
+    # hayan terminado bien). Si fue una descarga que falló, alcanza con "Re-run
+    # failed jobs". Solo desde la rama de release: a mano se puede correr sobre
+    # cualquiera, y es la forma de ensayar un release antes de publicarlo.
     if: >-
-      always() &&
       github.ref == 'refs/heads/v3.0.x' &&
-      needs.version.outputs.exists == 'false' &&
-      needs.build-linux.result == 'success' &&
-      needs.build-windows.result == 'success'
+      needs.version.outputs.exists == 'false'
     steps:
       - uses: actions/checkout@v4
 
@@ -679,10 +692,7 @@ jobs:
           name: fiscalberry-windows-installer
           path: ./artifacts/
 
-      # Android es best-effort: si su build falló, el artifact no existe.
-      # continue-on-error evita que eso tumbe el release.
       - name: Download Android Artifact
-        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: fiscalberry-android-gui
@@ -705,37 +715,6 @@ jobs:
           echo "--- checksums publicados ---"
           cat SHA256SUMS
 
-      # Sin APK se publica igual (no hay que frenar un fix de Linux/Windows
-      # porque se rompió Android), pero NO en silencio: v3.6.6 y v3.6.7 salieron
-      # sin APK y nadie lo notó (#190). Queda un aviso arriba de las notas del
-      # release y un error en el resumen de la corrida. El aviso va entre
-      # marcadores para que el job completar-release lo pueda sacar.
-      - name: Avisar si falta el APK
-        id: faltantes
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          if [ -f artifacts/fiscalberry-android-gui.apk ]; then
-            exit 0
-          fi
-          echo "::error title=Release sin APK de Android::$TAG se publica SIN fiscalberry-android-gui.apk porque falló build-android. Una vez arreglado, completarlo con Run workflow y completar_tag=$TAG."
-          {
-            echo "## :warning: $TAG se publicó sin el APK de Android"
-            echo ""
-            echo "Falló \`build-android\`. Hasta completarlo, los equipos Android no se actualizan y \`releases/latest/download/fiscalberry-android-gui.apk\` da 404."
-            echo ""
-            echo "Para completarlo: **Actions → Build and Release Fiscalberry → Run workflow** sobre \`v3.0.x\`, con \`completar_tag\` = \`$TAG\`."
-          } >> "$GITHUB_STEP_SUMMARY"
-          {
-            echo 'aviso<<FIN_AVISO'
-            echo '<!-- faltantes:inicio -->'
-            echo "> **:warning: Este release todavía no trae el APK de Android** (falló su build: $RUN_URL). Los equipos Android siguen en su versión actual hasta que se agregue."
-            echo '<!-- faltantes:fin -->'
-            echo ''
-            echo 'FIN_AVISO'
-          } >> "$GITHUB_OUTPUT"
-
       - name: Create Release
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
@@ -743,11 +722,7 @@ jobs:
           tag_name: ${{ needs.version.outputs.tag }}
           name: ${{ needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          # fail_on_unmatched_files=false: si falta el APK de Android (build frágil),
-          # se publica igual con los binarios de Linux y Windows.
-          fail_on_unmatched_files: false
-          # Vacío si está todo; si falta el APK, va arriba de las notas generadas.
-          body: ${{ steps.faltantes.outputs.aviso }}
+          fail_on_unmatched_files: true
           files: |
             ./artifacts/fiscalberry-linux-gui.tar.gz
             ./artifacts/fiscalberry-linux-cli.tar.gz
@@ -790,7 +765,7 @@ jobs:
   # republica SHA256SUMS (con las líneas de Linux/Windows intactas).
   # ============================================
   completar-release:
-    needs: [version, build-android]
+    needs: [version, build-android, probar-android]
     if: needs.version.outputs.completar == 'true' && github.ref == 'refs/heads/v3.0.x'
     runs-on: ubuntu-latest
     permissions:
