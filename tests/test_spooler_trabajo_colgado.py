@@ -181,6 +181,8 @@ def test_si_el_envio_colgado_termina_bien_el_ticket_queda_impreso_una_sola_vez(d
         cocina.soltar.set()                 # la impresora reaccionó: el ticket salió
 
         assert _wait_until(lambda: sp.pending_count() == 0, timeout=2.0)
+        # El aviso sale después de anotarlo como impreso.
+        assert _wait_until(lambda: exitos, timeout=2.0)
         assert exitos == ["j0"]
         assert sp.enqueue("j0", {"n": "j0", "jobId": "j0"}, "cocina") is False, \
             "quedó en la memoria de impresos: una reentrega no lo repite"
