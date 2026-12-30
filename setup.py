@@ -9,7 +9,7 @@ def load_requirements(filename):
 
 setup(
     name='fiscalberry',
-    version='3.7.0',
+    version='3.7.1',
     description='Proyecto con interfaz Kivy y consola',
     author='Ale Vilar',
     license='MIT',
