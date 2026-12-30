@@ -25,6 +25,11 @@ class SpoolerFalso:
         self.ids.append(job_id)
         return self.nuevos[-1]
 
+    cerrado = False
+
+    def reanudar(self):
+        return True
+
     def pending_count(self):
         return len(set(self.ids))
 
@@ -42,7 +47,9 @@ def spooler(monkeypatch):
 
 def _por_mqtt(cuerpo):
     consumer = RabbitMQConsumer("localhost", 1883, "u", "p", "cola")
-    consumer._on_message(None, None, SimpleNamespace(payload=cuerpo.encode("utf-8")))
+    cliente = SimpleNamespace(ack=lambda mid, qos: None)
+    consumer._on_message(
+        cliente, None, SimpleNamespace(payload=cuerpo.encode("utf-8"), mid=1, qos=1))
 
 
 @pytest.mark.parametrize("por_sio", [json.loads(CUERPO), CUERPO], ids=["dict", "str"])

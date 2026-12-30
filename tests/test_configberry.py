@@ -80,15 +80,18 @@ def test_get_caches_and_reloads_on_mtime_change(temp_config, monkeypatch):
     # Primera lectura: fuerza carga inicial y fija el mtime cacheado.
     assert cfg.get("Paxaprinter", "tenant") == "demo"
 
-    # Espiar config.read para contar lecturas de disco.
+    # Espiar las lecturas de disco. En la clase y no en el parser en uso: cada
+    # relectura arma un parser nuevo.
+    import configparser
+
     calls = {"n": 0}
-    real_read = cfg.config.read
+    real_read = configparser.ConfigParser.read
 
-    def counting_read(*args, **kwargs):
+    def counting_read(self, *args, **kwargs):
         calls["n"] += 1
-        return real_read(*args, **kwargs)
+        return real_read(self, *args, **kwargs)
 
-    monkeypatch.setattr(cfg.config, "read", counting_read)
+    monkeypatch.setattr(configparser.ConfigParser, "read", counting_read)
 
     # Sin cambios en el archivo: no se relee del disco.
     for _ in range(5):

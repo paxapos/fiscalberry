@@ -53,7 +53,7 @@ except ImportError:
     _instalar_kivy_de_mentira()
 
 from fiscalberry.common import discover  # noqa: E402
-from fiscalberry.ui import adopt_screen  # noqa: E402
+from fiscalberry.ui import adopt_screen, enlaces  # noqa: E402
 
 URL = "https://beta.paxapos.com/adopt/00000000-0000-4000-8000-000000000001"
 
@@ -82,7 +82,7 @@ def pantalla(monkeypatch):
     # El resultado del hilo vuelve a la UI por Clock: en los tests, en el acto.
     monkeypatch.setattr(adopt_screen, "Clock",
                         types.SimpleNamespace(schedule_once=lambda fn, t=0: fn(0)))
-    monkeypatch.setattr(adopt_screen, "ANDROID_AVAILABLE", False)
+    monkeypatch.setattr(enlaces, "is_android", lambda: False)
     p = adopt_screen.AdoptScreen(name="adopt")
     p.adoptarLink = URL
     return p
@@ -209,7 +209,6 @@ def test_el_qr_aparece_recien_cuando_el_servidor_registro_el_dispositivo(pantall
     monkeypatch.setattr(discover, "send_discover_hasta_registrar", registro_falso, raising=False)
     monkeypatch.setattr(adopt_screen.configberry, "is_comercio_adoptado", lambda: False)
     monkeypatch.setattr(adopt_screen, "generar_qr", lambda texto: "qr.png")
-    monkeypatch.setattr(pantalla, "_start_adoption_monitoring", lambda: None)
     socketio = []
     pantalla.al_registrar = lambda: socketio.append(1)
 
@@ -223,6 +222,7 @@ def test_el_qr_aparece_recien_cuando_el_servidor_registro_el_dispositivo(pantall
 
     confirmar.set()
     pantalla._registro_thread.join(timeout=5)
+    pantalla._qr_thread.join(timeout=5)
 
     assert pantalla.qrCodeLink == "qr.png"
     assert pantalla.registrando is False
@@ -230,3 +230,72 @@ def test_el_qr_aparece_recien_cuando_el_servidor_registro_el_dispositivo(pantall
     assert socketio == [1]  # SocketIO conecta recién después del discover
     pantalla.open_adoption_link()
     assert navegador.abiertos == [pantalla.adoptarLink]
+
+
+# ---------------------------------------------------------------------------
+# El QR
+# ---------------------------------------------------------------------------
+
+def test_el_qr_no_se_genera_en_el_hilo_de_la_ui(pantalla, monkeypatch):
+    """Cargar la librería y dibujar el código tarda: la pantalla no se congela."""
+    hilos = []
+    seguir = threading.Event()
+
+    def generar(texto):
+        hilos.append(threading.current_thread())
+        seguir.wait(5)
+        return "qr.png"
+
+    monkeypatch.setattr(adopt_screen, "generar_qr", generar)
+    pantalla.marcar_registrado(True)
+
+    pantalla._update_links()
+
+    assert pantalla.qrCodeLink == "", "todavía se está generando"
+    seguir.set()
+    pantalla._qr_thread.join(timeout=5)
+    assert hilos and hilos[0] is not threading.current_thread()
+    assert pantalla.qrCodeLink == "qr.png"
+
+
+def test_un_qr_que_llega_tarde_para_otro_link_no_se_muestra(pantalla, monkeypatch):
+    """Mientras se generaba cambió el uuid: ese código ya no sirve."""
+    seguir = threading.Event()
+
+    def generar(texto):
+        seguir.wait(5)
+        return "viejo.png"
+
+    monkeypatch.setattr(adopt_screen, "generar_qr", generar)
+    pantalla.marcar_registrado(True)
+    pantalla._preparar_qr(URL)
+
+    pantalla.adoptarLink = URL + "-otro"
+    seguir.set()
+    pantalla._qr_thread.join(timeout=5)
+
+    assert pantalla.qrCodeLink == ""
+
+
+def test_el_qr_de_un_link_se_genera_una_sola_vez(tmp_path, monkeypatch):
+    """Cada vez que se vuelve a la pantalla se usa el archivo que ya está."""
+    pytest.importorskip("qrcode")
+    monkeypatch.setattr(adopt_screen.configberry, "getConfigFIle",
+                        lambda: str(tmp_path / "config.ini"))
+
+    primero = adopt_screen.generar_qr(URL)
+    with open(primero, "rb") as archivo:
+        assert archivo.read(4) == b"\x89PNG"
+    monkeypatch.setitem(sys.modules, "qrcode", None)   # volver a generarlo fallaría
+
+    assert adopt_screen.generar_qr(URL) == primero
+    assert adopt_screen.generar_qr(URL + "-otro").startswith(adopt_screen.QRGENLINK)
+    assert [p.name for p in tmp_path.iterdir()] == [primero.split("/")[-1]]
+
+
+def test_verificar_sin_haber_vinculado_lo_dice_en_pantalla(pantalla, monkeypatch):
+    monkeypatch.setattr(adopt_screen.configberry, "is_comercio_adoptado", lambda: False)
+
+    pantalla.manual_check_adoption()
+
+    assert "Todavía no" in pantalla.linkError

@@ -12,30 +12,37 @@ viejo, con librerías sin alinear a 16 KB o con un permiso de más compila
 perfecto y recién falla al subirlo a Play Console (o peor, en el equipo).
 
   - target API, Android mínimo, paquete y versionCode
-  - permisos, servicio de impresión, receptor de arranque (las mismas reglas
-    que p4a_hooks/play_manifest_hook.py, leídas del manifest COMPILADO)
+  - permisos, servicio de impresión, receptor de arranque, vigía del servicio
+    (las mismas reglas que p4a_hooks/play_manifest_hook.py, leídas del manifest
+    COMPILADO: el del APK y también el del App Bundle, que es lo que se publica)
   - todas las arquitecturas esperadas, con Python y el código adentro
   - librerías nativas de 64 bits alineadas a 16 KB
   - lo mismo para los módulos compilados que van DENTRO del paquete de Python
     (libpybundle.so es un tar.gz): Play no los mira, pero Android los carga
     igual y en un equipo con páginas de 16 KB uno mal alineado cierra la app
-  - las clases Java propias (BootReceiver, FiscalberryService...) en el dex
+  - las bibliotecas de conexión (Socket.IO, MQTT, AMQP) en la versión fijada en
+    build_tools/versiones_de_conexion.txt: las que quedaron ADENTRO del paquete
+    de Python, que con el caché del build pueden no ser las que se pidieron
+  - las clases Java propias (BootReceiver, FiscalberryService, Vigia...) en el dex
   - el recurso con las reglas para que los datos no se copien a otro equipo
 
 Además avisa, sin frenar, si en el paquete de Python quedaron binarios
 compilados para la PC que hizo el build: en Android no cargan.
 
 Sale con código 1 si algo no cumple. Para leer el manifest de un APK hace
-falta `pip install androguard`; el resto usa solo la biblioteca estándar.
+falta `pip install androguard`; el resto (incluido el manifest de un App
+Bundle) usa solo la biblioteca estándar.
 """
 
 import argparse
 import importlib.util
 import io
 import os
+import re
 import struct
 import sys
 import tarfile
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
@@ -49,11 +56,18 @@ CLASES_JAVA = (
     "Lcom/paxapos/fiscalberry/BootReceiver;",
     "Lcom/paxapos/fiscalberry/FiscalberryService;",
     "Lcom/paxapos/fiscalberry/Desempaquetado;",
+    "Lcom/paxapos/fiscalberry/Vigia;",
+    "Lcom/paxapos/fiscalberry/Despertador;",
+    "Lcom/paxapos/fiscalberry/Autocontrol;",
 )
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+MANIFEST_DEL_BUNDLE = "base/manifest/AndroidManifest.xml"
 # e_machine del ELF que corresponde a cada arquitectura de Android.
 MAQUINAS = {"arm64-v8a": 183, "armeabi-v7a": 40, "x86_64": 62, "x86": 3}
 
 PT_LOAD = 1
+VERSIONES_DE_CONEXION = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "versiones_de_conexion.txt")
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +165,62 @@ def revisar_paquete_python(datos, abi):
     return problemas, de_pc, de_android
 
 
+def _nombre_de_pip(nombre):
+    """El nombre de una biblioteca como lo compara pip (PEP 503)."""
+    return re.sub(r"[-_.]+", "-", nombre).lower()
+
+
+def versiones_fijadas(ruta=VERSIONES_DE_CONEXION):
+    """{biblioteca: versión} de build_tools/versiones_de_conexion.txt."""
+    fijadas = {}
+    with open(ruta, encoding="utf-8") as archivo:
+        for linea in archivo:
+            linea = linea.split("#")[0].strip()
+            if not linea:
+                continue
+            nombre, _, version = linea.partition("==")
+            fijadas[_nombre_de_pip(nombre)] = version.strip()
+    return fijadas
+
+
+def versiones_del_paquete_python(datos):
+    """{biblioteca: versión} de lo que pip instaló en el paquete de Python:
+    una carpeta `<nombre>-<versión>.dist-info` por biblioteca, directo en
+    site-packages. None si no se puede leer."""
+    versiones = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(datos), mode="r:gz") as tar:
+            for nombre in tar.getnames():
+                partes = nombre.split("/")
+                if "site-packages" not in partes:
+                    continue
+                resto = partes[partes.index("site-packages") + 1:]
+                if not resto or not resto[0].endswith(".dist-info"):
+                    continue
+                biblioteca, _, version = resto[0][:-len(".dist-info")].rpartition("-")
+                if biblioteca:
+                    versiones[_nombre_de_pip(biblioteca)] = version
+    except (tarfile.TarError, OSError, EOFError, zlib.error):
+        return None
+    return versiones
+
+
+def problemas_de_versiones(instaladas, fijadas, abi):
+    problemas = []
+    for nombre, version in sorted(fijadas.items()):
+        if nombre not in instaladas:
+            problemas.append(
+                "%s: %s no está en el paquete de Python (se esperaba la versión %s)"
+                % (abi, nombre, version))
+        elif instaladas[nombre] != version:
+            problemas.append(
+                "%s: %s quedó en la versión %s y la fijada en %s es %s (si se "
+                "cambió a propósito, el caché del build trae un paquete viejo)"
+                % (abi, nombre, instaladas[nombre],
+                   os.path.basename(VERSIONES_DE_CONEXION), version))
+    return problemas
+
+
 def _es_libreria_de_la_app(nombre):
     """lib/<abi>/x.so en un APK, base/lib/<abi>/x.so en un AAB."""
     partes = nombre.split("/")
@@ -195,7 +265,7 @@ def problemas_de_librerias(librerias, arquitecturas=ARQUITECTURAS):
 
 
 # ---------------------------------------------------------------------------
-# Manifest compilado (APK)
+# Manifest compilado (APK y App Bundle)
 # ---------------------------------------------------------------------------
 
 def _reglas_del_manifest():
@@ -222,10 +292,129 @@ def manifest_como_texto(datos_axml):
     return xml.decode("utf-8") if isinstance(xml, bytes) else xml
 
 
-def problemas_del_manifest_compilado(xml, minimo_esperado, release):
-    import xml.etree.ElementTree as ET
+# El manifest de un App Bundle es el mismo XML en el formato protobuf de aapt2
+# (mensaje aapt.pb.XmlNode de frameworks/base/tools/aapt2/Resources.proto). Son
+# cuatro mensajes; se leen a mano para no depender de protobuf ni de bundletool.
+# Los números son los de cada campo en ese .proto.
 
-    A = "{http://schemas.android.com/apk/res/android}"
+def _varint(datos, pos):
+    numero = desplazamiento = 0
+    while True:
+        byte = datos[pos]
+        pos += 1
+        numero |= (byte & 0x7F) << desplazamiento
+        if not byte & 0x80:
+            return numero, pos
+        desplazamiento += 7
+
+
+def _campos(datos):
+    """(número de campo, valor) de un mensaje protobuf: un entero o los bytes
+    de un texto / mensaje anidado. ValueError si `datos` no es un mensaje."""
+    pos = 0
+    try:
+        while pos < len(datos):
+            clave, pos = _varint(datos, pos)
+            numero, tipo = clave >> 3, clave & 7
+            if tipo == 0:
+                valor, pos = _varint(datos, pos)
+            elif tipo == 2:
+                largo, pos = _varint(datos, pos)
+                valor = datos[pos:pos + largo]
+                if len(valor) != largo:
+                    raise ValueError("mensaje cortado")
+                pos += largo
+            elif tipo in (1, 5):
+                largo = 8 if tipo == 1 else 4
+                valor = int.from_bytes(datos[pos:pos + largo], "little")
+                pos += largo
+            else:
+                raise ValueError("tipo de campo %d" % tipo)
+            if not numero:
+                raise ValueError("campo 0")
+            yield numero, valor
+    except IndexError:
+        raise ValueError("mensaje cortado")
+
+
+def _mensaje(datos):
+    """{número de campo: [valores]}"""
+    mensaje = {}
+    for numero, valor in _campos(datos):
+        mensaje.setdefault(numero, []).append(valor)
+    return mensaje
+
+
+def _uno(mensaje, numero, por_omision=None):
+    return mensaje[numero][-1] if numero in mensaje else por_omision
+
+
+def _texto(mensaje, numero):
+    valor = _uno(mensaje, numero, b"")
+    if not isinstance(valor, bytes):
+        raise ValueError("se esperaba un texto")
+    return valor.decode("utf-8")
+
+
+def _valor_compilado(item):
+    """El valor de un atributo ya interpretado por aapt2 (aapt.pb.Item), como
+    lo escribiría androguard al leer un APK."""
+    item = _mensaje(item)
+    if 7 in item:                                   # prim: Primitive
+        primitivo = _mensaje(_uno(item, 7))
+        if 8 in primitivo:                          # boolean_value
+            return "true" if _uno(primitivo, 8) else "false"
+        if 6 in primitivo:                          # int_decimal_value (con signo)
+            numero = _uno(primitivo, 6) & 0xFFFFFFFF
+            return str(numero - (1 << 32) if numero & 0x80000000 else numero)
+        if 7 in primitivo:                          # int_hexadecimal_value
+            return "0x%08x" % _uno(primitivo, 7)
+    if 1 in item:                                   # ref: Reference
+        referencia = _mensaje(_uno(item, 1))
+        return "@" + (_texto(referencia, 3) or "%08X" % _uno(referencia, 2, 0))
+    for texto in (2, 3):                            # str / raw_str
+        if texto in item:
+            return _texto(_mensaje(_uno(item, texto)), 1)
+    return ""
+
+
+def _elemento_de_bundle(datos):
+    """aapt.pb.XmlElement → Element."""
+    campos = _mensaje(datos)
+    elemento = ET.Element(_texto(campos, 3))                    # name
+    for atributo in campos.get(4, []):                          # attribute
+        atributo = _mensaje(atributo)
+        espacio, nombre = _texto(atributo, 1), _texto(atributo, 2)
+        valor = _texto(atributo, 3)                             # value
+        if not valor and 6 in atributo:                         # compiled_item
+            valor = _valor_compilado(_uno(atributo, 6))
+        elemento.set("{%s}%s" % (espacio, nombre) if espacio else nombre, valor)
+    for hijo in campos.get(5, []):                              # child: XmlNode
+        hijo = _mensaje(hijo)
+        if 1 in hijo:                                           # element (si no, es texto)
+            elemento.append(_elemento_de_bundle(_uno(hijo, 1)))
+    return elemento
+
+
+def manifest_de_bundle_como_texto(datos):
+    """AndroidManifest.xml de un App Bundle (protobuf) → XML de texto.
+
+    ValueError si no es un manifest en ese formato."""
+    try:
+        raiz = _mensaje(datos)
+        if 1 not in raiz or not isinstance(_uno(raiz, 1), bytes):
+            raise ValueError("no tiene un elemento raíz")
+        manifest = _elemento_de_bundle(_uno(raiz, 1))
+    except (UnicodeDecodeError, TypeError) as e:
+        raise ValueError(str(e))
+    if manifest.tag != "manifest":
+        raise ValueError("la raíz es <%s> y no <manifest>" % manifest.tag)
+    ET.register_namespace("android", ANDROID_NS)
+    return ET.tostring(manifest, encoding="unicode")
+
+
+def problemas_del_manifest_compilado(xml, minimo_esperado, release):
+    A = "{%s}" % ANDROID_NS
     problemas = list(_reglas_del_manifest().problemas_del_manifest(xml))
     raiz = ET.fromstring(xml)
 
@@ -275,6 +464,8 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
     """Devuelve (problemas, líneas de informe)."""
     informe = []
     paquetes_python = {}    # arquitectura: (binarios de PC, módulos de Android)
+    fijadas = versiones_fijadas()
+    de_conexion = {}        # arquitectura: {biblioteca: versión}
     with zipfile.ZipFile(ruta) as z:
         es_bundle = any(n.startswith("base/") for n in z.namelist())
         librerias = librerias_nativas(z)
@@ -287,12 +478,23 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
                 del_paquete, de_pc, de_android = revisar_paquete_python(z.read(nombre), abi)
                 problemas += del_paquete
                 paquetes_python[abi] = (de_pc, de_android)
+                instaladas = versiones_del_paquete_python(z.read(nombre))
+                if instaladas is not None:
+                    problemas += problemas_de_versiones(instaladas, fijadas, abi)
+                    de_conexion[abi] = {b: instaladas[b] for b in (*fijadas, "certifi")
+                                        if b in instaladas}
 
+        xml = None
         if es_bundle:
-            informe.append("App Bundle: el manifest va en formato protobuf y no se lee acá; "
-                           "se controla en el APK del mismo build.")
+            try:
+                xml = manifest_de_bundle_como_texto(z.read(MANIFEST_DEL_BUNDLE))
+            except (KeyError, ValueError) as e:
+                # Sin leerlo no se lo puede dar por bueno: es lo que se publica.
+                problemas.append("no se pudo leer el manifest del App Bundle (%s): %s"
+                                 % (MANIFEST_DEL_BUNDLE, e))
         else:
             xml = manifest_como_texto(z.read("AndroidManifest.xml"))
+        if xml is not None:
             del_manifest, resumen = problemas_del_manifest_compilado(xml, minimo_esperado, release)
             problemas += del_manifest
             informe.append(resumen)
@@ -312,6 +514,14 @@ def verificar(ruta, minimo_esperado=24, release=False, arquitecturas=ARQUITECTUR
                 "%-12s aviso: %d binario/s compilados para PC dentro del paquete de "
                 "Python (en Android no cargan): %s%s"
                 % (abi, len(de_pc), ", ".join(de_pc[:6]), " ..." if len(de_pc) > 6 else ""))
+    # Una línea si todas las arquitecturas llevan lo mismo (lo normal).
+    distintas = {tuple(sorted(v.items())) for v in de_conexion.values()}
+    for abi in sorted(de_conexion):
+        informe.append("%-12s conexión: %s" % (
+            abi if len(distintas) > 1 else "todas",
+            " · ".join("%s %s" % par for par in sorted(de_conexion[abi].items()))))
+        if len(distintas) == 1:
+            break
     return problemas, informe
 
 

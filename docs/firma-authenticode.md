@@ -18,6 +18,7 @@
 | `dist\fiscalberry-gui\fiscalberry-gui.exe` | después de PyInstaller | queda firmado dentro del instalador y del zip |
 | `dist\fiscalberry-cli\fiscalberry-cli.exe` | después de PyInstaller | queda firmado dentro del zip |
 | `dist\FiscalberrySetup.exe` | después de Inno Setup | es lo que se descarga |
+| `dist\FiscalberrySetup-CLI.exe` | después de Inno Setup | es lo que se descarga en las PC sin drivers de video |
 
 Pendiente: el desinstalador (`unins000.exe`) lo genera Inno Setup dentro del
 setup al compilar. Para firmarlo hay que configurar el `SignTool` de Inno Setup
@@ -79,7 +80,8 @@ En el job de Windows de `.github/workflows/build-release.yml`:
    build falla**. Si faltan y no es obligatoria, sigue sin firmar con una
    advertencia visible (situación actual, hasta contratar el servicio).
 2. **Sign Windows GUI / CLI**: firma los ejecutables antes de empaquetarlos.
-3. **Sign Windows Installer**: firma `FiscalberrySetup.exe`.
+3. **Sign Windows Installer** y **Sign Windows CLI Installer**: firman
+   `FiscalberrySetup.exe` y `FiscalberrySetup-CLI.exe`.
 4. **Verify Authenticode signatures**
    ([`build_tools/verify-signatures.ps1`](../build_tools/verify-signatures.ps1)):
    exige firma válida, el editor esperado (`WINDOWS_SIGNING_SUBJECT`), la huella
@@ -101,8 +103,10 @@ cambiar `version.py` en `v3.0.x`.
    - Secretos: `ES_USERNAME`, `ES_PASSWORD`, `ES_CREDENTIAL_ID`, `ES_TOTP_SECRET`.
    - Variables: `WINDOWS_SIGNING_SUBJECT` (por ejemplo `Plus Abstracta`) y
      `WINDOWS_SIGNING_THUMBPRINT` (la huella del certificado).
-4. En `build-release.yml`, fijar `sslcom/esigner-codesign@develop` al SHA de un
-   commit verificado: esa action recibe las credenciales de firma.
+4. En `build-release.yml`, `sslcom/esigner-codesign` está fijo al último commit
+   de `develop` del 23/12/2026 (`b7f8ff36fc0de8690fbbab8e5b4421d29802f747`), que
+   nadie auditó: revisarlo, o cambiarlo por uno verificado, antes de cargar las
+   credenciales de firma, que esa action recibe.
 5. Correr el workflow a mano (*workflow_dispatch*) y revisar el paso **Verify
    Authenticode signatures**. Hacerlo con una versión de `version.py` que ya
    tenga su tag: así compila y firma, pero no publica un release. Instalar el

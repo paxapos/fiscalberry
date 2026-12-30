@@ -14,12 +14,13 @@ on:
         description: >-
           Opcional. Tag de un release YA publicado al que le falta el APK
           (ej. v3.6.7): compila Android con el código de ese tag y sube el APK
-          y su línea en SHA256SUMS. Vacío = build normal.
+          y su línea en SHA256SUMS. Vacío = build normal. Solo publica si se
+          corre sobre v3.0.x: desde otra rama deja los artefactos y nada más.
         required: false
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ============================================
@@ -37,6 +38,19 @@ jobs:
       completar: ${{ steps.get.outputs.completar }}
       ref: ${{ steps.get.outputs.ref }}
     steps:
+      - name: Controlar la rama
+        env:
+          COMPLETAR_TAG: ${{ inputs.completar_tag }}
+        run: |
+          if [ "$GITHUB_REF" = "refs/heads/v3.0.x" ]; then
+            exit 0
+          fi
+          if [ -n "$COMPLETAR_TAG" ]; then
+            echo "::error::completar_tag solo se puede usar sobre la rama v3.0.x (esta corrida es de $GITHUB_REF)"
+            exit 1
+          fi
+          echo "::notice::Corrida sobre $GITHUB_REF: compila y deja los artefactos, pero no publica un release (eso es solo desde v3.0.x)."
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -266,11 +280,12 @@ jobs:
 
       # Se firman los ejecutables ANTES de empaquetarlos: el instalador y los
       # zips tienen que llevar adentro los binarios firmados.
-      # Fijar la action a un SHA verificado al configurar el servicio: recibe
-      # las credenciales de firma.
+      # La action va fija a un commit porque recibe las credenciales de firma.
+      # Es el último de `develop` al 23/12/2026: revisarlo al configurar el
+      # servicio (docs/firma-authenticode.md).
       - name: Sign Windows GUI
         if: steps.firma.outputs.signed == 'true'
-        uses: sslcom/esigner-codesign@develop
+        uses: sslcom/esigner-codesign@b7f8ff36fc0de8690fbbab8e5b4421d29802f747
         with:
           command: sign
           username: ${{ secrets.ES_USERNAME }}
@@ -283,7 +298,7 @@ jobs:
 
       - name: Sign Windows CLI
         if: steps.firma.outputs.signed == 'true'
-        uses: sslcom/esigner-codesign@develop
+        uses: sslcom/esigner-codesign@b7f8ff36fc0de8690fbbab8e5b4421d29802f747
         with:
           command: sign
           username: ${{ secrets.ES_USERNAME }}
@@ -307,10 +322,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup finalizó con código $LASTEXITCODE"
           }
+          & $iscc /DCLI installer/fiscalberry.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup finalizó con código $LASTEXITCODE al compilar el de la consola"
+          }
 
       - name: Sign Windows Installer
         if: steps.firma.outputs.signed == 'true'
-        uses: sslcom/esigner-codesign@develop
+        uses: sslcom/esigner-codesign@b7f8ff36fc0de8690fbbab8e5b4421d29802f747
         with:
           command: sign
           username: ${{ secrets.ES_USERNAME }}
@@ -321,17 +340,30 @@ jobs:
           override: true
           clean_logs: true
 
+      - name: Sign Windows CLI Installer
+        if: steps.firma.outputs.signed == 'true'
+        uses: sslcom/esigner-codesign@b7f8ff36fc0de8690fbbab8e5b4421d29802f747
+        with:
+          command: sign
+          username: ${{ secrets.ES_USERNAME }}
+          password: ${{ secrets.ES_PASSWORD }}
+          credential_id: ${{ secrets.ES_CREDENTIAL_ID }}
+          totp_secret: ${{ secrets.ES_TOTP_SECRET }}
+          file_path: ${{ github.workspace }}\dist\FiscalberrySetup-CLI.exe
+          override: true
+          clean_logs: true
+
       # Editor, huella, sello de tiempo y cadena. Si algo no coincide, el
       # build falla: nunca se publica un binario con una firma inesperada.
       - name: Verify Authenticode signatures
         if: steps.firma.outputs.signed == 'true'
         run: >
           .\build_tools\verify-signatures.ps1
-          -Files dist\fiscalberry-gui\fiscalberry-gui.exe,dist\fiscalberry-cli\fiscalberry-cli.exe,dist\FiscalberrySetup.exe
+          -Files dist\fiscalberry-gui\fiscalberry-gui.exe,dist\fiscalberry-cli\fiscalberry-cli.exe,dist\FiscalberrySetup.exe,dist\FiscalberrySetup-CLI.exe
           -ExpectedSubject "${{ vars.WINDOWS_SIGNING_SUBJECT }}"
           -ExpectedThumbprint "${{ vars.WINDOWS_SIGNING_THUMBPRINT }}"
 
-      # Prueba de punta a punta del instalador: instalación limpia, selftest del
+      # Prueba de punta a punta de los instaladores: instalación limpia, selftest del
       # binario INSTALADO, actualización silenciosa con la app abierta (espera
       # al mutex y relanza con /RELAUNCH=1) y desinstalación que conserva el
       # config.ini. Ver installer/test_installer.ps1.
@@ -366,7 +398,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fiscalberry-windows-installer
-          path: dist/FiscalberrySetup.exe
+          path: |
+            dist/FiscalberrySetup.exe
+            dist/FiscalberrySetup-CLI.exe
 
   # ============================================
   # ANDROID GUI BUILD (con caché y signing)
@@ -375,6 +409,8 @@ jobs:
     needs: [version, tests]
     if: needs.version.outputs.exists == 'false' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
+    env:
+      HAY_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
     steps:
       # En modo completar se compila el código DEL TAG; los pasos (este
       # archivo) son los de la rama desde la que se corre, ya arreglados.
@@ -440,11 +476,12 @@ jobs:
       # repositorio de sdkmanager: el step abortaba con "Failed to find
       # package 'tools'" y el release salía sin APK (#190). Acá no hace falta
       # ninguno de los dos: buildozer usa su propio SDK/NDK en ~/.buildozer, y
-      # de este SDK solo se usa apksigner (build-tools, en el step siguiente).
+      # de este SDK solo se usan zipalign y apksigner (build-tools, en el step
+      # siguiente).
       # Las licencias se aceptan igual, pero sin volcar su texto al log: eran
       # cientos de líneas que tapaban el error.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: ""
           log-accepted-android-sdk-licenses: false
@@ -461,34 +498,8 @@ jobs:
           # bleeding-edge (Python 3.14 + cython 3) y el build de Android rompía.
           pip install "buildozer==1.5.0" "cython==0.29.36" virtualenv
 
-      # La clave de firma DEBE ser siempre la misma. Si cambia, Android rechaza
-      # la actualización sobre una instalación previa ("problema con el
-      # paquete") y además cambia el ANDROID_ID del que se deriva el uuid del
-      # dispositivo, con lo cual hay que re-vincular el comercio en cada
-      # release. Antes se firmaba con la clave de debug que el runner genera al
-      # vuelo: distinta en cada corrida (el caché guarda ~/.buildozer pero no
-      # ~/.android, que es donde vive).
-      - name: Preparar keystore de firma
-        id: keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "Sin secret ANDROID_KEYSTORE_BASE64: se compila en debug (no publicable)."
-            echo "disponible=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/fiscalberry.keystore"
-            echo "disponible=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Build Android APK
         env:
-          # buildozer firma y alinea el APK solo si estas variables están puestas.
-          P4A_RELEASE_KEYSTORE: ${{ runner.temp }}/fiscalberry.keystore
-          P4A_RELEASE_KEYALIAS: fiscalberry
-          P4A_RELEASE_KEYSTORE_PASSWD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          P4A_RELEASE_KEYALIAS_PASSWD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          HAY_KEYSTORE: ${{ steps.keystore.outputs.disponible }}
           COMPLETAR: ${{ needs.version.outputs.completar }}
         run: |
           set -o pipefail
@@ -500,9 +511,10 @@ jobs:
           rm -rf .buildozer/android/platform/python-for-android
           rm -rf .buildozer/android/platform/build-*
           if [ "$HAY_KEYSTORE" = "true" ]; then
-            # release: firmado con la clave fija y SIN android:debuggable, que en
-            # debug deja leer la memoria del proceso — donde viven las
-            # credenciales del broker, que a propósito nunca se guardan en disco.
+            # release: se firma después, en su propio paso, y sale SIN
+            # android:debuggable, que en debug deja leer la memoria del proceso
+            # — donde viven las credenciales del broker, que a propósito nunca
+            # se guardan en disco.
             MODO=release
           elif [ "$COMPLETAR" = "true" ]; then
             # Un APK de debug va a un release publicado: firma distinta, ningún
@@ -510,7 +522,16 @@ jobs:
             echo "::error::Sin keystore no se puede completar un release publicado"
             exit 1
           else
+            echo "Sin los secrets del keystore: se compila en debug (no publicable)."
             MODO=debug
+          fi
+
+          # Las versiones de Socket.IO, MQTT y AMQP que probaron los tests. Los
+          # tags hasta v3.7.0 no traen el archivo: completar_tag los compila sin
+          # fijar nada, como salieron.
+          VERSIONES="$GITHUB_WORKSPACE/build_tools/versiones_de_conexion.txt"
+          if [ -f "$VERSIONES" ]; then
+            export PIP_CONSTRAINT="$VERSIONES"
           fi
 
           # Cada build baja de internet el SDK, el NDK y el fuente de cada
@@ -542,8 +563,7 @@ jobs:
       - name: Find and rename APK
         id: find_apk
         run: |
-          # El release deja tambien el APK sin firmar (-unsigned.apk); elegir el firmado.
-          APK_PATH=$(find bin -name "*.apk" -type f ! -name "*unsigned*" | head -1)
+          APK_PATH=$(find bin -name "*.apk" -type f | head -1)
           if [ -z "$APK_PATH" ]; then
             echo "No se genero ningun APK" >&2
             exit 1
@@ -551,16 +571,56 @@ jobs:
           echo "APK found: $APK_PATH"
           cp "$APK_PATH" ./fiscalberry-android-gui.apk
 
+      # Que compile no quiere decir que arranque: v3.6.8, v3.6.9 y v3.7.0
+      # salieron sin una biblioteca que Socket.IO necesita y el servicio se cae
+      # al importarla. Las de conexión son Python puro: se importan acá, con la
+      # misma versión de Python, desde el paquete que quedó adentro del APK.
+      - name: Controlar que el APK pueda importar las conexiones
+        run: |
+          CARPETA="$(mktemp -d -p "$RUNNER_TEMP")"
+          unzip -q fiscalberry-android-gui.apk 'lib/*/libpybundle.so' -d "$CARPETA"
+          for PAQUETE in "$CARPETA"/lib/*/libpybundle.so; do
+            ABI="$(dirname "$PAQUETE")"
+            tar -xzf "$PAQUETE" -C "$ABI"
+            # python-for-android guarda las carpetas sin permiso de entrada.
+            chmod -R u+rwX "$ABI/_python_bundle"
+            BIBLIOTECAS="$ABI/_python_bundle/site-packages"
+            echo "== $(basename "$ABI")"
+            find "$BIBLIOTECAS" -maxdepth 1 -name '*.dist-info' -printf '%f\n' | sort
+            if ! python -I -S -c 'import sys; sys.path.insert(0, sys.argv[1]); import socketio, engineio, websocket, paho.mqtt.client, pika, requests, certifi' "$BIBLIOTECAS"; then
+              echo "::error::El APK no puede importar las bibliotecas de conexión: el servicio se caería al arrancar. Lo más probable es que falte una en \`requirements\` de buildozer.ui.android.spec."
+              exit 1
+            fi
+          done
+
+      # La clave de firma DEBE ser siempre la misma. Si cambia, Android rechaza
+      # la actualización sobre una instalación previa ("problema con el
+      # paquete") y además cambia el ANDROID_ID del que se deriva el uuid del
+      # dispositivo, con lo cual hay que volver a vincular el local en cada
+      # release. Se firma acá, y no durante el build, para que lo que buildozer
+      # instala y ejecuta de internet no la tenga a mano.
+      - name: Firmar el APK
+        if: env.HAY_KEYSTORE == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CLAVE_DEL_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          KEYSTORE="$RUNNER_TEMP/fiscalberry.keystore"
+          trap 'rm -f "$KEYSTORE"' EXIT
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+          HERRAMIENTAS="$ANDROID_HOME/build-tools/35.0.0"
+          "$HERRAMIENTAS/zipalign" -f -p 4 fiscalberry-android-gui.apk "$RUNNER_TEMP/alineado.apk"
+          "$HERRAMIENTAS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias fiscalberry \
+            --ks-pass env:CLAVE_DEL_KEYSTORE --key-pass env:CLAVE_DEL_KEYSTORE \
+            --out fiscalberry-android-gui.apk "$RUNNER_TEMP/alineado.apk"
+
       - name: Verificar firma del APK
         run: |
-          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
-          APKSIGNER="$BUILD_TOOLS/apksigner"
-          if [ ! -x "$APKSIGNER" ]; then
-            APKSIGNER=$(find "$HOME/.buildozer" -name apksigner -type f 2>/dev/null | sort -V | tail -1)
-          fi
           # Deja en el log la huella del certificado: si algun dia cambia, se ve
           # aca antes de que los usuarios no puedan actualizar.
-          "$APKSIGNER" verify --print-certs ./fiscalberry-android-gui.apk | grep -i "SHA-256 digest" || true
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs \
+            ./fiscalberry-android-gui.apk > "$RUNNER_TEMP/certificados.txt"
+          grep -i "SHA-256 digest" "$RUNNER_TEMP/certificados.txt"
 
       - name: Upload Android Artifact
         uses: actions/upload-artifact@v4
@@ -574,11 +634,15 @@ jobs:
   create-release:
     needs: [version, tests, build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # Publicar el release aunque Android falle: con que Linux y Windows compilen,
     # se publica con los binarios disponibles. Android es best-effort (su build es
     # frágil) y NO debe bloquear el release del resto de plataformas.
+    # Solo desde la rama de release: a mano se puede correr sobre cualquiera.
     if: >-
       always() &&
+      github.ref == 'refs/heads/v3.0.x' &&
       needs.version.outputs.exists == 'false' &&
       needs.build-linux.result == 'success' &&
       needs.build-windows.result == 'success'
@@ -673,7 +737,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           # Crea el tag vX.Y.Z (leído de version.py) apuntando al commit pusheado
           tag_name: ${{ needs.version.outputs.tag }}
@@ -690,6 +754,7 @@ jobs:
             ./artifacts/fiscalberry-windows-gui.zip
             ./artifacts/fiscalberry-windows-cli.zip
             ./artifacts/FiscalberrySetup.exe
+            ./artifacts/FiscalberrySetup-CLI.exe
             ./artifacts/fiscalberry-android-gui.apk
             ./artifacts/fiscalberry-source.tar.gz
             ./artifacts/SHA256SUMS
@@ -699,6 +764,25 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # En Windows se bajan los instaladores. Los zips siguen publicados solo
+      # para que las versiones viejas se actualicen solas (install_kind.py): la
+      # etiqueta es lo que muestra la página del release en lugar del nombre, y
+      # no cambia ni el link ni el nombre que busca el updater.
+      - name: Etiquetar las descargas de Windows
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          etiquetar() {
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$1\") | .id")
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$id" -f label="$2" --jq .label
+          }
+          etiquetar FiscalberrySetup.exe "FiscalberrySetup.exe (Windows)"
+          etiquetar FiscalberrySetup-CLI.exe "FiscalberrySetup-CLI.exe (Windows sin drivers de video)"
+          etiquetar fiscalberry-windows-gui.zip "No bajar: lo usan las versiones viejas para actualizarse solas (GUI)"
+          etiquetar fiscalberry-windows-cli.zip "No bajar: lo usan las versiones viejas para actualizarse solas (CLI)"
+
   # ============================================
   # COMPLETAR UN RELEASE YA PUBLICADO (Run workflow con completar_tag)
   # Le agrega el APK a un release que salió sin él. No alcanza con subir el
@@ -707,8 +791,10 @@ jobs:
   # ============================================
   completar-release:
     needs: [version, build-android]
-    if: needs.version.outputs.completar == 'true'
+    if: needs.version.outputs.completar == 'true' && github.ref == 'refs/heads/v3.0.x'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download Android Artifact
         uses: actions/download-artifact@v4

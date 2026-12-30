@@ -14,6 +14,10 @@ from fiscalberry.common.fiscalberry_logger import setup_file_logging
 # el que corre en las Raspberry— era el único que no dejaba rastro en disco.
 setup_file_logging(role="cli")
 
+# Cuánto queda a la vista el aviso de "ya está abierto" antes de que Windows
+# cierre la ventana.
+SEGUNDOS_DE_AVISO = 10
+
 # Variable global para reintentos (estilo v1.0.26)
 cantRetries = 0
 
@@ -22,8 +26,8 @@ def wait_for_adoption(uuid_value, host):
     Espera a que el comercio sea adoptado, manteniendo la conexión con el servidor.
     Retorna True si la adopción fue exitosa, False si el usuario cancela.
     """
-    # Import lazy de FiscalberrySio (solo cuando se necesita)
-    from fiscalberry.common.fiscalberry_sio import FiscalberrySio
+    # Import lazy (solo cuando se necesita)
+    from fiscalberry.common.escucha_de_adopcion import EscuchaDeAdopcion
     
     adoption_url = f"{host}/adopt/{uuid_value}"
     
@@ -57,8 +61,7 @@ def wait_for_adoption(uuid_value, host):
     print("Conectado al servidor, esperando adopcion...")
     print("(Presiona Ctrl+C para cancelar)")
     
-    # Crear instancia de SocketIO con los parámetros requeridos
-    sio_client = FiscalberrySio(server_url=host, uuid=uuid_value)
+    escucha = EscuchaDeAdopcion(servidor=host, uuid=uuid_value)
     
     # Variable para controlar cuándo se completa la adopción
     adoption_completed = threading.Event()
@@ -87,9 +90,8 @@ def wait_for_adoption(uuid_value, host):
     monitor_thread.start()
     
     try:
-        # Iniciar SocketIO (esto mantendrá la conexión activa)
-        sio_thread = threading.Thread(target=sio_client.start, daemon=True)
-        sio_thread.start()
+        # Escucha el aviso de adopción del servidor (reintenta si se cae)
+        escucha.iniciar()
         
         # Esperar a que se complete la adopción o se cancele
         while not adoption_completed.is_set():
@@ -109,6 +111,8 @@ def wait_for_adoption(uuid_value, host):
         print(f"Error: {e}")
         adoption_completed.set()
         return False
+    finally:
+        escucha.detener()
 
 def main():
     """Función principal que ejecuta el controlador de servicios."""
@@ -127,6 +131,11 @@ def main():
     # como un arranque sin confirmar de una actualización recién instalada.
     from fiscalberry.common.single_instance import acquire_single_instance_lock
     if not acquire_single_instance_lock():
+        if sys.platform == "win32":
+            print("Fiscalberry ya esta abierto en otra ventana y sigue imprimiendo.")
+            print("No hace falta abrirlo de nuevo: esta ventana se cierra sola.")
+            time.sleep(SEGUNDOS_DE_AVISO)
+            sys.exit(0)
         print("ERROR: ya hay otro Fiscalberry corriendo en esta maquina.")
         print("Detene el que esta corriendo (ej: systemctl stop fiscalberry) y volve a intentar.")
         sys.exit(1)
