@@ -1,0 +1,37 @@
+name: Diagnóstico temporal
+on:
+  push:
+    paths: [".github/workflows/diag-tmp.yml", "build_tools/diag_tmp.sh"]
+permissions:
+  contents: read
+jobs:
+  d:
+    name: ${{ matrix.tag }} ${{ matrix.abi }} api${{ matrix.api }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {tag: v3.6.4, abi: arm64-v8a, api: 30}
+          - {tag: v3.6.4, abi: armeabi-v7a, api: 30}
+          - {tag: v3.6.4, abi: arm64-v8a, api: 34}
+          - {tag: v3.7.0, abi: armeabi-v7a, api: 30}
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh release download ${{ matrix.tag }} --pattern fiscalberry-android-gui.apk --dir apk
+        env: {GH_TOKEN: "${{ github.token }}"}
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          ram-size: 3072M
+          disk-size: 4096M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -dns-server 192.0.2.1
+          script: bash build_tools/diag_tmp.sh apk/fiscalberry-android-gui.apk ${{ matrix.abi }}
