@@ -582,6 +582,8 @@ jobs:
           for PAQUETE in "$CARPETA"/lib/*/libpybundle.so; do
             ABI="$(dirname "$PAQUETE")"
             tar -xzf "$PAQUETE" -C "$ABI"
+            # python-for-android guarda las carpetas sin permiso de entrada.
+            chmod -R u+rwX "$ABI/_python_bundle"
             BIBLIOTECAS="$ABI/_python_bundle/site-packages"
             echo "== $(basename "$ABI")"
             find "$BIBLIOTECAS" -maxdepth 1 -name '*.dist-info' -printf '%f\n' | sort
