@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   emulador:
-    name: ${{ inputs.artefacto && 'Abrir el APK' || 'Control con el APK roto de v3.7.0' }} (Android API ${{ matrix.api }})
+    name: ${{ inputs.artefacto && 'Abrir el APK' || 'Control con el APK roto de v3.7.0' }} (Android API ${{ matrix.equipo.api }}, ${{ matrix.equipo.abi }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -36,7 +36,10 @@ jobs:
         # imagen que traduzca ARM, y las hay desde Android 11 (API 30). 30 es
         # además el de las tablets Telpo; 34 es desde donde Android exige el tipo
         # de servicio en primer plano. Android 5.1 a 10 no se puede probar acá.
-        api: ${{ fromJSON(inputs.artefacto && '[30, 34]' || '[30]') }}
+        #
+        # En API 30 va el código de 32 bits: con el de 64, el traductor de esa
+        # imagen corta la app con SIGILL, ande o no ande el APK.
+        equipo: ${{ fromJSON(inputs.artefacto && '[{"api":30,"abi":"armeabi-v7a"},{"api":34,"abi":"arm64-v8a"}]' || '[{"api":30,"abi":"armeabi-v7a"}]') }}
     env:
       ARTEFACTO: ${{ inputs.artefacto }}
     steps:
@@ -80,7 +83,7 @@ jobs:
       - name: Probar en el emulador
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
-          api-level: ${{ matrix.api }}
+          api-level: ${{ matrix.equipo.api }}
           arch: x86_64
           target: google_apis
           profile: pixel_2
@@ -92,7 +95,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -dns-server 192.0.2.1
           # El código de salida se mira en el paso siguiente: el control espera
           # una falla.
-          script: VARIANTE=github bash build_tools/probar_en_emulador.sh apk/fiscalberry-android-gui.apk resultado-emulador; echo $? > codigo.txt
+          script: ABI=${{ matrix.equipo.abi }} VARIANTE=github bash build_tools/probar_en_emulador.sh apk/fiscalberry-android-gui.apk resultado-emulador; echo $? > codigo.txt
 
       - name: Resultado
         run: |
@@ -103,8 +106,11 @@ jobs:
               echo "::error::El APK no pasó la prueba en el emulador: no se publica. El detalle está en el paso anterior."
               exit 1
             fi
-          elif [ "$CODIGO" = 0 ] || ! grep -q '^la pantalla no abrió' resultado-emulador/fallas.txt; then
-            echo "::error::La prueba no se dio cuenta de que el APK de v3.7.0 no abre: así como está no sirve para dejar salir un release."
+          elif [ "$CODIGO" = 0 ] || ! grep -q '^la pantalla no abrió' resultado-emulador/fallas.txt \
+              || ! grep -q "No module named 'typing_extensions'" resultado-emulador/logcat-pantalla.txt; then
+            # Tiene que fallar por lo que tiene roto: si falla por el emulador,
+            # también rechazaría un APK sano.
+            echo "::error::La prueba no se dio cuenta de lo que tiene roto el APK de v3.7.0 (le falta typing_extensions): así como está no sirve para dejar salir un release."
             exit 1
           fi
 
@@ -112,7 +118,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: prueba-del-apk-api-${{ matrix.api }}
+          name: prueba-del-apk-api-${{ matrix.equipo.api }}
           path: resultado-emulador
           retention-days: 14
           if-no-files-found: ignore

@@ -8,6 +8,7 @@ test_windows_installer.py.
 """
 
 import io
+import json
 import os
 import re
 import shutil
@@ -157,7 +158,8 @@ def test_se_prueba_el_mismo_apk_que_se_publica(workflow):
     with open(os.path.join(RAIZ, probar["uses"]), encoding="utf-8") as archivo:
         prueba = yaml.safe_load(archivo)["jobs"]["emulador"]
     # Android 11 es el de las tablets de los locales.
-    assert "'[30, 34]'" in prueba["strategy"]["matrix"]["api"]
+    equipos = re.search(r"&& '(\[.*?\])'", prueba["strategy"]["matrix"]["equipo"]).group(1)
+    assert json.loads(equipos) == [{"api": 30, "abi": "armeabi-v7a"}, {"api": 34, "abi": "arm64-v8a"}]
     emulador = _paso(prueba, "Probar en el emulador")
     assert re.search(r"@[0-9a-f]{40}$", emulador["uses"])
     assert "VARIANTE=github" in emulador["with"]["script"]
@@ -165,21 +167,26 @@ def test_se_prueba_el_mismo_apk_que_se_publica(workflow):
     assert "-dns-server 192.0.2.1" in emulador["with"]["emulator-options"]
 
 
-@pytest.mark.parametrize("artefacto, codigo, fallas, pasa", [
-    ("fiscalberry-android-gui", "0", "", True),
-    ("fiscalberry-android-gui", "1", "la pantalla no abrió: quedó en el ícono\n", False),
+FALTA = "ModuleNotFoundError: No module named 'typing_extensions'\n"
+
+
+@pytest.mark.parametrize("artefacto, codigo, fallas, logcat, pasa", [
+    ("fiscalberry-android-gui", "0", "", "", True),
+    ("fiscalberry-android-gui", "1", "la pantalla no abrió: quedó en el ícono\n", FALTA, False),
     # El control con v3.7.0: tiene que fallar, y por eso y no por otra cosa.
-    ("", "1", "la pantalla no abrió: quedó en el ícono\n", True),
-    ("", "1", "el APK no instala en Android API 30\n", False),
-    ("", "0", "", False),
+    ("", "1", "la pantalla no abrió: quedó en el ícono\n", FALTA, True),
+    ("", "1", "la pantalla no abrió: quedó en el ícono\n", "Fatal signal 4 (SIGILL)\n", False),
+    ("", "1", "el APK no instala en Android API 30\n", "", False),
+    ("", "0", "", "", False),
 ])
-def test_el_resultado_del_emulador_decide(tmp_path, artefacto, codigo, fallas, pasa):
+def test_el_resultado_del_emulador_decide(tmp_path, artefacto, codigo, fallas, logcat, pasa):
     with open(os.path.join(RAIZ, ".github", "workflows", "probar-apk-android.yml"),
               encoding="utf-8") as archivo:
         paso = _paso(yaml.safe_load(archivo)["jobs"]["emulador"], "Resultado")
     (tmp_path / "codigo.txt").write_text(codigo + "\n")
     (tmp_path / "resultado-emulador").mkdir()
     (tmp_path / "resultado-emulador" / "fallas.txt").write_text(fallas, encoding="utf-8")
+    (tmp_path / "resultado-emulador" / "logcat-pantalla.txt").write_text(logcat, encoding="utf-8")
 
     resultado = _correr(paso["run"], tmp_path, ARTEFACTO=artefacto)
 

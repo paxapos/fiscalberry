@@ -6,7 +6,8 @@
 # La usan android-play.yml (la variante de Google Play) y probar-apk-android.yml
 # (el APK de GitHub Releases, con VARIANTE=github: sin esa prueba en verde no se
 # publica un release). Sirve igual con cualquier emulador conectado por adb que
-# cumpla dos cosas:
+# cumpla dos cosas (con ABI=armeabi-v7a o ABI=arm64-v8a se elige qué código del
+# APK corre; si no, lo elige Android):
 #
 #   - `adb root`, o sea una imagen que no sea "Google Play";
 #   - arrancado con `-dns-server 192.0.2.1`, una dirección que no contesta. Sin
