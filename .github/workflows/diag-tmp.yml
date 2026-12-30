@@ -1,0 +1,54 @@
+name: Diagnóstico temporal
+on:
+  push:
+    paths: [".github/workflows/diag-tmp.yml"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  d:
+    name: 3.7.1 publicada encima de ${{ matrix.antes }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {abi: armeabi-v7a, api: 30, antes: v3.7.0}
+          - {abi: armeabi-v7a, api: 30, antes: v3.6.4}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          gh release download ${{ matrix.antes }} --pattern fiscalberry-android-gui.apk --dir antes
+          gh release download v3.7.1 --pattern fiscalberry-android-gui.apk --dir apk
+          sha256sum antes/*.apk apk/*.apk
+        env: {GH_TOKEN: "${{ github.token }}"}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mosquitto
+          sudo systemctl disable --now mosquitto || true
+          for perfil in /etc/apparmor.d/*mosquitto*; do
+            if [ -f "$perfil" ]; then sudo apparmor_parser -R "$perfil" || true; fi
+          done
+          pip install -q -c build_tools/versiones_de_conexion.txt python-socketio aiohttp paho-mqtt
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          ram-size: 3072M
+          disk-size: 4096M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -dns-server 192.0.2.1
+          script: |
+            adb install -g --abi ${{ matrix.abi }} antes/fiscalberry-android-gui.apk
+            adb shell am start -W -n com.paxapos.fiscalberry/org.kivy.android.PythonActivity
+            sleep 75
+            adb shell dumpsys package com.paxapos.fiscalberry | grep versionName
+            adb logcat -d | grep -E " python *: .*(typing_extensions|main loop)|Fatal signal" | tail -4 || true
+            ABI=${{ matrix.abi }} VARIANTE=github bash build_tools/probar_en_emulador.sh apk/fiscalberry-android-gui.apk resultado
