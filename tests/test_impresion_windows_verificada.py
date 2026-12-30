@@ -11,8 +11,10 @@ Windows, el spooler lo daba por "impreso OK" y lo borraba.
 Estos tests simulan el spooler y el registro de Windows para cubrir:
   - la cola se corrige sola cuando la impresora apareció en otro puerto;
   - si no hay permiso, se imprime por la "Copia 1" que ya está en el puerto vivo;
-  - un trabajo trabado se cancela (no sale duplicado) y es un FALLO, no un OK:
-    el spooler lo reintenta;
+  - un trabajo trabado por algo conocido (sin papel, apagada, otro puerto) se
+    cancela y es un FALLO, no un OK: el spooler lo reintenta;
+  - uno que no sale de la cola sin que Windows diga por qué puede haberse
+    impreso: queda en Windows y no se reintenta, para que no salga repetido;
   - fail-open y [Paxaprinter] verificar_impresion_windows = false;
   - el error llega a la pantalla como un mensaje simple, sin códigos.
 """
@@ -326,15 +328,21 @@ def test_trabajo_sin_papel(win):
     assert exc.value.tipo == ph.SIN_PAPEL
 
 
-def test_trabajo_que_no_avanza_vence(win):
+TICKETS = [_raw(), {"printTexto": {"texto": "hola"}}]
+
+
+@pytest.mark.parametrize("ticket", TICKETS, ids=["raw", "json"])
+@pytest.mark.parametrize("status", [0, w32.JOB_STATUS_PRINTING, w32.JOB_STATUS_ERROR])
+def test_trabajo_que_no_sale_sin_motivo_claro_queda_en_windows(win, status, ticket):
+    """Puede haberse impreso: ni se cancela ni se reintenta."""
     win.agregar_cola("Ticketera", "COM3")
-    win.status_trabado = 0  # ni error ni nada: simplemente no sale
+    win.status_trabado = status
 
-    with pytest.raises(PrinterProblem) as exc:
-        _imprimir("Ticketera", **_raw())
+    with pytest.raises(ph.ImpresionSinConfirmar):
+        _imprimir("Ticketera", **ticket)
 
-    assert exc.value.tipo == ph.NO_IMPRIME
-    assert win.cancelados
+    assert not win.cancelados
+    assert len(win.trabajos) == 1
 
 
 def test_cola_pausada(win):
@@ -365,12 +373,13 @@ def test_ticket_normal_con_puerto_muerto_no_se_da_por_impreso(win):
 
 def test_ticket_normal_con_trabajo_trabado_es_fallo(win):
     win.agregar_cola("Ticketera", "COM3")
-    win.status_trabado = w32.JOB_STATUS_ERROR
+    win.status_trabado = w32.JOB_STATUS_OFFLINE
 
     with pytest.raises(Exception) as exc:
         _imprimir("Ticketera", printTexto={"texto": "hola"})
 
-    assert ph.clasificar(exc.value) == ph.IMPRESORA_CON_FALLA
+    assert ph.clasificar(exc.value) == ph.NO_RESPONDE
+    assert not isinstance(exc.value, ph.ImpresionSinConfirmar)
     assert win.cancelados
 
 
@@ -484,7 +493,7 @@ def test_el_spooler_reintenta_el_trabajo_trabado_y_sale_una_vez(win, health, tmp
     """Lo que se perdía: el trabajo trabado en Windows no se da por impreso, el
     spooler lo reintenta y, cuando la impresora vuelve, sale una sola vez."""
     win.agregar_cola("Ticketera", "COM3")
-    win.status_trabado = w32.JOB_STATUS_ERROR
+    win.status_trabado = w32.JOB_STATUS_OFFLINE
     exitos, fallos = [], []
 
     def fallo(*a):
@@ -509,6 +518,37 @@ def test_el_spooler_reintenta_el_trabajo_trabado_y_sale_una_vez(win, health, tmp
     assert win.impreso["COM3"] == b"HOLA", "salió una sola vez"
     assert len(win.cancelados) == 2
     assert health.problemas() == []
+
+
+@pytest.mark.parametrize("ticket", TICKETS, ids=["raw", "json"])
+def test_el_spooler_no_repite_un_ticket_que_puede_haber_salido(win, health, tmp_path, ticket):
+    """La comanda salía una y otra vez: la impresora la imprimía, el trabajo
+    quedaba con error en Windows y el spooler la volvía a mandar."""
+    win.agregar_cola("Ticketera", "COM3")
+    win.status_trabado = w32.JOB_STATUS_ERROR
+    fallos = []
+    sp = DurablePrintSpooler(CH._spooler_print_fn, db_path=str(tmp_path / "s.db"),
+                             base_delay=0.001, max_delay=0.01, idle_wait=0.02,
+                             on_failure=lambda *a: fallos.append(a))
+    try:
+        sp.enqueue("j1", {"printerName": "Ticketera", "jobId": "j1", **ticket}, "Ticketera")
+        fin = time.time() + 10
+        while not fallos and time.time() < fin:
+            time.sleep(0.02)
+        time.sleep(0.3)
+        assert sp.pending_count() == 0
+    finally:
+        sp.stop()
+
+    assert [f[4] for f in fallos] == [True], "un solo aviso, final"
+    assert len(win.trabajos) == 1, "se mandó a Windows una sola vez"
+
+    problemas = health.problemas()
+    assert [p["tipo"] for p in problemas] == [ph.SIN_CONFIRMAR]
+    _, mensaje, aviso = ph.resumen_para_pantalla(problemas, pendientes=2)
+    assert "antes de reimprimir" in mensaje
+    assert ph.AVISO_REINTENTO not in aviso, "este ticket no se reintenta solo"
+    assert "2 tickets" in aviso
 
 
 def test_falla_llega_a_la_pantalla_y_se_limpia_al_volver(win, health):

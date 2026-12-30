@@ -73,6 +73,14 @@ class PermanentJobError(Exception):
     """
 
 
+class ResultadoDudoso(PermanentJobError):
+    """El ticket se mandó entero y no se sabe si salió.
+
+    No se reintenta porque podría imprimirse dos veces, y su `jobId` se recuerda
+    como el de uno impreso para que una reentrega tampoco lo repita.
+    """
+
+
 # Tope de la espera entre reintentos en una impresora que falla (segundos).
 MAX_RETRY_DELAY = 30.0
 
@@ -765,10 +773,7 @@ class DurablePrintSpooler:
             result = self._print_fn(ticket)
             with self._lock:
                 self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
-                if self._explicit_job_id(ticket):
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO done_jobs (job_id, done_at) VALUES (?,?)",
-                        (job_id, time.time()))
+                self._recordar_completado(job_id, ticket)
                 self._conn.commit()
                 # Checkpoint PASSIVE (no bloquea lectores/escritores, aporta lo
                 # que puede): con synchronous=FULL cada commit ya es durable,
@@ -801,6 +806,8 @@ class DurablePrintSpooler:
             # El problema es del trabajo, no de la impresora: el carril no espera.
             with self._lock:
                 self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
+                if isinstance(e, ResultadoDudoso):
+                    self._recordar_completado(job_id, ticket)
                 self._conn.commit()
                 self._carriles[vuelo.carril].apartados.discard(job_id)
             logger.error("Spooler: job %s FALLÓ sin reintento (error permanente): %s",
@@ -809,6 +816,13 @@ class DurablePrintSpooler:
                          vuelo.attempts + 1, True)
         except Exception as e:
             self._registrar_fallo(vuelo, ticket, e)
+
+    def _recordar_completado(self, job_id, ticket):
+        """Descarta futuras reentregas del `jobId`. Llamar con self._lock tomado."""
+        if self._explicit_job_id(ticket):
+            self._conn.execute(
+                "INSERT OR REPLACE INTO done_jobs (job_id, done_at) VALUES (?,?)",
+                (job_id, time.time()))
 
     def _registrar_fallo(self, vuelo, ticket, exc):
         """Deja asentado un intento fallido: espera del grupo, cola y avisos.

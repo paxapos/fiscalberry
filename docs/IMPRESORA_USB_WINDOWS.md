@@ -20,8 +20,10 @@ se daba cuenta: el trabajo quedaba trabado en Windows y lo daba por impreso.
    - si no tiene permiso, imprime por otra cola de la misma impresora que ya
      esté en el puerto nuevo (la "Copia 1" que a veces crea Windows).
 2. **Después de imprimir** espera a que el trabajo salga de la cola de Windows.
-   Si se traba, lo cancela (para que no salga duplicado) y lo reintenta más
-   tarde. El ticket no se pierde.
+   Si se traba por algo conocido (sin papel, apagada, otro puerto), lo cancela
+   (para que no salga duplicado) y lo reintenta más tarde. El ticket no se pierde.
+   Si no sale de la cola y Windows no dice por qué, puede haberse impreso: lo
+   deja en Windows, no lo repite y avisa en pantalla que hay que fijarse.
 3. **En pantalla** muestra qué pasa y qué hacer, en palabras simples, separando
    si el problema es de la impresora (papel, tapa, apagada, cable) o de la
    computadora (Windows perdió la impresora, impresora pausada). También lo

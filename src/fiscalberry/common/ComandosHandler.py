@@ -14,7 +14,8 @@ from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.EscPComandos import EscPComandos
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.printer_error_detector import PrinterErrorDetector, analyze_printer_response
-from fiscalberry.common.printer_health import NO_RESPONDE, PrinterProblem, get_printer_health
+from fiscalberry.common.printer_health import (
+    NO_RESPONDE, ImpresionSinConfirmar, PrinterProblem, get_printer_health)
 from fiscalberry.common import buscar_impresoras, probar_impresora, respuestas
 from escpos import printer
 from queue import Queue
@@ -613,7 +614,7 @@ ESPERA_RST_TRAS_FIN = 0.05
 
 
 def _verificar_conexion_network(driver):
-    """Lanza OSError si la impresora de red cortó la conexión sin leer todo.
+    """Lanza ImpresionSinConfirmar si la impresora de red cortó de golpe.
 
     sendall() vuelve apenas los bytes entran al buffer del socket: un corte a
     mitad del ticket no se ve al escribir. Si la impresora cierra con datos sin
@@ -621,8 +622,10 @@ def _verificar_conexion_network(driver):
     shutdown()) y recv() o SO_ERROR lo informan. Timeout, datos (estado) o un
     FIN sin RST (leyó todo y cerró) = OK. No se cierra la escritura antes de
     leer: cómo contesta una impresora a ese cierre depende de su firmware (puede
-    ser un RST aunque haya leído todo), y sería un falso error que reimprime el
-    ticket.
+    ser un RST aunque haya leído todo), y sería un falso error.
+
+    El RST no distingue un ticket cortado a medias de uno que salió entero: hay
+    impresoras que cierran así siempre. Por eso no se reintenta.
     """
     sock = driver._device if isinstance(driver, printer.Network) else None
     if not sock:
@@ -633,11 +636,13 @@ def _verificar_conexion_network(driver):
             return
     except socket.timeout:
         return
+    except OSError as e:
+        raise ImpresionSinConfirmar(f"la impresora cortó la conexión: {e}") from e
     # Después del FIN, recv() devuelve b"" aunque llegue el RST: queda en SO_ERROR.
     time.sleep(ESPERA_RST_TRAS_FIN)
     error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
     if error:
-        raise ConnectionResetError(error, "la impresora cortó la conexión sin leer todo el ticket")
+        raise ImpresionSinConfirmar(f"la impresora cortó la conexión (error {error})")
 
 
 def _print_raw(driver, raw_cmd, printerName, driverName):
@@ -648,8 +653,9 @@ def _print_raw(driver, raw_cmd, printerName, driverName):
     ticket que no salio. Si falla la escritura se cierra el driver (best-effort);
     si falla el close() NO se vuelve a cerrar, porque en python-escpos un segundo
     close() reenvia el trabajo pendiente. En ambos casos se publica y se
-    relanza, para que el spooler lo reintente. Un payload invalido no es un fallo
-    de la impresora: se relanza sin publicarlo como tal ni tocar el driver.
+    relanza, para que el spooler lo reintente (salvo ImpresionSinConfirmar, que
+    podria duplicarlo). Un payload invalido no es un fallo de la impresora: se
+    relanza sin publicarlo como tal ni tocar el driver.
     """
     try:
         data = decode_raw_payload(raw_cmd)
@@ -657,6 +663,8 @@ def _print_raw(driver, raw_cmd, printerName, driverName):
         logger.error(f"printRaw descartado en '{printerName}': {e}")
         raise
     try:
+        if isinstance(driver, NetworkPorTandas):
+            driver.comprobar_recien_conectada()
         driver._raw(data)
         _verificar_conexion_network(driver)
     except Exception as e:
@@ -857,6 +865,9 @@ def _spooler_print_fn(ticket):
         # reintentaba, ni siquiera después de configurar la impresora.
         if isinstance(result, dict) and result.get("error"):
             raise PrintJobError(str(result["error"]))
+    except ImpresionSinConfirmar as e:
+        health.reportar_falla(printer_name, e)
+        raise
     except PermanentJobError:
         # El trabajo es invalido, no la impresora.
         raise
