@@ -7,22 +7,20 @@ permissions:
   actions: read
 jobs:
   d:
-    name: API 24 ${{ matrix.apk.n }} ${{ matrix.modo }} ${{ matrix.vez }}
+    name: API 24 vez ${{ matrix.vez }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        apk: [{n: ayer, run: 52510220202}, {n: hoy, run: 52830865043}]
-        modo: [directo, calmo]
-        vez: [1, 2]
+        vez: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: fiscalberry-play-debug-apk
           path: apk
-          run-id: ${{ matrix.apk.run }}
+          run-id: 52830865043
           github-token: ${{ github.token }}
       - run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -44,5 +42,5 @@ jobs:
           # el Wi-Fi y los datos hasta la etapa de conexiones, donde la app se
           # apunta por dirección a los servidores de prueba de esta máquina.
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -dns-server 192.0.2.1
-          script: bash build_tools/diag_tmp.sh apk/*.apk ${{ matrix.modo }}
+          script: bash build_tools/diag_tmp.sh apk/*.apk
 
