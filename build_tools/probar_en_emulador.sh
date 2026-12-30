@@ -352,11 +352,14 @@ arranque_completo() { [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr
 # emulador de Android 7 puede tardar minutos en atender una instalación, o no
 # atenderla nunca: más margen que a los demás comandos, y un segundo intento. Si
 # Android rechaza el APK no se insiste: se muestra el motivo.
+# --no-streaming: manda el APK entero y después lo instala. Sin eso, en uno de
+# cada tantos emuladores de Android 7 la instalación se cuelga siempre, con
+# cualquier APK.
 # -g: concede los permisos que piden diálogo, para que ninguno tape la pantalla.
 instalar() {
     local intento respuesta="$SALIDA/instalacion.txt"
     for intento in 1 2; do
-        LIMITE_ADB=240 adb install -r -g ${ABI:+--abi "$ABI"} "$APK" > "$respuesta" 2>&1
+        LIMITE_ADB=240 adb install --no-streaming -r -g ${ABI:+--abi "$ABI"} "$APK" > "$respuesta" 2>&1
         con "^Success" "$respuesta" && return 0
         sed 's/^/    /' "$respuesta"
         con "Failure" "$respuesta" && return 1
