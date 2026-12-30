@@ -1,27 +1,38 @@
 name: Diagnóstico temporal
 on:
   push:
-    paths: [".github/workflows/diag-tmp.yml", "build_tools/diag_tmp.sh"]
+    paths: [".github/workflows/diag-tmp.yml"]
 permissions:
   contents: read
+  actions: read
 jobs:
   d:
-    name: ${{ matrix.tag }} ${{ matrix.abi }} api${{ matrix.api }}
+    name: 3.7.1 ${{ matrix.abi }} api${{ matrix.api }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {tag: v3.6.4, abi: arm64-v8a, api: 30}
-          - {tag: v3.6.4, abi: armeabi-v7a, api: 30}
-          - {tag: v3.6.4, abi: arm64-v8a, api: 34}
-          - {tag: v3.7.0, abi: armeabi-v7a, api: 30}
+          - {abi: armeabi-v7a, api: 30}
     steps:
       - uses: actions/checkout@v4
-      - run: gh release download ${{ matrix.tag }} --pattern fiscalberry-android-gui.apk --dir apk
-        env: {GH_TOKEN: "${{ github.token }}"}
+      - uses: actions/download-artifact@v4
+        with:
+          name: fiscalberry-android-gui
+          path: apk
+          run-id: 52823587748
+          github-token: ${{ github.token }}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
       - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mosquitto
+          sudo systemctl disable --now mosquitto || true
+          for perfil in /etc/apparmor.d/*mosquitto*; do
+            if [ -f "$perfil" ]; then sudo apparmor_parser -R "$perfil" || true; fi
+          done
+          pip install -q -c build_tools/versiones_de_conexion.txt python-socketio aiohttp paho-mqtt
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
@@ -34,4 +45,4 @@ jobs:
           ram-size: 3072M
           disk-size: 4096M
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -dns-server 192.0.2.1
-          script: bash build_tools/diag_tmp.sh apk/fiscalberry-android-gui.apk ${{ matrix.abi }}
+          script: ABI=${{ matrix.abi }} VARIANTE=github bash build_tools/probar_en_emulador.sh apk/fiscalberry-android-gui.apk resultado

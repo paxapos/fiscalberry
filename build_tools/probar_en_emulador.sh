@@ -355,7 +355,7 @@ arranque_completo() { [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr
 instalar() {
     local intento respuesta="$SALIDA/instalacion.txt"
     for intento in 1 2; do
-        LIMITE_ADB=240 adb install -r -g "$APK" > "$respuesta" 2>&1
+        LIMITE_ADB=240 adb install -r -g ${ABI:+--abi "$ABI"} "$APK" > "$respuesta" 2>&1
         con "^Success" "$respuesta" && return 0
         sed 's/^/    /' "$respuesta"
         con "Failure" "$respuesta" && return 1
