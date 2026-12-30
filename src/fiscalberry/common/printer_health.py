@@ -23,6 +23,7 @@ import threading
 import time
 
 from fiscalberry.common.fiscalberry_logger import getLogger
+from fiscalberry.common.print_spooler import ResultadoDudoso
 
 logger = getLogger()
 
@@ -42,6 +43,7 @@ CONEXION_PERDIDA = "CONEXION_PERDIDA"
 NO_ENCONTRADA = "NO_ENCONTRADA"
 COLA_PAUSADA = "COLA_PAUSADA"
 NO_IMPRIME = "NO_IMPRIME"
+SIN_CONFIRMAR = "SIN_CONFIRMAR"
 BLUETOOTH_APAGADO = "BLUETOOTH_APAGADO"
 SIN_PERMISO_BLUETOOTH = "SIN_PERMISO_BLUETOOTH"
 DESCONOCIDO = "DESCONOCIDO"
@@ -71,6 +73,9 @@ MENSAJES = {
     NO_IMPRIME: (ORIGEN_IMPRESORA,
                  "La impresora no está imprimiendo. Fijate que esté prendida "
                  "y con el cable bien enchufado. Si sigue igual, reiniciá la computadora."),
+    SIN_CONFIRMAR: (ORIGEN_IMPRESORA,
+                    "No se sabe si salió el último ticket. Revisá la impresora "
+                    "y fijate si está antes de reimprimirlo."),
     BLUETOOTH_APAGADO: (ORIGEN_COMPUTADORA,
                         "El Bluetooth de este equipo está apagado. "
                         "Prendelo para que la impresora vuelva a imprimir."),
@@ -87,8 +92,9 @@ TITULOS = {
     ORIGEN_COMPUTADORA: "Problema en la computadora con la impresora",
 }
 
-# Se muestra siempre debajo del problema: el spooler durable reintenta, así que
-# es verdad, y evita que el cajero reimprima a mano y salga todo dos veces.
+# Se muestra debajo del problema: el spooler durable reintenta, así que es
+# verdad, y evita que el cajero reimprima a mano y salga todo dos veces. Con
+# SIN_CONFIRMAR no va: ese ticket no se reintenta.
 AVISO_REINTENTO = "Los tickets no se pierden: salen solos cuando se arregle."
 
 
@@ -112,6 +118,13 @@ class PrinterProblem(Exception):
     @property
     def mensaje(self):
         return MENSAJES[self.tipo][1]
+
+
+class ImpresionSinConfirmar(PrinterProblem, ResultadoDudoso):
+    """El ticket se mandó entero y no se sabe si salió: no se reintenta."""
+
+    def __init__(self, detalle=""):
+        super().__init__(SIN_CONFIRMAR, detalle)
 
 
 def _cadena(exc):
@@ -245,11 +258,11 @@ def resumen_para_pantalla(problemas, pendientes=0, fallidos=0):
         otras = len(problemas) - 1
         mensaje += (" También hay otra impresora con problemas." if otras == 1
                     else f" También hay otras {otras} impresoras con problemas.")
-    aviso = AVISO_REINTENTO
+    aviso = "" if p.get("tipo") == SIN_CONFIRMAR else AVISO_REINTENTO
     if pendientes:
         aviso += (" Hay 1 ticket esperando." if pendientes == 1
                   else f" Hay {pendientes} tickets esperando.")
-    return titulo, mensaje, aviso
+    return titulo, mensaje, aviso.strip()
 
 
 _health = PrinterHealth()

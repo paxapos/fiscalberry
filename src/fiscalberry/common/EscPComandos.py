@@ -7,6 +7,7 @@ import base64
 from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.rabbitmq.error_publisher import publish_error
 from fiscalberry.common.printer_error_detector import PrinterErrorDetector, analyze_printer_response
+from fiscalberry.common.print_spooler import PermanentJobError
 from escpos.escpos import EscposIO
 from escpos.constants import QR_ECLEVEL_H,CD_KICK_2
 from escpos.exceptions import DeviceNotFoundError
@@ -385,7 +386,7 @@ class EscPComandos():
                 return rta
                 
         except Exception as e:
-            if e is sin_imprimir:
+            if e is sin_imprimir or isinstance(e, PermanentJobError):
                 raise
             error_msg = f"Error crítico en EscPComandos.run: {e}"
             logger.error(error_msg, exc_info=True)

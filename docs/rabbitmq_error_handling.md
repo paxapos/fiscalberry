@@ -44,11 +44,16 @@
 >   (`ComandosHandler.NetworkPorTandas`). El `timeout` de la sección (10 s si no
 >   se indica) vale para conectar y para cada tanda de 4 KB del envío, no para
 >   el ticket entero: un ticket largo en una impresora lenta no se corta
->   mientras siga avanzando. En modo JSON, recién conectada se esperan 50 ms a
+>   mientras siga avanzando. Recién conectada se esperan 50 ms a
 >   ver si la impresora cierra (es lo que hace una ocupada): si cerró no salió
->   nada y el ticket se reintenta. Si el corte llega con el envío ya empezado
->   no se puede saber cuánto se imprimió: sigue siendo "impreso con errores",
->   sin reintento, y la impresora queda con problema en pantalla.
+>   nada y el ticket se reintenta. Si en modo JSON el corte llega con el envío
+>   ya empezado no se puede saber cuánto se imprimió: sigue siendo "impreso con
+>   errores", sin reintento, y la impresora queda con problema en pantalla.
+> - **Ticket sin confirmar: no se repite** (`printer_health.ImpresionSinConfirmar`).
+>   El ticket se mandó entero pero la impresora de red cortó de golpe (modo RAW),
+>   o el trabajo no sale de la cola de Windows sin un motivo claro. Puede haberse
+>   impreso, así que no se reintenta: el servidor recibe un fallo final y la
+>   pantalla pide fijarse si salió antes de reimprimirlo.
 > - **ErrorPublisher no bloqueante** (`common/rabbitmq/error_publisher.py`):
 >   `publish_error()` encola y retorna de inmediato; un worker de fondo publica a
 >   `fiscalberry/errors/{tenant}`. Nunca bloquea impresión, **sanea** datos

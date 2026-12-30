@@ -19,9 +19,12 @@ imprime como siempre; nunca puede dejar de imprimir algo que antes imprimía):
      permiso de "administrar impresora") o usa otra cola de la misma impresora
      que ya esté en el puerto vivo (la "Copia 1" que crea Windows).
   2. Después de imprimir: espera a que el trabajo salga de la cola de Windows.
-     Si se traba (error, sin papel, offline, o no avanza), lo CANCELA (para que
-     no salga duplicado cuando se arregle) y lanza PrinterProblem: el spooler
-     lo reintenta y la pantalla muestra qué hacer.
+     Si se traba por algo conocido (sin papel, apagada, otro puerto), lo CANCELA
+     (para que no salga duplicado cuando se arregle) y lanza PrinterProblem: el
+     spooler lo reintenta y la pantalla muestra qué hacer.
+     Si no sale de la cola sin un motivo claro, puede haberse impreso igual: lo
+     deja en Windows, que lo imprime si faltaba, y lanza ImpresionSinConfirmar:
+     el spooler no lo repite.
 
 Las funciones reciben `win32print`/`winreg` inyectables para poder testearlas
 sin Windows.
@@ -34,7 +37,7 @@ from fiscalberry.common.fiscalberry_logger import getLogger
 from fiscalberry.common.printer_health import (
     PrinterProblem, SIN_PAPEL, TAPA_ABIERTA, PAPEL_TRABADO, NO_RESPONDE,
     IMPRESORA_CON_FALLA, CONEXION_PERDIDA, COLA_PAUSADA,
-    NO_IMPRIME)
+    NO_IMPRIME, ImpresionSinConfirmar)
 
 logger = getLogger()
 
@@ -69,6 +72,9 @@ JOB_STATUS_TERMINADO = JOB_STATUS_PRINTED | JOB_STATUS_COMPLETE | JOB_STATUS_DEL
 
 JOB_CONTROL_DELETE = 5
 PRINTER_ALL_ACCESS = 0x000F000C
+
+# Diagnósticos de un trabajo que no sale de la cola y que no dicen si se imprimió.
+SIN_MOTIVO_CLARO = (NO_IMPRIME, IMPRESORA_CON_FALLA)
 
 # Interfaz de dispositivo de las impresoras USB (GUID_DEVINTERFACE_USBPRINT).
 # usbmon guarda acá el número de puerto (USB001...) de cada dispositivo que vio
@@ -295,7 +301,8 @@ def esperar_trabajo(printer_name, job_id, win32print=None, winreg=None,
                     reloj=time.monotonic, dormir=time.sleep):
     """
     Espera a que el trabajo `job_id` salga de la cola de Windows. Si queda
-    trabado lo cancela y lanza PrinterProblem con la causa más probable.
+    trabado lo cancela y lanza PrinterProblem con la causa más probable; sin un
+    motivo claro no lo cancela y lanza ImpresionSinConfirmar.
     """
     win32print = win32print or _win32print()
     try:
@@ -330,10 +337,12 @@ def esperar_trabajo(printer_name, job_id, win32print=None, winreg=None,
                 break
             dormir(INTERVALO_SONDEO)
 
+        tipo, detalle = _diagnosticar(printer_name, job, win32print, winreg)
+        if tipo in SIN_MOTIVO_CLARO:
+            raise ImpresionSinConfirmar(f"{tipo}: {detalle}")
         # Trabado: cancelarlo ANTES de reportar, para que no salga sumado al
         # reintento cuando la impresora vuelva.
         _cancelar(win32print, h, job_id)
-        tipo, detalle = _diagnosticar(printer_name, job, win32print, winreg)
         raise PrinterProblem(tipo, detalle)
     finally:
         try:
