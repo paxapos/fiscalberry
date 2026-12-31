@@ -529,15 +529,22 @@ class FiscalberryApp(App):
         """
         Lee cómo está el equipo para que el servicio siga vivo y si hay una
         impresora Bluetooth sin permiso; al arrancar, además, qué permisos
-        falta pedir. Le habla a Android: corre en otro hilo.
+        falta pedir. Y pide el permiso de las impresoras enchufadas por USB.
+        Le habla a Android: corre en otro hilo.
         """
         def revisar():
             from fiscalberry.android import salud
+            from fiscalberry.common import usb_android_printer
             from fiscalberry.ui import permisos_android
 
             faltan = permisos_android.sin_pedir() if pedir_permisos else []
             # Con el diálogo por abrirse todavía nadie dijo que no.
             sin_bluetooth = "" if faltan else permisos_android.impresora_bluetooth_sin_permiso()
+            # El cartel del USB es otro, del sistema: con el de los permisos de
+            # la app por abrirse quedarían uno encima del otro. Cuando contestan
+            # ese se vuelve a pasar por acá.
+            if not faltan:
+                usb_android_printer.pedir_permisos_pendientes()
             return salud.leer_salud(), time.time(), sin_bluetooth, faltan
 
         def revisado(leido):
