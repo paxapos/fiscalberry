@@ -926,11 +926,19 @@ def _avisar_fallo(confirmador):
 
     Las demás fallas ya las anota _spooler_print_fn al salir con la excepción;
     de un envío colgado no sale nada, y sin esto la impresora se vería sana.
+
+    El ticket que agotó sus intentos y se borró se le cuenta a su impresora,
+    para que la pantalla diga cuántos hay que reimprimir. Un error permanente
+    (ticket inválido, resultado dudoso) no es un intento fallido de la
+    impresora y no se cuenta.
     """
     def avisar(job_id, ticket, exc, intentos, final):
-        if isinstance(exc, TrabajoColgado) and isinstance(ticket, dict):
-            get_printer_health().reportar_falla(
-                ticket.get("printerName"), PrinterProblem(NO_RESPONDE, str(exc)))
+        if isinstance(ticket, dict):
+            if isinstance(exc, TrabajoColgado):
+                get_printer_health().reportar_falla(
+                    ticket.get("printerName"), PrinterProblem(NO_RESPONDE, str(exc)))
+            elif final and not isinstance(exc, PermanentJobError):
+                get_printer_health().reportar_borrado(ticket.get("printerName"))
         confirmador.reportar_fallo(job_id, ticket, exc, intentos, final)
     return avisar
 

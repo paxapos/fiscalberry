@@ -5,8 +5,9 @@ Tests del spooler durable (DurablePrintSpooler).
 Cubren el contrato central de "nunca perder impresiones":
   - dedup por job_id (INSERT OR IGNORE)
   - trabajo OK se borra
-  - trabajo que falla reintenta y termina en 'failed' (dead-letter)
-  - recuperación al reiniciar (_recover_on_start re-encola 'failed')
+  - trabajo que falla reintenta y, al agotar sus intentos, se borra
+  - recuperación al reiniciar (_recover_on_start re-encola los 'failed' que
+    dejó una versión anterior)
   - el payload (incluido RAW) se serializa/deserializa sin mutar
   - durabilidad ante power-cycle (issue #165): PRAGMA synchronous=FULL y
     visibilidad de lo persistido sin depender de un cierre ordenado
@@ -78,9 +79,11 @@ def test_successful_job_is_deleted(db_path):
         sp.stop()
 
 
-def test_failing_job_retries_then_dead_letters(db_path):
-    """Un trabajo que siempre falla reintenta y termina en 'failed'."""
+def test_failing_job_retries_then_is_deleted(db_path):
+    """Un trabajo que siempre falla reintenta y, al agotar sus intentos, se
+    borra: no queda guardado como 'failed' (ver test_spooler_tres_intentos.py)."""
     attempts = {"n": 0}
+    finales = []
 
     def print_fn(ticket):
         attempts["n"] += 1
@@ -89,29 +92,42 @@ def test_failing_job_retries_then_dead_letters(db_path):
     sp = DurablePrintSpooler(
         print_fn, db_path=db_path, max_attempts=2, base_delay=0.02,
         max_delay=0.05, idle_wait=0.05,
+        on_failure=lambda *a: a[4] and finales.append(a[0]),
     )
     try:
         sp.enqueue("job-fail", {"x": 1}, "printerA")
-        assert _wait_until(lambda: sp.failed_count() == 1, timeout=5.0)
-        assert attempts["n"] >= 2
+        assert _wait_until(lambda: finales == ["job-fail"], timeout=5.0)
+        assert attempts["n"] == 2
         assert sp.pending_count() == 0
+        assert sp.failed_count() == 0
     finally:
         sp.stop()
 
 
-def test_recover_on_start_requeues_failed_jobs(db_path):
-    """Al reiniciar, los 'failed' se re-encolan a 'pending' (recuperación)."""
-    # 1) Primer spooler: el print_fn siempre falla -> el job cae a 'failed'.
-    def failing_fn(ticket):
-        raise RuntimeError("boom")
+def _dejar_fallido(db_path, job_id, ticket, printer_name="printerA", attempts=1):
+    """Un 'failed' como los que guardaba una versión hasta la 3.7.2: desde la
+    3.7.3 el trabajo que agota sus intentos se borra y ya no queda ninguno."""
+    import json
 
-    sp1 = DurablePrintSpooler(
-        failing_fn, db_path=db_path, max_attempts=1, base_delay=0.02,
-        max_delay=0.05, idle_wait=0.05,
-    )
-    sp1.enqueue("job-recover", {"y": 2}, "printerA")
-    assert _wait_until(lambda: sp1.failed_count() == 1, timeout=5.0)
+    ahora = time.time()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO jobs (job_id, printer_name, payload, status, attempts, "
+            "created_at, updated_at) VALUES (?,?,?,'failed',?,?,?)",
+            (job_id, printer_name, json.dumps(ticket), attempts, ahora, ahora))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_recover_on_start_requeues_failed_jobs(db_path):
+    """Al reiniciar, los 'failed' que dejó una versión anterior se re-encolan
+    a 'pending' (recuperación)."""
+    # 1) La base de una versión anterior, con un trabajo 'failed'.
+    sp1 = DurablePrintSpooler(lambda ticket: None, db_path=db_path, idle_wait=0.05)
     sp1.stop()
+    _dejar_fallido(db_path, "job-recover", {"y": 2})
 
     # 2) Segundo spooler sobre la misma DB: print_fn bloquea para poder observar
     #    el estado recuperado antes de que el worker lo drene.
@@ -322,21 +338,24 @@ def test_revivir_no_reanuda_un_spooler_detenido(db_path):
 def test_discard_all_clears_pending_and_failed(db_path):
     """discard_all() vacía tanto 'pending' como 'failed' y devuelve cuántos."""
 
-    def offline_print_fn(ticket):
-        raise RuntimeError("impresora offline")
+    block = threading.Event()
 
-    sp = DurablePrintSpooler(
-        offline_print_fn, db_path=db_path, max_attempts=1, base_delay=0.02,
-        max_delay=0.05, idle_wait=0.05,
-    )
+    def blocking_fn(ticket):
+        block.wait(timeout=3.0)
+
+    sp = DurablePrintSpooler(blocking_fn, db_path=db_path, base_delay=0.02,
+                             max_delay=0.05, idle_wait=0.05)
     try:
-        sp.enqueue("job-fail", {"x": 1}, "printerA")
-        assert _wait_until(lambda: sp.failed_count() == 1, timeout=5.0)
+        # Uno 'pending' y un 'failed' de una versión anterior.
+        sp.enqueue("job-pending", {"x": 1}, "printerA")
+        _dejar_fallido(db_path, "job-fail", {"x": 2})
+        assert sp.failed_count() == 1
 
-        assert sp.discard_all() == ["job-fail"]
+        assert sorted(sp.discard_all()) == ["job-fail", "job-pending"]
         assert sp.pending_count() == 0
         assert sp.failed_count() == 0
     finally:
+        block.set()
         sp.stop()
 
 
@@ -393,16 +412,12 @@ def test_discard_all_avisa_cada_descartado_con_on_discard(db_path):
     """#225: cada trabajo descartado se avisa con (job_id, ticket, intentos)."""
     avisos = []
 
-    def offline_print_fn(ticket):
-        raise RuntimeError("impresora offline")
-
     sp = DurablePrintSpooler(
-        offline_print_fn, db_path=db_path, max_attempts=1, base_delay=0.02,
+        lambda ticket: None, db_path=db_path, base_delay=0.02,
         max_delay=0.05, idle_wait=0.05, on_discard=lambda *a: avisos.append(a),
     )
     try:
-        sp.enqueue("job-1", {"jobId": "job-1", "printerName": "printerA"}, "printerA")
-        assert _wait_until(lambda: sp.failed_count() == 1, timeout=5.0)
+        _dejar_fallido(db_path, "job-1", {"jobId": "job-1", "printerName": "printerA"})
 
         assert sp.discard_all() == ["job-1"]
     finally:
@@ -415,27 +430,23 @@ def test_retry_now_moves_failed_back_to_pending_and_wakes_worker(db_path):
     """retry_now() (issue #166, 'imprimir todos') re-encola los 'failed'
     y despierta al worker: no hace falta esperar el idle_wait para que se
     reintenten."""
-    attempts = {"n": 0}
-
-    def flaky_fn(ticket):
-        attempts["n"] += 1
-        if attempts["n"] <= 1:
-            raise RuntimeError("impresora offline")
-        # segundo intento (tras retry_now) sale bien
+    impresos = []
 
     sp = DurablePrintSpooler(
-        flaky_fn, db_path=db_path, max_attempts=1, base_delay=0.02,
+        impresos.append, db_path=db_path, base_delay=0.02,
         max_delay=0.05, idle_wait=5.0,  # idle_wait largo: sin wake, tardaría
     )
     try:
-        sp.enqueue("job-flaky", {"x": 1}, "printerA")
-        assert _wait_until(lambda: sp.failed_count() == 1, timeout=5.0)
+        # Un 'failed' de una versión anterior, que llega con el spooler ya
+        # andando: el arranque no lo vio.
+        _dejar_fallido(db_path, "job-flaky", {"x": 1})
+        assert sp.failed_count() == 1
 
         assert sp.retry_now() == (1, 0)
 
         assert _wait_until(lambda: sp.pending_count() == 0 and sp.failed_count() == 0,
                             timeout=2.0)
-        assert attempts["n"] == 2
+        assert impresos == [{"x": 1}]
     finally:
         sp.stop()
 
@@ -529,8 +540,8 @@ def test_callbacks_cuentan_intentos_y_final_hasta_el_exito(db_path):
     assert exitos == [("job-flaky", {"k": 1}, "listo", 3)]
 
 
-def test_on_failure_final_en_dead_letter(db_path):
-    """Con max_attempts chico el último fallo llega con final=True y el job queda 'failed'."""
+def test_on_failure_final_al_agotar_los_intentos(db_path):
+    """El último fallo llega con final=True y el job se borra de la cola."""
     fallos = []
 
     def print_fn(ticket):
@@ -541,8 +552,9 @@ def test_on_failure_final_en_dead_letter(db_path):
         idle_wait=0.05, on_failure=lambda *a: fallos.append(a))
     try:
         sp.enqueue("job-fail", {"x": 1}, "printerA")
-        assert _wait_until(lambda: sp.failed_count() == 1)
         assert _wait_until(lambda: len(fallos) == 3)
+        assert sp.pending_count() == 0
+        assert sp.failed_count() == 0
     finally:
         sp.stop()
 
@@ -597,7 +609,7 @@ def test_callback_que_lanza_no_rompe_el_spooler_en_exito(db_path):
 
 
 def test_callback_que_lanza_no_rompe_el_spooler_en_fallo(db_path):
-    """Un on_failure que explota no cambia el reintento ni el dead-letter."""
+    """Un on_failure que explota no cambia el reintento ni el borrado final."""
     intentos = {"n": 0}
 
     def print_fn(ticket):
@@ -611,8 +623,9 @@ def test_callback_que_lanza_no_rompe_el_spooler_en_fallo(db_path):
                              max_delay=0.05, idle_wait=0.05, on_failure=on_failure)
     try:
         sp.enqueue("job-fail", {"x": 1}, "printerA")
-        assert _wait_until(lambda: sp.failed_count() == 1)
+        assert _wait_until(lambda: intentos["n"] == 3 and sp.pending_count() == 0)
         assert sp._worker.is_alive()
+        assert sp.failed_count() == 0
     finally:
         sp.stop()
 
@@ -806,12 +819,12 @@ def test_fallo_no_adelanta_otros_fallidos(db_path):
         sp.stop()
 
 
-def test_espera_maxima_es_30s_aunque_lleve_muchos_intentos(db_path):
+def test_espera_maxima_es_de_dos_minutos_aunque_lleve_muchos_fallos(db_path):
     sp = DurablePrintSpooler(lambda t: None, db_path=db_path, idle_wait=0.05)
     try:
-        assert all(sp._backoff_delay(n) <= 30.0 for n in range(1, 1001))
-        assert sp._backoff_delay(1000) == 30.0
-        assert sp._backoff_delay(1) < 30.0  # los primeros siguen siendo cortos
+        assert all(sp._backoff_delay(n) <= 120.0 for n in range(1, 1001))
+        assert sp._backoff_delay(1000) == 120.0
+        assert sp._backoff_delay(1) < 120.0  # el segundo intento llega antes
     finally:
         sp.stop()
 

@@ -173,8 +173,10 @@ def test_error_transitorio_sigue_reintentando(tmp_path):
         llamadas.append(1)
         raise OSError("impresora caida")
 
+    # Con margen de intentos: acá se mira que el error no se tome por
+    # permanente, no cuándo se agotan (ver test_spooler_tres_intentos.py).
     sp = DurablePrintSpooler(print_fn, db_path=str(tmp_path / "s.db"), base_delay=0.001,
-                             max_delay=0.01, idle_wait=0.02,
+                             max_delay=0.01, idle_wait=0.02, max_attempts=1000,
                              on_failure=lambda *a: fallos.append(a))
     try:
         sp.enqueue("j1", {"printerName": "p"}, "p")
