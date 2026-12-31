@@ -314,6 +314,9 @@ class ConexionUsb:
 
     def connect(self):
         usb = _sistema_usb()
+        # Lo que ve este proceso, que puede no ser el que lo listó al abrir la
+        # app: queda al lado del intento de impresión. Una vez, no por ticket.
+        impresoras_conectadas(usb)
         conectados = usb.dispositivos()
         dispositivo = next(
             (d for d in conectados

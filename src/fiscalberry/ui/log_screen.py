@@ -20,6 +20,12 @@ INTERVALO_SEGUNDOS = 1
 # Tope de renglones en pantalla, por si las líneas son muy cortas.
 MAX_LINEAS = 300
 
+# Al compartir va más registro que el que entra en pantalla: lo que hace falta
+# para diagnosticar suele haber pasado un rato antes (al abrir la app, en el
+# primer intento de impresión). El tope es el de un mensaje de WhatsApp, que
+# no acepta más de 65.536 caracteres.
+BYTES_AL_COMPARTIR = 60_000
+
 
 def _equipo_android():
     """Marca, modelo y versión de Android: lo primero que pregunta soporte."""
@@ -125,11 +131,25 @@ class LogScreen(Screen):
                 equipo = _equipo_android()
             except Exception:
                 equipo = "Android"
-            texto = "Fiscalberry %s - %s\n\n%s" % (VERSION, equipo, self.logs)
+            texto = "Fiscalberry %s - %s\n\n%s" % (VERSION, equipo, self._registro_para_compartir())
             _compartir_texto_android(TITULO_AL_COMPARTIR, texto)
         except Exception as e:
             # Al log: en un segundo aparece en esta misma pantalla.
             logger.error("No se pudieron compartir los logs: %s", e)
+
+    def _registro_para_compartir(self):
+        """El final del log, más largo que el que se ve; si no se puede leer,
+        lo que hay en pantalla."""
+        try:
+            registro = readLogTail(max_bytes=BYTES_AL_COMPARTIR,
+                                   path=self.logFilePath or None)
+        except Exception as e:
+            logger.warning("No se pudo leer más registro para compartir: %s", e)
+            return self.logs
+        if len(registro) > BYTES_AL_COMPARTIR:
+            # Lo último, desde un comienzo de renglón.
+            registro = registro[-BYTES_AL_COMPARTIR:].split("\n", 1)[-1]
+        return registro or self.logs
 
     def open_log_file(self):
         """Abre el archivo de log en el editor de texto predeterminado."""

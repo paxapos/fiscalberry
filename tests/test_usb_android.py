@@ -474,3 +474,18 @@ def test_un_error_al_revisar_el_usb_queda_en_el_log_con_su_traza(monkeypatch, ca
     registro = [r for r in caplog.records if "jnius roto" in r.getMessage() or r.exc_info]
     assert registro and registro[0].levelno >= logging.WARNING
     assert registro[0].exc_info, "con la traza: es lo que dice dónde falló"
+
+
+def test_al_imprimir_el_servicio_deja_en_su_log_lo_que_ve_conectado(usb, caplog):
+    """La pantalla y el servicio son dos procesos: lo que listó la pantalla al
+    abrir puede haber quedado lejos del intento de impresión."""
+    with caplog.at_level(logging.INFO):
+        p = _impresora()
+        p._raw(b"UNO")
+        p.close()
+        p._raw(b"DOS")
+
+    lineas = [r.getMessage() for r in caplog.records]
+    assert sum("Impresora USB conectada" in linea for linea in lineas) == 1, "una vez, no por ticket"
+    assert lineas.index(next(l for l in lineas if "Impresora USB conectada" in l)) < \
+        lineas.index(next(l for l in lineas if "encontrada en" in l))

@@ -22,6 +22,8 @@ import pytest
 from test_boton_servicio_android import _acomodar, _botones, pantalla_principal  # noqa: F401
 
 LOG = "2026-12-04 22:00:01 INFO Impresora conectada\n2026-12-04 22:00:05 ERROR Sin papel"
+# Lo de antes, que en pantalla ya no entra (se ven los últimos 16 KB).
+LOG_DE_ANTES = "2026-12-04 21:00:00 INFO Impresora USB conectada: idVendor 0fe6, idProduct 811e"
 
 
 class _Intent:
@@ -91,7 +93,9 @@ def logs(pantalla_principal, monkeypatch):  # noqa: F811
     from fiscalberry.ui import log_screen
 
     monkeypatch.setattr(log_screen, "getLogFilePath", lambda: "/data/fiscalberry.log")
-    monkeypatch.setattr(log_screen, "readLogTail", lambda path=None: LOG)
+    monkeypatch.setattr(
+        log_screen, "readLogTail",
+        lambda max_bytes=16384, path=None: LOG if max_bytes == 16384 else LOG_DE_ANTES + "\n" + LOG)
     pantalla = log_screen.LogScreen(name="logs")
     pantalla.update_logs(0)
     return pantalla
@@ -167,3 +171,45 @@ def test_en_la_pc_el_boton_sigue_abriendo_el_archivo(logs, android, monkeypatch)
 
     assert ordenes == [["xdg-open", "/data/fiscalberry.log"]]
     assert android.abiertos == []
+
+
+def test_se_comparte_mas_registro_que_el_que_entra_en_pantalla(logs, android):
+    """Lo que hace falta para diagnosticar suele haber pasado un rato antes: al
+    abrir la app, o en el primer intento de impresión."""
+    logs.en_android = True
+    assert LOG_DE_ANTES not in logs.logs
+
+    _tocar(logs, "Compartir")
+
+    enviado = android.abiertos[0].selector_de.extras[_Intent.EXTRA_TEXT]
+    assert LOG_DE_ANTES in enviado and LOG in enviado
+
+
+def test_lo_compartido_entra_en_un_mensaje_y_conserva_lo_ultimo(logs, android, monkeypatch):
+    """WhatsApp no acepta mensajes de más de 65.536 caracteres."""
+    from fiscalberry.ui import log_screen
+
+    largo = "\n".join("2026-12-04 22:00:00 INFO linea %06d" % n for n in range(4000))
+    monkeypatch.setattr(log_screen, "readLogTail", lambda max_bytes=16384, path=None: largo)
+    logs.en_android = True
+
+    _tocar(logs, "Compartir")
+
+    enviado = android.abiertos[0].selector_de.extras[_Intent.EXTRA_TEXT]
+    assert len(enviado) <= 65000
+    assert enviado.endswith("linea 003999")
+    assert "linea 000000" not in enviado
+
+
+def test_si_no_se_puede_leer_mas_registro_se_comparte_lo_que_se_ve(logs, android, monkeypatch):
+    from fiscalberry.ui import log_screen
+
+    def falla(max_bytes=16384, path=None):
+        raise OSError("disco lleno")
+
+    monkeypatch.setattr(log_screen, "readLogTail", falla)
+    logs.en_android = True
+
+    _tocar(logs, "Compartir")
+
+    assert LOG in android.abiertos[0].selector_de.extras[_Intent.EXTRA_TEXT]
