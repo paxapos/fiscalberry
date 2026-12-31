@@ -258,6 +258,12 @@ PANTALLA_DESCARTADA="Skip .. Surface is not ready"
 # no arranca.
 pantalla_fija_en_horizontal() {
     local ancho alto giro auto giro_de_antes ventana
+    # Los dos comandos de `wm` cambiaron de nombre en Android 12.
+    local wm_giro="set-user-rotation" wm_fija="set-fix-to-user-rotation"
+    if [ "${API:-0}" -ge 31 ]; then
+        wm_giro="user-rotation"
+        wm_fija="fixed-to-user-rotation"
+    fi
     read -r ancho alto <<< "$(adb shell wm size 2>/dev/null | tr -d '\r' \
         | sed -n 's/^Physical size: \([0-9]*\)x\([0-9]*\).*/\1 \2/p')"
     if [ -z "${ancho:-}" ] || [ -z "${alto:-}" ]; then
@@ -272,19 +278,19 @@ pantalla_fija_en_horizontal() {
 
     # La pantalla, como estaba: el resto de la corrida va con el equipo normal.
     soltar_la_pantalla() {
-        adb shell wm set-fix-to-user-rotation default >/dev/null 2>&1 || true
+        adb shell wm "$wm_fija" default >/dev/null 2>&1 || true
         if [ "$auto" = 1 ]; then
-            adb shell wm set-user-rotation free >/dev/null 2>&1 || true
+            adb shell wm "$wm_giro" free >/dev/null 2>&1 || true
         else
-            adb shell wm set-user-rotation lock "${giro_de_antes:-0}" >/dev/null 2>&1 || true
+            adb shell wm "$wm_giro" lock "${giro_de_antes:-0}" >/dev/null 2>&1 || true
         fi
         sleep 5
     }
 
     adb shell am force-stop "$PKG" >/dev/null 2>&1
-    adb shell wm set-user-rotation lock "$giro" >/dev/null 2>&1
-    if ! adb shell wm set-fix-to-user-rotation enabled >/dev/null 2>&1; then
-        falla "no se pudo dejar fija la pantalla del emulador (wm set-fix-to-user-rotation)"
+    adb shell wm "$wm_giro" lock "$giro" >/dev/null 2>&1
+    if ! adb shell wm "$wm_fija" enabled >/dev/null 2>&1; then
+        falla "no se pudo dejar fija la pantalla del emulador (wm $wm_fija)"
         soltar_la_pantalla
         return
     fi
@@ -666,7 +672,7 @@ if [ "$PANTALLA_ABRIO" -ne 1 ]; then
     # Ya está anotada la falla de arriba: repetirla acá no agrega nada.
     echo "  aviso: la pantalla no abrió en la etapa anterior: no se prueba"
 elif [ "${API:-0}" -lt 29 ]; then
-    echo "  aviso: Android API $API no deja fijar la pantalla desde adb (wm set-fix-to-user-rotation): no se prueba"
+    echo "  aviso: Android API $API no deja fijar la pantalla desde adb: no se prueba"
 else
     pantalla_fija_en_horizontal
 fi

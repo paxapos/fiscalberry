@@ -785,6 +785,14 @@ elif argumentos[0] == "shell":
     elif comando == "wm size":
         # Un teléfono: vertical si nadie lo gira.
         print("Physical size: 1080x1920")
+    elif comando.startswith("wm "):
+        # Los comandos para fijar la pantalla cambiaron de nombre en Android 12,
+        # y `wm` rechaza los que no conoce.
+        nuevos = int(os.environ.get("API_DEL_EQUIPO", "30")) >= 31
+        conocidos = (("user-rotation", "fixed-to-user-rotation") if nuevos
+                     else ("set-user-rotation", "set-fix-to-user-rotation"))
+        if comando.split()[1] not in conocidos:
+            sys.exit(255)
     elif "sys.boot_completed" in comando:
         print("1")
     elif comando.startswith("ps -A"):
@@ -1008,20 +1016,28 @@ FIJAR_LA_PANTALLA = "shell wm set-fix-to-user-rotation enabled"
 SOLTAR_LA_PANTALLA = "shell wm set-fix-to-user-rotation default"
 
 
-def test_con_la_pantalla_fija_en_horizontal_la_app_tiene_que_ocuparla_entera(correr_el_script):
-    resultado, comandos, _config = correr_el_script(VARIANTE="github", SIN_CONEXION="1")
+# Los Android de la prueba del APK (11 y 14): entre uno y otro, `wm` les cambió
+# el nombre a los dos comandos.
+@pytest.mark.parametrize("api, girar, fijar", [
+    ("30", "set-user-rotation", "set-fix-to-user-rotation"),
+    ("34", "user-rotation", "fixed-to-user-rotation"),
+])
+def test_con_la_pantalla_fija_en_horizontal_la_app_tiene_que_ocuparla_entera(
+        correr_el_script, api, girar, fijar):
+    resultado, comandos, _config = correr_el_script(VARIANTE="github", SIN_CONEXION="1",
+                                                    API_DEL_EQUIPO=api)
 
     assert resultado.returncode == 0, resultado.stdout
     assert ("OK    con la pantalla fija en horizontal la app la ocupa entera (1920x1080)"
             in resultado.stdout)
-    fijar = comandos.index(FIJAR_LA_PANTALLA)
+    fijada = comandos.index(f"shell wm {fijar} enabled")
     # El teléfono de la prueba es vertical: horizontal es girado.
-    assert "shell wm set-user-rotation lock 1" in comandos[:fijar]
+    assert f"shell wm {girar} lock 1" in comandos[:fijada]
     # Se abre de nuevo, ya con la pantalla fija, y después queda como estaba.
     abrir = "shell am start -n com.paxapos.fiscalberry/org.kivy.android.PythonActivity"
-    soltar = comandos.index(SOLTAR_LA_PANTALLA)
-    assert abrir in comandos[fijar:soltar]
-    assert "shell wm set-user-rotation lock 0" in comandos[soltar:]
+    suelta = comandos.index(f"shell wm {fijar} default")
+    assert abrir in comandos[fijada:suelta]
+    assert f"shell wm {girar} lock 0" in comandos[suelta:]
 
 
 @pytest.mark.parametrize("entorno, motivo", [
