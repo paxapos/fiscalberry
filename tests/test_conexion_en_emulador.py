@@ -767,6 +767,11 @@ elif argumentos[0] == "install":
     print("Success")
 elif argumentos[0] == "logcat":
     print("I python: Start application main loop\nI python: El servicio no queda corriendo")
+    print("V SDL     : Window size: " + os.environ.get("VENTANA_DE_LA_APP", "1920x1080"))
+    if "SDL_DESCARTA_LA_PANTALLA" in os.environ:
+        print("V SDL     : Skip .. Surface is not ready.")
+    if "SE_CAE_UN_HILO" in os.environ:
+        print("I python: CRITICAL - " + os.environ["SE_CAE_UN_HILO"] + " mqtt-reconexion")
     if os.environ.get("VARIANTE") == "github":
         print("I python: Comercio adoptado. Iniciando servicios")
 elif argumentos[0] == "exec-out" and argumentos[-1] == "screencap":
@@ -776,7 +781,10 @@ elif argumentos[0] == "exec-out" and argumentos[-1] == "screencap":
 elif argumentos[0] == "shell":
     comando = " ".join(argumentos[1:])
     if "ro.build.version.sdk" in comando:
-        print("30")
+        print(os.environ.get("API_DEL_EQUIPO", "30"))
+    elif comando == "wm size":
+        # Un teléfono: vertical si nadie lo gira.
+        print("Physical size: 1080x1920")
     elif "sys.boot_completed" in comando:
         print("1")
     elif comando.startswith("ps -A"):
@@ -992,3 +1000,91 @@ def test_el_violeta_que_se_busca_es_el_de_la_pantalla_de_carga():
     for spec in ("buildozer.ui.android.spec", "buildozer.play.android.spec"):
         with open(os.path.join(_RAIZ, spec), encoding="utf-8") as archivo:
             assert re.search(r"^android\.presplash_color = purple$", archivo.read(), re.M), spec
+
+
+# --- probar_en_emulador.sh: un equipo con la pantalla fija en horizontal -----------
+
+FIJAR_LA_PANTALLA = "shell wm set-fix-to-user-rotation enabled"
+SOLTAR_LA_PANTALLA = "shell wm set-fix-to-user-rotation default"
+
+
+def test_con_la_pantalla_fija_en_horizontal_la_app_tiene_que_ocuparla_entera(correr_el_script):
+    resultado, comandos, _config = correr_el_script(VARIANTE="github", SIN_CONEXION="1")
+
+    assert resultado.returncode == 0, resultado.stdout
+    assert ("OK    con la pantalla fija en horizontal la app la ocupa entera (1920x1080)"
+            in resultado.stdout)
+    fijar = comandos.index(FIJAR_LA_PANTALLA)
+    # El teléfono de la prueba es vertical: horizontal es girado.
+    assert "shell wm set-user-rotation lock 1" in comandos[:fijar]
+    # Se abre de nuevo, ya con la pantalla fija, y después queda como estaba.
+    abrir = "shell am start -n com.paxapos.fiscalberry/org.kivy.android.PythonActivity"
+    soltar = comandos.index(SOLTAR_LA_PANTALLA)
+    assert abrir in comandos[fijar:soltar]
+    assert "shell wm set-user-rotation lock 0" in comandos[soltar:]
+
+
+@pytest.mark.parametrize("entorno, motivo", [
+    # Lo que se ve de v3.7.2, que pide pantalla vertical: Android le da una franja.
+    ({"VENTANA_DE_LA_APP": "500x728"}, "quedó en una franja vertical (500x728)"),
+    ({"SDL_DESCARTA_LA_PANTALLA": "1"}, "SDL descartó la pantalla de la app"),
+])
+def test_una_app_que_exige_pantalla_vertical_no_pasa_la_prueba(correr_el_script, tmp_path,
+                                                               entorno, motivo):
+    resultado, comandos, _config = correr_el_script(VARIANTE="github", SIN_CONEXION="1", **entorno)
+
+    assert resultado.returncode == 1
+    assert motivo in (tmp_path / "salida" / "fallas.txt").read_text(encoding="utf-8")
+    assert SOLTAR_LA_PANTALLA in comandos
+
+
+def test_si_la_pantalla_no_abrio_no_se_la_prueba_fija(correr_el_script, tmp_path):
+    """El control contra v3.7.0 tiene que fallar por lo suyo y una sola vez."""
+    resultado, comandos, _config = correr_el_script(
+        VARIANTE="github", SIN_CONEXION="1", COLOR_DE_LA_PANTALLA="[128, 0, 128, 255]")
+
+    assert resultado.returncode == 1
+    assert FIJAR_LA_PANTALLA not in comandos
+    assert "con la pantalla fija" not in (tmp_path / "salida" / "fallas.txt").read_text(
+        encoding="utf-8")
+
+
+def test_antes_de_android_10_la_pantalla_no_se_puede_fijar_y_se_avisa(correr_el_script):
+    resultado, comandos, _config = correr_el_script(VARIANTE="github", SIN_CONEXION="1",
+                                                    API_DEL_EQUIPO="28")
+
+    assert resultado.returncode == 0, resultado.stdout
+    assert FIJAR_LA_PANTALLA not in comandos
+    assert "aviso: Android API 28 no deja fijar la pantalla" in resultado.stdout
+
+
+# --- probar_en_emulador.sh: los hilos de la app ------------------------------------
+
+HILO_CAIDO = {
+    "HILO_CAIDO_EN_LA_PANTALLA": ("src", "fiscalberry", "desktop", "main.py"),
+    "HILO_CAIDO_EN_EL_SERVICIO": ("src", "fiscalberry", "android", "app", "service.py"),
+}
+
+
+def _frase_del_script(variable):
+    with open(os.path.join(_RAIZ, "build_tools", "probar_en_emulador.sh"),
+              encoding="utf-8") as archivo:
+        return re.search(rf'^{variable}="(.+)"$', archivo.read(), re.M).group(1)
+
+
+@pytest.mark.parametrize("variable", sorted(HILO_CAIDO))
+def test_la_frase_de_un_hilo_caido_es_la_que_anota_la_app(variable):
+    with open(os.path.join(_RAIZ, *HILO_CAIDO[variable]), encoding="utf-8") as archivo:
+        assert _frase_del_script(variable) in archivo.read()
+
+
+@pytest.mark.parametrize("variable", sorted(HILO_CAIDO))
+def test_si_un_hilo_de_la_app_se_cae_no_pasa_la_prueba(correr_el_script, tmp_path, variable):
+    """La pantalla abre y el proceso sigue vivo: solo lo dice el log."""
+    resultado, _comandos, _config = correr_el_script(
+        VARIANTE="github", SIN_CONEXION="1", SE_CAE_UN_HILO=_frase_del_script(variable))
+
+    assert resultado.returncode == 1
+    assert "OK    la pantalla abrió y sigue viva (pantalla)" in resultado.stdout
+    assert "un hilo de la app terminó por un error sin atajar" in (
+        tmp_path / "salida" / "fallas.txt").read_text(encoding="utf-8")

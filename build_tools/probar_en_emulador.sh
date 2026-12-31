@@ -459,6 +459,14 @@ desbloquear() {
     adb shell input keyevent KEYCODE_MENU >/dev/null 2>&1 || true
 }
 
+# Lo que anotan la pantalla (desktop/main.py) y el servicio
+# (android/app/service.py) cuando uno de sus hilos termina por un error que nadie
+# atajó. El proceso sigue vivo y desde afuera no se nota, pero dejó de hacerse lo
+# que hacía ese hilo: conectarse, imprimir, avisar.
+HILO_CAIDO_EN_LA_PANTALLA="Excepción no manejada en el hilo"
+HILO_CAIDO_EN_EL_SERVICIO="Excepción sin atajar en el hilo"
+hilos_caidos() { grep -e "$HILO_CAIDO_EN_LA_PANTALLA" -e "$HILO_CAIDO_EN_EL_SERVICIO" "$1" 2>/dev/null; }
+
 # El final de la corrida: los errores de cada etapa y el resultado. Es una
 # función porque también se llega acá si el emulador deja de responder.
 terminar() {
@@ -467,7 +475,7 @@ terminar() {
 
     paso "Errores en el registro"
     local etapas="pantalla pantalla-fija vinculado con-servicio sin-vincular reinicio actualizacion segundo-plano colgado abrir-al-actualizar abierta conexion"
-    local nombre archivo terminado trazas reinicios
+    local nombre archivo terminado trazas reinicios hilos=0
     for nombre in $etapas; do
         archivo="$SALIDA/logcat-$nombre.txt"
         [ -f "$archivo" ] || continue
@@ -480,6 +488,11 @@ terminar() {
         if grep -E "ANR in $PKG|Input dispatching timed out.*$PKG" "$archivo" > "$SALIDA/.anr" 2>/dev/null; then
             head -n 5 "$SALIDA/.anr" | cut -c1-300 | sed 's/^/    /'
             falla "la app dejó de responder (ANR) en la etapa '$nombre'"
+        fi
+        if hilos_caidos "$archivo" > "$SALIDA/.hilos"; then
+            head -n 5 "$SALIDA/.hilos" | cut -c1-300 | sed 's/^/    /'
+            falla "un hilo de la app terminó por un error sin atajar en la etapa '$nombre'"
+            hilos=$((hilos + 1))
         fi
         # Que Python termine es un error, salvo donde termina a propósito: sin
         # vincular; y donde la prueba mata o detiene el servicio.
@@ -510,7 +523,13 @@ terminar() {
             grep -A12 "Traceback (most recent call last)" "$archivo" | head -40 | sed 's/^/    /'
         fi
     done
-    [ "$FALLAS" -eq 0 ] && bien "sin excepciones fatales"
+    # Lo que logcat haya perdido (al reiniciar el equipo se pierde el arranque
+    # del servicio) queda en el log de la app.
+    if [ "$hilos" -eq 0 ] && hilos_caidos "$SALIDA/fiscalberry.log" > "$SALIDA/.hilos"; then
+        head -n 5 "$SALIDA/.hilos" | cut -c1-300 | sed 's/^/    /'
+        falla "un hilo de la app terminó por un error sin atajar (está en el log de la app)"
+    fi
+    [ "$FALLAS" -eq 0 ] && bien "sin excepciones fatales ni hilos caídos"
 
     echo
     if [ "$FALLAS" -eq 0 ]; then

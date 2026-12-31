@@ -9,7 +9,7 @@ falla, no sale el release de ninguna plataforma.
 | Plataforma | Qué | Dónde |
 | --- | --- | --- |
 | Todas | La suite de tests | `tests.yml` |
-| Android | En emuladores con Android 11 (32 bits) y 14 (64 bits): instala; la pantalla abre y no queda en el ícono; con la pantalla fija en horizontal, como la de un equipo de mostrador, abre y la ocupa entera; vinculado a un comercio arranca el servicio; la pantalla vuelve a abrir con el servicio ya corriendo; se conecta a Socket.IO y MQTT, imprime y vuelve cuando se cae un servidor | `probar-apk-android.yml` → `build_tools/probar_en_emulador.sh` con `VARIANTE=github` |
+| Android | En emuladores con Android 11 (32 bits) y 14 (64 bits): instala; la pantalla abre y no queda en el ícono; con la pantalla fija en horizontal, como la de un equipo de mostrador, abre y la ocupa entera; vinculado a un comercio arranca el servicio; la pantalla vuelve a abrir con el servicio ya corriendo; se conecta a Socket.IO y MQTT, imprime y vuelve cuando se cae un servidor; y en toda la corrida ningún hilo de la pantalla ni del servicio termina por un error sin atajar | `probar-apk-android.yml` → `build_tools/probar_en_emulador.sh` con `VARIANTE=github` |
 | Windows | Instala, pasa el selftest, se actualiza con la app abierta y se desinstala | `installer/test_installer.ps1` |
 | Linux | Los dos binarios pasan el selftest, la interfaz gráfica abre su ventana y la consola arranca | `build_tools/probar_binarios_linux.sh` |
 
