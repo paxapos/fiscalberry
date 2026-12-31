@@ -284,6 +284,11 @@ class FiscalberryApp(App):
         self._iniciar_sondeo()
 
         if self._is_android:
+            # Acá, con la ventana ya creada: SDL pide su orientación al crearla
+            # y pisaría esta.
+            from fiscalberry.ui import giro_de_pantalla
+
+            giro_de_pantalla.girar_como_el_equipo()
             self._revisar_android(pedir_permisos=True)
         else:
             # Configuración de icono para Desktop (Windows)

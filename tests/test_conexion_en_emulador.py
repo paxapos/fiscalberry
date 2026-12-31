@@ -768,6 +768,8 @@ elif argumentos[0] == "install":
 elif argumentos[0] == "logcat":
     print("I python: Start application main loop\nI python: El servicio no queda corriendo")
     print("V SDL     : Window size: " + os.environ.get("VENTANA_DE_LA_APP", "1920x1080"))
+    if "SIGUE_AL_SENSOR" not in os.environ:
+        print("I python: INFO:GUI.Giro:La pantalla gira como el resto del equipo (pedía la orientación 10).")
     if "SDL_DESCARTA_LA_PANTALLA" in os.environ:
         print("V SDL     : Skip .. Surface is not ready.")
     if "SE_CAE_UN_HILO" in os.environ:
@@ -1044,6 +1046,8 @@ def test_con_la_pantalla_fija_en_horizontal_la_app_tiene_que_ocuparla_entera(
     # Lo que se ve de v3.7.2, que pide pantalla vertical: Android le da una franja.
     ({"VENTANA_DE_LA_APP": "500x728"}, "quedó en una franja vertical (500x728)"),
     ({"SDL_DESCARTA_LA_PANTALLA": "1"}, "SDL descartó la pantalla de la app"),
+    # El SDL del APK de GitHub, si la app no le pide otra cosa a Android.
+    ({"SIGUE_AL_SENSOR": "1"}, "la app no pidió girar como el resto del equipo"),
 ])
 def test_una_app_que_exige_pantalla_vertical_no_pasa_la_prueba(correr_el_script, tmp_path,
                                                                entorno, motivo):
@@ -1104,3 +1108,9 @@ def test_si_un_hilo_de_la_app_se_cae_no_pasa_la_prueba(correr_el_script, tmp_pat
     assert "OK    la pantalla abrió y sigue viva (pantalla)" in resultado.stdout
     assert "un hilo de la app terminó por un error sin atajar" in (
         tmp_path / "salida" / "fallas.txt").read_text(encoding="utf-8")
+
+
+def test_la_frase_del_giro_es_la_que_anota_la_pantalla():
+    from fiscalberry.ui import giro_de_pantalla
+
+    assert _frase_del_script("GIRA_COMO_EL_EQUIPO") == giro_de_pantalla.GIRA_COMO_EL_EQUIPO

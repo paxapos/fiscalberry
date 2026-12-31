@@ -242,6 +242,11 @@ ventana_de_la_app() {
         | sed -n 's/.* SDL *: Window size: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | tail -n 1
 }
 
+# Lo que anota la pantalla al abrir (ui/giro_de_pantalla.py) cuando le pidió a
+# Android girar como el resto del equipo. Sin eso, el SDL del APK de GitHub sigue
+# al sensor aunque el equipo tenga el giro bloqueado.
+GIRA_COMO_EL_EQUIPO="La pantalla gira como el resto del equipo"
+
 # Lo que anota SDL cuando la pantalla que le llega no es la que la app pidió
 # (pidió vertical y es horizontal, o al revés). Mientras siga así no deja correr
 # a Python: si pasa al abrir, la app queda en el ícono de carga para siempre.
@@ -306,6 +311,11 @@ pantalla_fija_en_horizontal() {
             bien "con la pantalla fija en horizontal la app la ocupa entera (${ancho}x${alto})"
         else
             falla "con la pantalla fija en horizontal la app quedó en una franja vertical (${ancho}x${alto}): pide pantalla vertical"
+        fi
+        if en_logcat "$GIRA_COMO_EL_EQUIPO"; then
+            bien "la app pidió girar como el resto del equipo"
+        else
+            falla "la app no pidió girar como el resto del equipo: seguiría al sensor aunque el giro esté bloqueado"
         fi
     fi
     guardar_logcat pantalla-fija
