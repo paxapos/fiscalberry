@@ -414,6 +414,14 @@ def build_driver(driver_config):
         driverOps['idProduct'] = int(driverOps['idProduct'], 16)
         driverOps['idVendor'] = int(driverOps['idVendor'], 16)
 
+        # En Android el USB se le pide al sistema: el `Usb` de python-escpos
+        # usa libusb, que el APK no trae y que ahí no puede abrir nada.
+        from fiscalberry.common.usb_android_printer import UsbAndroidPrinter
+        if UsbAndroidPrinter.is_usable():
+            if 'timeout' in driverOps:
+                driverOps['timeout'] = float(driverOps['timeout'])
+            driver_class = UsbAndroidPrinter
+
 
     elif driverName == "Network".lower():
         # printer.Network(host='', port=9100, timeout=60, *args, **kwargs)[source]

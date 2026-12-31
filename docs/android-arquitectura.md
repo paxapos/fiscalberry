@@ -157,6 +157,29 @@ Lo que **no** se pide a propósito: `SYSTEM_ALERT_WINDOW`, `SCHEDULE_EXACT_ALARM
 Para Play Console hay que declarar el servicio en primer plano
 (`connectedDevice`: mantiene la conexión con impresoras de red y Bluetooth). El paso a paso está en `android-google-play.md`.
 
+### Impresoras USB
+
+Una impresora enchufada por USB al equipo se usa con la API de Android
+(`common/usb_android_printer.py`), no con libusb: el APK no lo trae y Android no
+deja abrir un dispositivo USB sin pasar por el sistema.
+
+- **En el servidor** se carga con el driver «USB» y sus `idVendor` e
+  `idProduct`, igual que en Linux (`out_ep` es opcional). Los números quedan en
+  el log al abrir la app: `Impresora USB conectada: idVendor 0fe6, idProduct
+  811e (permiso de Android: falta)`. Los dispositivos que no se anuncian como
+  impresora figuran como `Otro dispositivo USB conectado`, con sus números, y
+  se pueden cargar igual: el ticket va por la primera salida de datos que tenga.
+- **El permiso** no es de los del manifiesto: lo da el usuario en un cartel de
+  Android, por dispositivo. La app lo pide al abrir, y también el intento de
+  impresión que se encuentra sin él (el ticket falla con «no tiene permiso para
+  usar la impresora USB» y sale en el intento siguiente si lo aceptaron).
+- **Android olvida el permiso** cuando se desenchufa la impresora o se reinicia
+  el equipo: hay que volver a aceptar el cartel. Que quede dado para siempre
+  necesita declarar el dispositivo en el manifiesto; no está hecho.
+- **No se pudo probar sin el aparato:** los emuladores no tienen impresoras USB.
+  Los tests (`tests/test_usb_android.py`) usan un USB de mentira con los mismos
+  métodos que el de Android.
+
 ## Versión mínima de Android
 
 **Android 7.0 (API 24).** Es el piso real, no una elección conservadora:

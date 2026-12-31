@@ -1159,3 +1159,53 @@ def test_en_android_la_pantalla_no_carga_el_servicio_y_dibuja_a_30_cuadros(tmp_p
 
     assert salida.returncode == 0, salida.stderr[-2000:]
     assert salida.stdout.strip().splitlines()[-1] == "30.0 30 []"
+
+
+# --- el permiso de la impresora USB (Android) -----------------------------------------
+
+@pytest.fixture
+def permisos_usb(monkeypatch):
+    """Los pedidos de permiso USB que hace la pantalla: el hilo de cada uno."""
+    from fiscalberry.common import usb_android_printer
+
+    pedidos = []
+    monkeypatch.setattr(usb_android_printer, "pedir_permisos_pendientes",
+                        lambda: pedidos.append(threading.current_thread()) or 0)
+    return pedidos
+
+
+def test_al_abrir_se_pide_el_permiso_de_la_impresora_usb_fuera_del_hilo_de_la_pantalla(
+        armar, android, permisos_usb):
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+
+    assert len(permisos_usb) == 1
+    assert permisos_usb[0] is not threading.current_thread(), "son varias consultas a Android"
+
+
+def test_el_permiso_usb_espera_a_que_contesten_los_permisos_de_la_app(
+        armar, android, permisos_usb):
+    """Dos carteles de Android a la vez quedan uno encima del otro."""
+    android.permisos_sin_pedir = ["android.permission.POST_NOTIFICATIONS"]
+    app, _, _ = armar(android=True)
+
+    app.on_start()
+    _esperar_a_android(app)
+    assert permisos_usb == []
+
+    al_contestar, _ = android.dialogos_de_permisos[0]
+    al_contestar()
+    _esperar_el_hilo("permisos-anotados")
+    _esperar_a_android(app)
+    assert len(permisos_usb) == 1
+
+
+def test_en_escritorio_no_se_pide_ningun_permiso_usb(armar, permisos_usb):
+    app, _, _ = armar(android=False)
+
+    app.on_start()
+    _pasar_el_tiempo()
+
+    assert permisos_usb == []

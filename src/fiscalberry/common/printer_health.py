@@ -46,6 +46,7 @@ NO_IMPRIME = "NO_IMPRIME"
 SIN_CONFIRMAR = "SIN_CONFIRMAR"
 BLUETOOTH_APAGADO = "BLUETOOTH_APAGADO"
 SIN_PERMISO_BLUETOOTH = "SIN_PERMISO_BLUETOOTH"
+SIN_PERMISO_USB = "SIN_PERMISO_USB"
 DESCONOCIDO = "DESCONOCIDO"
 
 MENSAJES = {
@@ -82,6 +83,9 @@ MENSAJES = {
     SIN_PERMISO_BLUETOOTH: (ORIGEN_COMPUTADORA,
                             "Fiscalberry no tiene permiso para usar el Bluetooth. "
                             "Abrí la app y aceptá el permiso de dispositivos cercanos."),
+    SIN_PERMISO_USB: (ORIGEN_COMPUTADORA,
+                      "Fiscalberry no tiene permiso para usar la impresora USB. "
+                      "Abrí la app y tocá «Aceptar» en el cartel de Android."),
     DESCONOCIDO: (ORIGEN_IMPRESORA,
                   "No se pudo imprimir. Apagá y prendé la impresora. "
                   "Si sigue igual, llamá a soporte."),
