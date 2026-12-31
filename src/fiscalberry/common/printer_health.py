@@ -92,10 +92,20 @@ TITULOS = {
     ORIGEN_COMPUTADORA: "Problema en la computadora con la impresora",
 }
 
-# Se muestra debajo del problema: el spooler durable reintenta, así que es
-# verdad, y evita que el cajero reimprima a mano y salga todo dos veces. Con
-# SIN_CONFIRMAR no va: ese ticket no se reintenta.
-AVISO_REINTENTO = "Los tickets no se pierden: salen solos cuando se arregle."
+# Se muestra debajo del problema: dice qué pasa con los tickets mientras la
+# impresora no anda, para que el cajero no reimprima antes de tiempo (saldrían
+# dos) y sepa que después tiene que reimprimir. Con SIN_CONFIRMAR no va: ese
+# ticket no se reintenta. Los números son los de print_spooler.MAX_INTENTOS y
+# sus esperas.
+AVISO_REINTENTO = ("Cada ticket se intenta 3 veces en unos 3 minutos. "
+                   "El que no sale se borra y hay que reimprimirlo desde Paxapos.")
+
+
+def _aviso_de_borrados(borrados):
+    """Los tickets que ya agotaron sus intentos en esta impresora."""
+    if borrados == 1:
+        return "No salió 1 ticket y se borró: reimprimilo desde Paxapos."
+    return f"No salieron {borrados} tickets y se borraron: reimprimilos desde Paxapos."
 
 
 class PrinterProblem(Exception):
@@ -199,12 +209,24 @@ class PrinterHealth:
                 "titulo": TITULOS[origen],
                 "mensaje": mensaje,
                 "desde": previo["desde"] if previo and not nuevo else time.time(),
+                # Tickets que se borraron sin imprimir desde que no anda.
+                "borrados": previo.get("borrados", 0) if previo else 0,
             }
         if nuevo:
             logger.error("Impresora '%s': %s (%s) | detalle técnico: %s",
                          printer_name, mensaje, tipo, exc)
             self._avisar(printer_name, tipo, origen, mensaje, exc)
         return tipo
+
+    def reportar_borrado(self, printer_name):
+        """Un ticket de esta impresora agotó sus intentos y se borró sin
+        imprimir. Se cuenta hasta que la impresora vuelva a imprimir."""
+        if not printer_name:
+            return
+        with self._lock:
+            problema = self._problemas.get(printer_name)
+            if problema is not None:
+                problema["borrados"] = problema.get("borrados", 0) + 1
 
     def _avisar(self, printer_name, tipo, origen, mensaje, exc):
         try:
@@ -258,7 +280,11 @@ def resumen_para_pantalla(problemas, pendientes=0, fallidos=0):
         otras = len(problemas) - 1
         mensaje += (" También hay otra impresora con problemas." if otras == 1
                     else f" También hay otras {otras} impresoras con problemas.")
-    aviso = "" if p.get("tipo") == SIN_CONFIRMAR else AVISO_REINTENTO
+    borrados = p.get("borrados") or 0
+    if borrados:
+        aviso = _aviso_de_borrados(borrados)
+    else:
+        aviso = "" if p.get("tipo") == SIN_CONFIRMAR else AVISO_REINTENTO
     if pendientes:
         aviso += (" Hay 1 ticket esperando." if pendientes == 1
                   else f" Hay {pendientes} tickets esperando.")

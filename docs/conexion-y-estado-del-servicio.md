@@ -237,7 +237,7 @@ siguiente") y se borra cuando termina el servicio.
 | `sio` | `conectado`, `desde`, `transporte`, `reconexiones`, `ultimo_error`, `proximo_intento_en`. |
 | `mqtt` | El `estado()` de MQTT: `estado`, `desde`, `ultimo_error`, `proximo_intento_en`, `reconexiones`, `ultimo_mensaje`. `null` si no se pudo leer. |
 | `red` | `true`, `false` o `null` si el sistema no informa (siempre `null` en escritorio y en Android 5.1). |
-| `printer_problems`, `pending_jobs`, `failed_jobs` | Estado de impresión: impresoras con problemas, tickets en la cola y, de esos, los que no salieron y ya no se reintentan solos. |
+| `printer_problems`, `pending_jobs`, `failed_jobs` | Estado de impresión: impresoras con problemas (cada una con `borrados`, los tickets que agotaron sus tres intentos y se borraron desde que no anda), tickets en la cola y, de esos, los `failed` que haya dejado una versión hasta la 3.7.2 (desde la 3.7.3 no queda ninguno: se borran). |
 | otras | Lo que se registre con `agregar_al_estado(clave, proveedor)`. |
 
 `fase`:

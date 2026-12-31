@@ -8,20 +8,29 @@
 > - **`DurablePrintSpooler`** (`common/print_spooler.py`): cola SQLite persistente
 >   (WAL), dedup por `job_id` (`INSERT OR IGNORE`), reintentos con backoff y
 >   recuperación al reiniciar (`_recover_on_start`). El ACK MQTT se hace al
->   **persistir**, no al imprimir → no se pierden tickets por impresora caída.
+>   **persistir**, no al imprimir → un ticket recibido no se pierde aunque el
+>   proceso muera antes de imprimirlo.
+> - **Tres intentos y se borra** (desde 3.7.3, `MAX_INTENTOS`). Un ticket se
+>   prueba al llegar, al minuto y a los 3 minutos. Si falla las tres veces se
+>   **borra** de la cola y el servidor recibe un fallo final (`final: true`): lo
+>   reimprime quien lo mandó, y la pantalla dice cuántos tickets se borraron en
+>   esa impresora. Un ticket borrado no vuelve: ni al reiniciar, ni si el broker
+>   lo reentrega (se recuerda su `jobId`; una reimpresión trae uno nuevo). Hasta
+>   3.7.2 el ticket se guardaba unas 8 horas y salía solo cuando la impresora
+>   volvía: si en el local ya lo habían reimprimido, salían los dos.
 > - **Impresora caída: la espera es de la impresora, no del ticket**
 >   (`common/print_spooler.py`). Con una impresora que no imprime se prueba con
->   un solo ticket por espera (10 s, 20 s y después cada 30 s), haya los
+>   un solo ticket por espera (1 minuto y después cada 2 minutos), haya los
 >   que haya en su cola, y el log lo dice una vez y después cada 5 minutos. Tras
 >   el primer fallo se prueba enseguida con otro ticket, por si el problema era
 >   de ese ticket y no de la impresora; las pruebas van rotando entre los
 >   tickets que esperan. Cuando la impresora vuelve, sale todo sin más espera.
 >   Las esperas usan el reloj monotónico: un cambio de hora del equipo no las
 >   altera. Reemplaza al circuit breaker por impresora, que ya no existe.
->   Un ticket se da por perdido (`failed`) tras `max_attempts × max_delay` de
->   impresora caída (1000 × 30 s ≈ 8,3 h), tarde lo que tarde cada intento en
->   rendirse: ese tiempo cuenta como espera. Los `failed` vuelven a la cola al
->   reiniciar o con "imprimir pendientes".
+>   Los tres intentos son de la impresora: cada fallo de una impresora caída
+>   les cuenta a todos los tickets que la esperan, y se borran con ella sin
+>   habérselos mandado tres veces a cada uno. Lo que tarda cada intento en
+>   rendirse cuenta como espera, así que el plazo no depende del driver.
 > - **Tickets que fallan por lo suyo: se apartan** (`common/print_spooler.py`,
 >   `_registrar_fallo`). Un ticket que ya había fallado y vuelve a fallar justo
 >   después de que la impresora imprimió otro tiene un problema propio (un

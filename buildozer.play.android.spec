@@ -49,9 +49,12 @@ requirements = hostpython3,python3,kivy,python-escpos,python-barcode,appdirs,arg
 presplash.filename = %(source.dir)s/fiscalberry/ui/assets/fiscalberry.png
 icon.filename = %(source.dir)s/fiscalberry/ui/assets/fiscalberry.png
 
-# Con target 36, Android 16 ignora este bloqueo en pantallas grandes (tablets,
-# plegables): ahí la app puede quedar apaisada igual.
-orientation = portrait
+# Las cuatro: el manifiesto no pide ninguna y la app usa la pantalla como esté.
+# Con una sola (`portrait`), en un equipo de mostrador con la pantalla fija en
+# horizontal la app queda en una franja vertical o, si el fabricante modificó
+# Android, clavada en el ícono de carga sin arrancar Python: SDL descarta la
+# pantalla que no coincide con la pedida. Ver tests/test_orientacion_del_apk.py.
+orientation = portrait, landscape, portrait-reverse, landscape-reverse
 
 fullscreen = 0
 android.presplash_color = purple

@@ -501,8 +501,12 @@ def test_el_spooler_reintenta_el_trabajo_trabado_y_sale_una_vez(win, health, tmp
         if len(fallos) == 2:
             win.puertos["COM3"] = {"vivo": True, "descripcion": ""}  # la impresora volvió
 
+    # Con margen de intentos: con esperas de milésimas, lo que tarda cada envío
+    # trabado cuenta por varios y el tope de tres se agotaría antes de que la
+    # impresora vuelva. Acá se mira que el trabado se reintente y salga una vez.
     sp = DurablePrintSpooler(CH._spooler_print_fn, db_path=str(tmp_path / "s.db"),
                              base_delay=0.001, max_delay=0.01, idle_wait=0.02,
+                             max_attempts=1000,
                              on_success=lambda *a: exitos.append(a), on_failure=fallo)
     try:
         sp.enqueue("j1", {"printerName": "Ticketera", "jobId": "j1", **_raw(b"HOLA")},

@@ -704,7 +704,7 @@ def test_spooler_confirma_impreso_y_impreso_con_errores(tmp_path):
     assert fallidos == 0     # no se reimprimió: relanzar duplicaría un ticket parcial
 
 
-def test_spooler_confirma_fallos_con_throttle_y_el_dead_letter(tmp_path):
+def test_spooler_confirma_fallos_con_throttle_y_el_final(tmp_path):
     post = PostFalso(200)
     c = ConfirmadorImpresion(configberry=ConfigFalso(), post=post, dormir=lambda s: None)
 
@@ -716,8 +716,10 @@ def test_spooler_confirma_fallos_con_throttle_y_el_dead_letter(tmp_path):
                              on_success=c.reportar_exito, on_failure=c.reportar_fallo)
     try:
         sp.enqueue("j", {"printerName": "p", "jobId": "j"}, "p")
-        assert _wait_until(lambda: sp.failed_count() == 1)
         assert _wait_until(lambda: len(post.llamadas) >= 2)
+        # Agotó sus intentos: se borró, no quedó guardado.
+        assert sp.pending_count() == 0
+        assert sp.failed_count() == 0
     finally:
         sp.stop()
         c.detener()

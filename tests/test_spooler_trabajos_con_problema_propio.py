@@ -22,6 +22,13 @@ import pytest
 from fiscalberry.common.print_spooler import DurablePrintSpooler
 
 
+# Estos tests miran cómo se reparten los intentos mientras un trabajo sigue en
+# la cola, no cuándo se lo borra. Van con el tope que había hasta la 3.7.2 (mil
+# intentos) para que nada se borre en el medio; el de ahora, tres, tiene sus
+# tests en test_spooler_tres_intentos.py.
+SIN_TOPE = 1000
+
+
 def _wait_until(predicate, timeout=5.0, interval=0.01):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -66,7 +73,7 @@ def _apartar_a_los_malos(sp, cocina, malos):
 
 def test_dos_tickets_malos_no_frenan_a_los_buenos_que_llegan_despues(db_path):
     cocina = Cocina(["m0", "m1"])
-    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.2, max_delay=0.4)
+    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.2, max_delay=0.4, max_attempts=SIN_TOPE)
     try:
         _apartar_a_los_malos(sp, cocina, ["m0", "m1"])
         buenos = ["c%d" % i for i in range(10)]
@@ -85,7 +92,7 @@ def test_dos_tickets_malos_no_frenan_a_los_buenos_que_llegan_despues(db_path):
 def test_un_ticket_bueno_que_llega_suelto_no_espera_a_los_malos(db_path):
     """Con solo los malos en la cola, la impresora no puede quedar "caída"."""
     cocina = Cocina(["m0", "m1", "m2"])
-    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.2, max_delay=0.4)
+    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.2, max_delay=0.4, max_attempts=SIN_TOPE)
     try:
         _apartar_a_los_malos(sp, cocina, ["m0", "m1", "m2"])
         for n in ("s1", "s2", "s3"):
@@ -100,7 +107,7 @@ def test_un_ticket_bueno_que_llega_suelto_no_espera_a_los_malos(db_path):
 
 def test_los_apartados_se_prueban_de_a_uno_por_espera(db_path):
     cocina = Cocina(["m0", "m1", "m2", "m3"])
-    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.2, max_delay=0.2)
+    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.2, max_delay=0.2, max_attempts=SIN_TOPE)
     try:
         _apartar_a_los_malos(sp, cocina, ["m0", "m1", "m2", "m3"])
         antes = len(cocina.intentos)
@@ -116,7 +123,7 @@ def test_los_apartados_se_prueban_de_a_uno_por_espera(db_path):
 def test_con_la_impresora_caida_los_apartados_no_suman_pruebas(db_path):
     """Una prueba por espera para la impresora, no una más por los apartados."""
     cocina = Cocina(["m0", "m1"])
-    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.2, max_delay=0.2)
+    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.2, max_delay=0.2, max_attempts=SIN_TOPE)
     try:
         _apartar_a_los_malos(sp, cocina, ["m0", "m1"])
         cocina.caida = True
@@ -135,7 +142,7 @@ def test_con_la_impresora_caida_los_apartados_no_suman_pruebas(db_path):
 
 def test_un_apartado_que_deja_de_fallar_se_imprime(db_path):
     cocina = Cocina(["m0", "m1"])
-    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.05, max_delay=0.05)
+    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.05, max_delay=0.05, max_attempts=SIN_TOPE)
     try:
         _apartar_a_los_malos(sp, cocina, ["m0", "m1"])
 
@@ -156,8 +163,8 @@ def test_los_apartados_tambien_se_dan_por_perdidos(db_path):
     try:
         _apartar_a_los_malos(sp, cocina, ["m0", "m1"])
 
-        assert _wait_until(lambda: sp.failed_count() == 2, timeout=5.0)
-        assert sorted(finales) == ["m0", "m1"]
+        assert _wait_until(lambda: sorted(finales) == ["m0", "m1"], timeout=5.0)
+        assert sp.pending_count() == 0
 
         # Dados por perdidos, ya no molestan: lo nuevo sale enseguida.
         _encolar(sp, ["z"])
@@ -168,7 +175,7 @@ def test_los_apartados_tambien_se_dan_por_perdidos(db_path):
 
 def test_descartar_la_cola_tambien_olvida_a_los_apartados(db_path):
     cocina = Cocina(["m0", "m1"])
-    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.05, max_delay=0.05)
+    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.05, max_delay=0.05, max_attempts=SIN_TOPE)
     try:
         _apartar_a_los_malos(sp, cocina, ["m0", "m1"])
         assert sorted(sp.discard_all()) == ["m0", "m1"]
@@ -195,7 +202,7 @@ def test_una_falla_pasajera_no_aparta_al_trabajo(db_path):
             raise OSError("timed out")
         impresos.append(n)
 
-    sp = DurablePrintSpooler(print_fn, db_path=db_path, base_delay=1000.0, max_delay=1000.0)
+    sp = DurablePrintSpooler(print_fn, db_path=db_path, base_delay=1000.0, max_delay=1000.0, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["a", "b", "c", "d"])
 
@@ -210,7 +217,7 @@ def test_una_impresora_que_se_vuelve_a_caer_no_recibe_una_rafaga(db_path):
     impresora imprime uno y se cae otra vez, no se los prueba a todos seguidos."""
     cocina = Cocina([])
     cocina.caida = True
-    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=1000.0, max_delay=1000.0)
+    sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=1000.0, max_delay=1000.0, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["j%02d" % i for i in range(20)])
         assert _wait_until(lambda: len(cocina.intentos) == 2)
@@ -262,7 +269,7 @@ def test_el_plazo_para_darlo_por_perdido_no_depende_de_cuanto_tarda_cada_intento
         t0 = time.monotonic()
         _encolar(sp, ["a", "b", "c"])
 
-        assert _wait_until(lambda: sp.failed_count() == 3, timeout=5.0)
+        assert _wait_until(lambda: sp.pending_count() == 0, timeout=5.0)
         # Cada vuelta dura 0,2 s (0,1 de intento y 0,1 de espera) y vale por
         # dos: 6 intentos reales y ~1,2 s, no 12 intentos y ~2,4 s.
         assert len(intentos) <= 8, intentos
@@ -286,7 +293,7 @@ def test_un_intento_que_tarda_poco_no_adelanta_el_plazo(db_path):
     try:
         _encolar(sp, ["a"])
 
-        assert _wait_until(lambda: sp.failed_count() == 1, timeout=5.0)
+        assert _wait_until(lambda: sp.pending_count() == 0, timeout=5.0)
         assert len(intentos) == 6
     finally:
         sp.stop()

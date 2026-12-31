@@ -108,8 +108,10 @@ def test_imprimir_todos_y_descartar_con_la_cola_de_verdad(carpeta, monkeypatch):
             raise RuntimeError("sin papel")
         impresos.append(ticket["n"])
 
-    cola = DurablePrintSpooler(imprimir, db_path=str(carpeta / "s.db"), max_attempts=1,
-                               base_delay=0.01, idle_wait=0.05)
+    # Con la espera larga: tras el primer fallo el ticket queda esperando su
+    # segundo intento, que es cuando en pantalla están los botones.
+    cola = DurablePrintSpooler(imprimir, db_path=str(carpeta / "s.db"),
+                               base_delay=1000, max_delay=1000, idle_wait=0.05)
     monkeypatch.setattr(ch, "_print_spooler", cola)
 
     def pedir(comando):
@@ -124,15 +126,22 @@ def test_imprimir_todos_y_descartar_con_la_cola_de_verdad(carpeta, monkeypatch):
         assert condicion()
 
     try:
+        def esperando_el_segundo_intento(job_id):
+            with cola._lock:
+                fila = cola._conn.execute(
+                    "SELECT attempts FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            return bool(fila) and fila[0] == 1 and cola.printing_count() == 0
+
         cola.enqueue("a", {"n": 1}, printer_name="cocina")
-        esperar(lambda: ch.print_status_snapshot()["failed_jobs"] == 1)
+        esperar(lambda: esperando_el_segundo_intento("a"))
+        assert ch.print_status_snapshot()["pending_jobs"] == 1
         anda.set()
-        assert pedir({"imprimirPendientes": True})["rta"]["requeued_failed"] == 1
+        assert pedir({"imprimirPendientes": True})["rta"]["retried_now"] == 1
         esperar(lambda: impresos == [1])
 
         anda.clear()
         cola.enqueue("b", {"n": 2}, printer_name="cocina")
-        esperar(lambda: cola.failed_count() == 1)
+        esperar(lambda: esperando_el_segundo_intento("b"))
         respuesta = pedir({"descartarPendientes": True, "hasta": int(time.time()) + 1})
         assert respuesta["rta"]["job_ids"] == ["b"]
         assert ch.print_status_snapshot()["pending_jobs"] == 0

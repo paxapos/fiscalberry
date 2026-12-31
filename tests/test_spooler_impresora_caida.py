@@ -11,7 +11,7 @@ horas y se perdía el rastro de las caídas de conexión.
 Ahora la espera es del aparato (el carril), no del trabajo: con la impresora
 caída se prueba con UN trabajo por espera, haya los que haya en la cola. Lo que
 no cambia: un trabajo que falla solo no frena a los demás de su impresora, y
-cada trabajo se da por perdido ('failed') al mismo tiempo que antes.
+cada trabajo se da por perdido al mismo tiempo que antes.
 """
 
 import logging
@@ -23,6 +23,13 @@ import pytest
 
 from fiscalberry.common import print_spooler as ps
 from fiscalberry.common.print_spooler import DurablePrintSpooler
+
+
+# Estos tests miran cómo se reparten los intentos mientras un trabajo sigue en
+# la cola, no cuándo se lo borra. Van con el tope que había hasta la 3.7.2 (mil
+# intentos) para que nada se borre en el medio; el de ahora, tres, tiene sus
+# tests en test_spooler_tres_intentos.py.
+SIN_TOPE = 1000
 
 
 def _wait_until(predicate, timeout=5.0, interval=0.01):
@@ -62,7 +69,7 @@ def _encolar(sp, nombres, impresora="cocina"):
 def test_con_la_impresora_caida_se_prueba_de_a_un_trabajo_por_espera(db_path):
     cocina = Impresora()
     sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.15, max_delay=0.15,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["j%02d" % i for i in range(30)])
         time.sleep(1.0)
@@ -77,7 +84,7 @@ def test_con_la_impresora_caida_se_prueba_de_a_un_trabajo_por_espera(db_path):
 def test_el_que_llega_con_la_impresora_caida_no_la_toca_hasta_la_proxima_prueba(db_path):
     cocina = Impresora()
     sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=1000.0, max_delay=1000.0,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["a", "b"])
         assert _wait_until(lambda: cocina.intentos == ["a", "b"])
@@ -92,7 +99,7 @@ def test_el_que_llega_con_la_impresora_caida_no_la_toca_hasta_la_proxima_prueba(
 def test_cuando_vuelve_sale_todo_sin_esperar_trabajo_por_trabajo(db_path):
     cocina = Impresora()
     sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.1, max_delay=0.1,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["a", "b", "c", "d", "e"])
         assert _wait_until(lambda: len(cocina.intentos) >= 3)
@@ -107,7 +114,7 @@ def test_cuando_vuelve_sale_todo_sin_esperar_trabajo_por_trabajo(db_path):
 def test_la_prueba_va_rotando_y_despues_sale_del_mas_viejo_al_mas_nuevo(db_path):
     cocina = Impresora()
     sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.3, max_delay=0.3,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["a", "b"])
         assert _wait_until(lambda: cocina.intentos == ["a", "b"])
@@ -124,7 +131,7 @@ def test_la_prueba_va_rotando_y_despues_sale_del_mas_viejo_al_mas_nuevo(db_path)
 def test_imprimir_pendientes_saca_todo_por_orden_de_llegada(db_path):
     cocina = Impresora()
     sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=1000.0, max_delay=1000.0,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["a", "b"])
         assert _wait_until(lambda: cocina.intentos == ["a", "b"])
@@ -147,7 +154,7 @@ def test_un_trabajo_que_falla_solo_no_frena_a_los_demas_de_su_impresora(db_path)
         impresos.append(ticket["n"])
 
     sp = DurablePrintSpooler(print_fn, db_path=db_path, base_delay=1000.0, max_delay=1000.0,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["roto", "b", "c"])
         assert _wait_until(lambda: impresos == ["b", "c"], timeout=2.0)
@@ -165,7 +172,7 @@ def test_retry_now_cuenta_los_que_esperaban_a_la_impresora(db_path):
             raise OSError("timed out")
 
     sp = DurablePrintSpooler(print_fn, db_path=db_path, base_delay=1000.0, max_delay=1000.0,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["a", "b", "c"])
         assert _wait_until(lambda: intentos == ["a", "b"])
@@ -185,7 +192,7 @@ def test_el_log_no_se_llena_con_una_impresora_caida(db_path, caplog):
     cocina = Impresora()
     with caplog.at_level(logging.INFO):
         sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.02, max_delay=0.02,
-                                 idle_wait=0.02)
+                                 idle_wait=0.02, max_attempts=SIN_TOPE)
         try:
             _encolar(sp, ["j%02d" % i for i in range(10)])
             assert _wait_until(lambda: len(cocina.intentos) >= 15, timeout=5.0)
@@ -202,7 +209,7 @@ def test_cuando_vuelve_queda_dicho_en_el_log(db_path, caplog):
     cocina = Impresora()
     with caplog.at_level(logging.INFO):
         sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.02, max_delay=0.02,
-                                 idle_wait=0.02)
+                                 idle_wait=0.02, max_attempts=SIN_TOPE)
         try:
             _encolar(sp, ["a", "b", "c"])
             assert _wait_until(lambda: len(cocina.intentos) >= 4)
@@ -222,7 +229,7 @@ def test_cada_trabajo_que_espera_a_una_impresora_caida_se_avisa_una_vez(db_path)
     fallos = []
     sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=0.03, max_delay=0.03,
                              idle_wait=0.02,
-                             on_failure=lambda *a: fallos.append((a[0], a[3], a[4])))
+                             on_failure=lambda *a: fallos.append((a[0], a[3], a[4])), max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["a", "b", "c", "d"])
         assert _wait_until(lambda: len(cocina.intentos) >= 8)
@@ -243,7 +250,7 @@ def test_un_fallo_suelto_no_se_les_avisa_a_los_que_estan_detras(db_path):
         impresos.append(ticket["n"])
 
     sp = DurablePrintSpooler(print_fn, db_path=db_path, base_delay=1000.0, max_delay=1000.0,
-                             idle_wait=0.02, on_failure=lambda *a: fallos.append(a[0]))
+                             idle_wait=0.02, on_failure=lambda *a: fallos.append(a[0]), max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["roto", "b", "c"])
         assert _wait_until(lambda: impresos == ["b", "c"])
@@ -264,9 +271,10 @@ def test_los_que_esperan_detras_se_dan_por_perdidos_junto_con_el_primero(db_path
                              on_failure=lambda *a: a[4] and finales.append(a[0]))
     try:
         _encolar(sp, ["a", "b", "c"])
-        assert _wait_until(lambda: sp.failed_count() == 3, timeout=3.0)
+        assert _wait_until(lambda: len(finales) == 3, timeout=3.0)
         assert len(cocina.intentos) <= 6, "con un plazo por trabajo serían 12"
         assert sp.pending_count() == 0
+        assert sp.failed_count() == 0
     finally:
         sp.stop()
     assert sorted(finales) == ["a", "b", "c"]
@@ -292,7 +300,7 @@ def test_un_salto_del_reloj_no_adelanta_ni_atrasa_los_reintentos(db_path, monkey
     monkeypatch.setattr(ps, "time", reloj)
     cocina = Impresora()
     sp = DurablePrintSpooler(cocina, db_path=db_path, base_delay=1000.0, max_delay=1000.0,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         _encolar(sp, ["a", "b"])
         assert _wait_until(lambda: cocina.intentos == ["a", "b"])
@@ -319,7 +327,7 @@ def test_el_orden_es_el_de_llegada_aunque_el_reloj_vaya_para_atras(db_path, monk
         soltar.wait(timeout=5.0)
         impresos.append(ticket["n"])
 
-    sp = DurablePrintSpooler(print_fn, db_path=db_path, idle_wait=0.02)
+    sp = DurablePrintSpooler(print_fn, db_path=db_path, idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         for i, n in enumerate(["a", "b", "c", "d"]):
             reloj.salto = -3600.0 * i
@@ -340,7 +348,7 @@ def test_un_trabajo_recien_impreso_no_se_reimprime_aunque_el_reloj_salte(db_path
     monkeypatch.setattr(ps, "time", reloj)
     impresos = []
     sp = DurablePrintSpooler(lambda t: impresos.append(t["jobId"]), db_path=db_path,
-                             idle_wait=0.02)
+                             idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         sp.enqueue("J1", {"jobId": "J1"}, "cocina")
         assert _wait_until(lambda: impresos == ["J1"] and sp.pending_count() == 0)
@@ -356,7 +364,7 @@ def test_un_trabajo_recien_impreso_no_se_reimprime_aunque_el_reloj_salte(db_path
 
 def test_el_tope_de_completados_recorta_por_orden_de_llegada(db_path):
     sp = DurablePrintSpooler(lambda t: None, db_path=db_path, idle_wait=0.02,
-                             done_max_rows=3, done_min_rows=0)
+                             done_max_rows=3, done_min_rows=0, max_attempts=SIN_TOPE)
     try:
         ahora = time.time()
         con = sqlite3.connect(db_path)
@@ -378,7 +386,7 @@ def test_el_tope_de_completados_recorta_por_orden_de_llegada(db_path):
 def test_un_error_de_la_base_no_mata_al_despachador(db_path, caplog):
     impresos = []
     sp = DurablePrintSpooler(lambda t: impresos.append(t["n"]), db_path=db_path,
-                             base_delay=0.02, max_delay=0.05, idle_wait=0.02)
+                             base_delay=0.02, max_delay=0.05, idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         original = sp._claim_next
         fallas = {"n": 3}
@@ -403,7 +411,7 @@ def test_un_error_de_la_base_no_mata_al_despachador(db_path, caplog):
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_si_el_despachador_murio_el_proximo_trabajo_lo_vuelve_a_levantar(db_path):
     impresos = []
-    sp = DurablePrintSpooler(lambda t: impresos.append(t["n"]), db_path=db_path, idle_wait=0.02)
+    sp = DurablePrintSpooler(lambda t: impresos.append(t["n"]), db_path=db_path, idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         original = sp._claim_next
 
@@ -423,7 +431,7 @@ def test_si_el_despachador_murio_el_proximo_trabajo_lo_vuelve_a_levantar(db_path
 
 
 def test_sin_nada_que_imprimir_el_despachador_duerme(db_path):
-    sp = DurablePrintSpooler(lambda t: None, db_path=db_path)
+    sp = DurablePrintSpooler(lambda t: None, db_path=db_path, max_attempts=SIN_TOPE)
     try:
         time.sleep(0.1)
         original = sp._claim_next
@@ -454,7 +462,7 @@ def test_stop_con_un_trabajo_en_vuelo_deja_el_spooler_en_pausa_y_reanudar_no_lo_
             soltar.wait(timeout=5.0)
         impresos.append(ticket["n"])
 
-    sp = DurablePrintSpooler(print_fn, db_path=db_path, idle_wait=0.02)
+    sp = DurablePrintSpooler(print_fn, db_path=db_path, idle_wait=0.02, max_attempts=SIN_TOPE)
     try:
         sp.enqueue("lento", {"n": "lento"}, "cocina")
         assert _wait_until(lambda: empezados == ["lento"])
@@ -485,7 +493,7 @@ def test_durante_el_cierre_no_se_puede_reanudar(db_path):
         empezo.set()
         soltar.wait(timeout=5.0)
 
-    sp = DurablePrintSpooler(print_fn, db_path=db_path, idle_wait=0.02)
+    sp = DurablePrintSpooler(print_fn, db_path=db_path, idle_wait=0.02, max_attempts=SIN_TOPE)
     sp.enqueue("lento", {"n": "lento"}, "cocina")
     assert empezo.wait(timeout=2.0)
     resultado = []

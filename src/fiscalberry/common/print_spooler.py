@@ -13,6 +13,8 @@ Qué hace este spooler:
      hacer ACK al broker -> el trabajo NUNCA se pierde aunque el proceso muera.
   2. Un despachador drena la cola persistente e imprime con reintentos. Si la
      impresora está caída, el job queda 'pending' y se reintenta; sobrevive reinicios.
+     Son tres intentos (al llegar, al minuto y a los 3 minutos): el que falla los
+     tres se borra y se avisa que no salió (ver MAX_INTENTOS).
      Cada impresora tiene su CARRIL: por impresora se imprime de a un trabajo y en
      orden de llegada, pero las impresoras no se esperan entre sí. Una que no
      responde (un connect puede tardar un minuto en rendirse) ya no demora los
@@ -81,8 +83,28 @@ class ResultadoDudoso(PermanentJobError):
     """
 
 
+# Cuántas veces se le puede fallar a un trabajo antes de borrarlo: se prueba al
+# llegar, al minuto y a los 3 minutos (ver ESPERA_BASE y MAX_RETRY_DELAY). El
+# que falla las tres no se guarda para más tarde: se borra y se avisa que no
+# salió (on_failure con final=True), para que lo reimprima quien lo mandó.
+#
+# Hasta v3.7.2 eran 1000 intentos, unas 8 horas: el ticket salía solo cuando la
+# impresora volvía. Para ese entonces en el local ya lo habían resuelto de otra
+# forma, y si lo habían reimprimido salían los dos.
+MAX_INTENTOS = 3
+
+# Espera antes del segundo intento: ESPERA_BASE * 2 = un minuto. Antes del
+# tercero se duplica: dos minutos más, que es también el tope.
+ESPERA_BASE = 30.0
+
 # Tope de la espera entre reintentos en una impresora que falla (segundos).
-MAX_RETRY_DELAY = 30.0
+MAX_RETRY_DELAY = 120.0
+
+# Cada cuánto se vuelve a mirar una cola que no se pudo leer (la base): cada vez
+# más espaciado, hasta este tope. Más seguido que a una impresora: mientras no
+# se la pueda leer no sale ningún ticket de ninguna.
+_ESPERA_BASE_SIN_COLA = 5.0
+_MAX_ESPERA_SIN_COLA = 30.0
 
 # Con la cola quieta el despachador duerme: un trabajo nuevo, un carril que se
 # libera o un "imprimir pendientes" lo despiertan. Esto es solo cada cuánto se
@@ -112,6 +134,10 @@ MAX_APARTADOS = 100
 
 class TrabajoColgado(Exception):
     """El envío de un trabajo lleva más de EN_VUELO_MAX sin volver."""
+
+
+class TrabajoBorrado(PermanentJobError):
+    """El servidor reentregó un trabajo que ya se había borrado sin imprimir."""
 
 
 class _AvisoEspaciado:
@@ -203,8 +229,8 @@ def compute_job_id(ticket):
 
 
 class DurablePrintSpooler:
-    def __init__(self, print_fn, db_path=None, max_attempts=1000,
-                 base_delay=5.0, max_delay=MAX_RETRY_DELAY, idle_wait=IDLE_WAIT,
+    def __init__(self, print_fn, db_path=None, max_attempts=MAX_INTENTOS,
+                 base_delay=ESPERA_BASE, max_delay=MAX_RETRY_DELAY, idle_wait=IDLE_WAIT,
                  on_success=None, on_failure=None, on_discard=None,
                  done_retention=DONE_RETENTION, done_max_rows=DONE_MAX_ROWS,
                  done_min_rows=DONE_MIN_ROWS, lane_fn=None, en_vuelo_max=EN_VUELO_MAX):
@@ -224,10 +250,12 @@ class DurablePrintSpooler:
             con la cola ya actualizada: por el trabajo que falló, en cada intento;
             y una vez por cada trabajo que queda esperando a una impresora caída
             (con la excepción del que se probó), para que quien lo mandó se entere
-            aunque no le haya tocado la prueba. `final` es True si el trabajo pasó
-            a dead-letter ('failed') o falló con un PermanentJobError (se quita de
-            la cola, sin reintento) y False si se va a reintentar. `ticket` es None
-            si ni siquiera se pudo leer el payload guardado.
+            aunque no le haya tocado la prueba. `final` es True si el trabajo
+            agotó sus intentos o falló con un PermanentJobError (en los dos casos
+            se borra de la cola, sin reintento) y False si se va a reintentar.
+            También se llama, con final=True, si el servidor reentrega un trabajo
+            que ya se había borrado por agotar sus intentos. `ticket` es None si
+            ni siquiera se pudo leer el payload guardado.
         on_discard: callable(job_id, ticket, intentos) opcional. Se llama por cada
             trabajo que discard_all() sacó de la cola sin imprimir.
         done_retention / done_max_rows / done_min_rows: cuánto (segundos) y cuántos
@@ -241,16 +269,15 @@ class DurablePrintSpooler:
             trabajos de esa impresora (se prueba enseguida con otro, por si el
             problema era del trabajo), y tras una impresión EXITOSA la espera se
             anula y sale todo lo que había quedado.
-        max_attempts: fallos tras los que un trabajo pasa a 'failed' (dead-letter).
+        max_attempts: fallos tras los que un trabajo se borra (ver MAX_INTENTOS).
             Cuentan los propios y, con la impresora caída, los de cualquier trabajo
-            de su carril mientras él esperaba; y lo que tarda cada intento en
-            rendirse cuenta como espera (ver _registrar_fallo). El plazo es
-            entonces max_attempts × max_delay de impresora caída, tarde lo que
-            tarde cada intento. Default alto (1000) a propósito: con el tope de
-            30s son ~8 horas, así una impresora caída un turno entero NO pierde
-            el ticket. Además, los 'failed' se re-encolan al reiniciar el proceso
-            (ver _recover_on_start), así que un "apagar y prender" siempre
-            recupera todo lo pendiente.
+            de su carril mientras él esperaba: los tres intentos son de la
+            impresora, y los que esperaban se borran con ella. Lo que tarda cada
+            intento en rendirse cuenta como espera (ver _registrar_fallo): con
+            una impresora que tarda mucho en contestar que no, el trabajo se
+            borra más o menos al mismo tiempo, con menos envíos. Un trabajo
+            borrado no vuelve: ni al reiniciar, ni si el servidor lo reentrega
+            (ver _recordar_borrado).
         idle_wait: cada cuánto se asoma el despachador sin que nadie lo despierte.
         en_vuelo_max: segundos tras los que un envío que no vuelve se da por
             colgado (ver _soltar_colgados).
@@ -315,12 +342,14 @@ class DurablePrintSpooler:
 
     def _recover_on_start(self):
         """
-        Recuperación al arrancar: garantía de "nunca perder impresiones".
+        Recuperación al arrancar.
 
-        Re-encola los dead-letter ('failed' -> 'pending') con presupuesto de
-        reintentos fresco: reiniciar el proceso siempre reintenta TODO. Los
-        'pending' salen enseguida sin tocar nada: la espera entre reintentos no
-        se guarda en la base.
+        Los 'pending' salen enseguida sin tocar nada: la espera entre reintentos
+        no se guarda en la base, y cada uno conserva los intentos que le quedan.
+
+        Desde 3.7.3 un trabajo que agota sus intentos se borra, así que no queda
+        ninguno 'failed'. Los que haya dejado una versión anterior (hasta 3.7.2
+        se guardaban) se re-encolan una vez, con sus tres intentos.
         """
         with self._lock:
             recovered = self._conn.execute(
@@ -426,6 +455,12 @@ class DurablePrintSpooler:
                 "job_id TEXT PRIMARY KEY, done_at REAL NOT NULL)")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_done_jobs_done_at ON done_jobs(done_at)")
+            # Tabla agregada en 3.7.3: los trabajos que se borraron por agotar
+            # sus intentos (ver _recordar_borrado). Una versión anterior no la
+            # mira, así que volver atrás con el actualizador no rompe nada.
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS dropped_jobs ("
+                "job_id TEXT PRIMARY KEY, dropped_at REAL NOT NULL, attempts INTEGER NOT NULL)")
             self._conn.commit()
 
     @staticmethod
@@ -461,6 +496,14 @@ class DurablePrintSpooler:
             self._conn.execute(
                 "DELETE FROM done_jobs WHERE job_id IN (SELECT job_id FROM done_jobs "
                 "ORDER BY rowid DESC LIMIT -1 OFFSET ?)", (self._done_max_rows,))
+            # Los borrados se recuerdan lo mismo que los impresos.
+            self._conn.execute(
+                "DELETE FROM dropped_jobs WHERE dropped_at<? AND job_id NOT IN "
+                "(SELECT job_id FROM dropped_jobs ORDER BY rowid DESC LIMIT ?)",
+                (time.time() - self._done_retention, self._done_min_rows))
+            self._conn.execute(
+                "DELETE FROM dropped_jobs WHERE job_id IN (SELECT job_id FROM dropped_jobs "
+                "ORDER BY rowid DESC LIMIT -1 OFFSET ?)", (self._done_max_rows,))
             self._conn.commit()
 
     def _was_done(self, job_id):
@@ -475,8 +518,10 @@ class DurablePrintSpooler:
         now = time.time()
         payload = json.dumps(ticket, ensure_ascii=False)
         with self._lock:
-            done = bool(self._explicit_job_id(ticket)) and self._was_done(job_id)
-            if not done:
+            explicito = bool(self._explicit_job_id(ticket))
+            borrado = self._borrado_con(job_id) if explicito else None
+            done = explicito and borrado is None and self._was_done(job_id)
+            if not done and borrado is None:
                 cur = self._conn.execute(
                     "INSERT OR IGNORE INTO jobs "
                     "(job_id, printer_name, payload, status, attempts, created_at, updated_at) "
@@ -490,6 +535,17 @@ class DurablePrintSpooler:
             logger.info("Spooler: job %s ya impreso antes, descartado (dedup)", job_id)
             self._notify(self._on_success, "on_success", job_id, ticket, None, 1)
             return False
+        if borrado is not None:
+            # Reentrega de un trabajo que ya se borró sin imprimir. Si saliera
+            # ahora, saldría tarde y quizás repetido: en el local ya saben que
+            # no salió y pueden haberlo reimprimido (con otro jobId). Se vuelve
+            # a avisar que falló, por si el servidor no recibió el primer aviso.
+            logger.warning("Spooler: job %s ya se había borrado tras %d intentos sin "
+                           "imprimir; la reentrega no se imprime", job_id, borrado)
+            self._notify(self._on_failure, "on_failure", job_id, ticket,
+                         TrabajoBorrado("se borró tras %d intentos sin imprimir" % borrado),
+                         borrado, True)
+            return False
         is_new = cur.rowcount > 0
         if is_new:
             self.revivir_despachador()
@@ -498,6 +554,26 @@ class DurablePrintSpooler:
         else:
             logger.info("Spooler: job %s DUPLICADO, ignorado (dedup)", job_id)
         return is_new
+
+    def _borrado_con(self, job_id):
+        """Los intentos con los que se borró el trabajo, o None si no se borró.
+        Llamar con self._lock tomado."""
+        fila = self._conn.execute(
+            "SELECT attempts FROM dropped_jobs WHERE job_id=?", (job_id,)).fetchone()
+        return fila[0] if fila else None
+
+    def _recordar_borrado(self, job_id, ticket, intentos):
+        """Deja anotado que el trabajo se borró por agotar sus intentos, para no
+        imprimir una reentrega. Llamar con self._lock tomado.
+
+        Solo con `jobId` explícito, como la memoria de impresos: un id que sale
+        del contenido es el mismo para dos tickets iguales, y el segundo es otro
+        pedido. Una reimpresión del servidor trae siempre un `jobId` nuevo.
+        """
+        if self._explicit_job_id(ticket):
+            self._conn.execute(
+                "INSERT OR REPLACE INTO dropped_jobs (job_id, dropped_at, attempts) "
+                "VALUES (?,?,?)", (job_id, time.time(), intentos))
 
     def _backoff_delay(self, fallos):
         """Espera antes de volver a probar: exponencial, con tope max_delay."""
@@ -697,7 +773,9 @@ class DurablePrintSpooler:
                 # Típicamente la base (disco lleno, error de E/S): se espera
                 # cada vez más, hasta max_delay, y se vuelve a mirar.
                 errores += 1
-                espera = self._backoff_delay(errores)
+                espera = min(
+                    min(self._base_delay, _ESPERA_BASE_SIN_COLA) * (2 ** min(errores, 8)),
+                    self._max_delay, _MAX_ESPERA_SIN_COLA)
                 log = logger.error if self._aviso_despachador.toca() else logger.debug
                 log("Spooler: no se pudo leer la cola (%s: %s); se reintenta en %.0fs",
                     type(e).__name__, e, espera)
@@ -830,13 +908,15 @@ class DurablePrintSpooler:
         Un fallo suelto se le cuenta solo al trabajo que falló. Desde el segundo
         seguido la que no anda es la impresora, y cada fallo se les cuenta a
         TODOS los trabajos de su carril: hubieran fallado igual, y así cada uno
-        se da por perdido ('failed') tras el mismo tiempo de impresora caída que
-        cuando reintentaba por su cuenta, sin haber tocado la impresora.
+        se da por perdido tras el mismo tiempo de impresora caída que cuando
+        reintentaba por su cuenta, sin haber tocado la impresora.
+
+        El trabajo que llega a max_attempts se BORRA y se avisa con
+        on_failure(final=True): lo reimprime quien lo mandó.
 
         Para que ese tiempo no dependa del driver, lo que tardó el intento en
         rendirse (el timeout de una impresora apagada) cuenta como espera: cada
-        max_delay acumulado vale por un intento más. Sin eso, con intentos de
-        10 s los tickets se daban por perdidos unas 3 horas más tarde.
+        max_delay acumulado vale por un intento más.
 
         Un trabajo que ya había fallado y vuelve a fallar justo después de que
         la impresora imprimió otro queda APARTADO: el problema es suyo. Sin eso,
@@ -886,14 +966,18 @@ class DurablePrintSpooler:
             self._conn.execute(
                 "UPDATE jobs SET attempts=attempts+?, last_error=?, updated_at=? WHERE " + alcance,
                 (cuenta, error, time.time()) + params)
+            # Antes de borrar: si no está, lo descartaron mientras se imprimía.
+            fila = self._conn.execute(
+                "SELECT attempts FROM jobs WHERE rowid=?", (rowid,)).fetchone()
+            # Los que agotaron sus intentos se borran: no quedan para más tarde.
             vencidos = self._conn.execute(
                 "SELECT rowid, job_id, payload, attempts FROM jobs WHERE attempts>=? AND "
                 + alcance, (self._max_attempts,) + params).fetchall()
+            for _, otro_id, payload, otros_intentos in vencidos:
+                self._recordar_borrado(otro_id, self._leer_ticket(payload), otros_intentos)
             self._conn.execute(
-                "UPDATE jobs SET status='failed' WHERE attempts>=? AND " + alcance,
+                "DELETE FROM jobs WHERE attempts>=? AND " + alcance,
                 (self._max_attempts,) + params)
-            fila = self._conn.execute(
-                "SELECT attempts FROM jobs WHERE rowid=?", (rowid,)).fetchone()
             self._conn.commit()
             esperan = self._conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE " + alcance, params).fetchone()[0]
@@ -903,7 +987,7 @@ class DurablePrintSpooler:
 
         intentos = fila[0] if fila else 0
         if job_id in perdidos:
-            logger.error("Spooler: job %s FALLÓ tras %d intentos (dead-letter): %s",
+            logger.error("Spooler: job %s BORRADO tras %d intentos sin imprimir: %s",
                          job_id, intentos, exc)
         elif recien_apartado:
             logger.warning("Spooler: el job %s volvió a fallar (intento %d) aunque la impresora "
@@ -931,7 +1015,7 @@ class DurablePrintSpooler:
                              self._leer_ticket(payload), exc, cuenta, False)
         for otro_rowid, otro_id, payload, otros_intentos in vencidos:
             if otro_rowid != rowid:
-                logger.error("Spooler: job %s FALLÓ tras %d intentos (dead-letter): %s",
+                logger.error("Spooler: job %s BORRADO tras %d intentos sin imprimir: %s",
                              otro_id, otros_intentos, exc)
                 self._notify(self._on_failure, "on_failure", otro_id,
                              self._leer_ticket(payload), exc, otros_intentos, True)
