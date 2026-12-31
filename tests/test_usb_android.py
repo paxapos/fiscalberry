@@ -404,3 +404,73 @@ def test_sin_nada_enchufado_el_log_lo_dice(usb, caplog):
         assert ua.impresoras_conectadas() == []
 
     assert "No hay dispositivos USB conectados" in caplog.text
+
+
+# --- el registro, que es con lo que se diagnostica en un equipo de verdad ----------------
+
+def _lineas(caplog):
+    return "\n".join(r.getMessage() for r in caplog.records if r.levelno >= logging.INFO)
+
+
+def test_cada_paso_de_una_impresion_queda_en_el_log(usb, caplog):
+    """Sin el aparato a mano, lo único que se tiene de una prueba es el log:
+    en el archivo entra de INFO para arriba."""
+    with caplog.at_level(logging.INFO):
+        p = _impresora(timeout=7)
+        p._raw(b"HOLA MUNDO")
+        p.close()
+
+    log = _lineas(caplog)
+    assert "USB 0fe6:811e" in log
+    assert "/dev/bus/usb/001/002" in log                # dónde la encontró
+    assert "permiso de Android: sí" in log
+    assert "salida 0x01" in log and "clase 7" in log     # por dónde manda
+    assert "interfaz reclamada" in log
+    assert "10 bytes" in log and "1 envío" in log         # qué mandó
+    assert "cerrada" in log
+
+
+def test_el_envio_que_falla_deja_en_el_log_lo_que_contesto_android(usb, caplog):
+    usb.conexion.por_envio = -1
+
+    with caplog.at_level(logging.INFO), pytest.raises(ua.ErrorUsb):
+        _impresora()._raw(b"HOLA")
+
+    log = _lineas(caplog)
+    assert "bulkTransfer devolvió -1" in log
+    assert "0 de 4 bytes" in log
+
+
+def test_si_no_encuentra_la_impresora_el_log_dice_que_habia_conectado(usb, caplog):
+    usb.lista = [Dispositivo(0x1A86, 0x7523, [Interfaz(CLASE_DEL_FABRICANTE, [Extremo(0x02)])])]
+
+    with caplog.at_level(logging.INFO), pytest.raises(ph.PrinterProblem):
+        _impresora()._raw(b"HOLA")
+
+    log = _lineas(caplog)
+    assert "no está entre los 1 dispositivos USB conectados" in log
+    assert "1a86:7523" in log
+
+
+def test_el_detalle_de_cada_dispositivo_trae_sus_interfaces_y_extremos(usb, caplog):
+    with caplog.at_level(logging.INFO):
+        ua.impresoras_conectadas()
+
+    log = _lineas(caplog)
+    assert "interfaz 0: clase 7" in log
+    assert "extremo 0x82 entrada bulk" in log
+    assert "extremo 0x01 salida bulk" in log
+
+
+def test_un_error_al_revisar_el_usb_queda_en_el_log_con_su_traza(monkeypatch, caplog):
+    def roto():
+        raise RuntimeError("jnius roto")
+
+    monkeypatch.setattr(ua, "_sistema_usb", roto)
+
+    with caplog.at_level(logging.INFO):
+        assert ua.pedir_permisos_pendientes() == 0
+
+    registro = [r for r in caplog.records if "jnius roto" in r.getMessage() or r.exc_info]
+    assert registro and registro[0].levelno >= logging.WARNING
+    assert registro[0].exc_info, "con la traza: es lo que dice dónde falló"

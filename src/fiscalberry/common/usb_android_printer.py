@@ -17,7 +17,16 @@ impresión que se encuentra sin él.
 
 En el servidor la impresora se carga con el driver «USB», idVendor e idProduct:
 los números salen en el log al abrir la app (`impresoras_conectadas`).
+
+Todo queda en el log, de INFO para arriba (que es lo que entra al archivo): qué
+dispositivos ve Android, con sus interfaces y extremos, por dónde se manda cada
+ticket y qué contestó cada envío. Sin el aparato a mano, de una prueba en un
+local lo único que vuelve es ese archivo.
 """
+
+import glob
+import os
+import time
 
 from escpos.escpos import Escpos
 
@@ -37,6 +46,7 @@ except ImportError:
 _CLASE_IMPRESORA = 7        # USB_CLASS_PRINTER
 _TIPO_BULK = 2              # USB_ENDPOINT_XFER_BULK
 _HACIA_EL_DISPOSITIVO = 0   # USB_DIR_OUT
+_TIPOS = {0: "control", 1: "isócrono", 2: "bulk", 3: "interrupción"}
 
 # Bytes por envío. Android no garantiza más de 16 KB por bulkTransfer, y cada
 # envío tiene su plazo: con el ticket entero de una vez, un logo en una
@@ -52,12 +62,17 @@ PLAZO_MINIMO = 5.0
 _ACCION_DE_PERMISO = "com.paxapos.fiscalberry.USB_PERMISSION"
 _FLAG_IMMUTABLE = 0x04000000    # PendingIntent.FLAG_IMMUTABLE (Android 6+)
 
+# Archivos por los que algunos equipos dejan escribirle a una impresora sin
+# pasar por el USB de Android. No se usan: se listan en el log, para saber qué
+# otro camino hay si por USB no sale.
+_ARCHIVOS_DE_IMPRESORA = ("/dev/usb/lp*", "/dev/ttyUSB*", "/dev/ttyACM*", "/dev/ttyS*")
+
 # Dispositivos a los que ya se les pidió el permiso desde que arrancó el
 # proceso: el cartel no se repite si el usuario dijo que no.
 _ya_pedidos = set()
 
-# Lo último que se dejó en el log sobre las impresoras conectadas: la pantalla
-# las revisa cada vez que vuelve al frente, y repetirlo sería ruido.
+# Lo último que se dejó en el log sobre los dispositivos conectados: la
+# pantalla los revisa cada vez que vuelve al frente, y repetirlo sería ruido.
 _ultimo_informe = [None]
 
 
@@ -98,11 +113,32 @@ class _UsbDeAndroid:
     def abrir(self, dispositivo):
         return self._usb.openDevice(dispositivo)
 
+    def entorno(self):
+        """Lo que hay que saber del equipo para leer el resto del log."""
+        api = autoclass("android.os.Build$VERSION").SDK_INT
+        modelo = "%s %s" % (autoclass("android.os.Build").MANUFACTURER,
+                            autoclass("android.os.Build").MODEL)
+        anfitrion = self._contexto.getPackageManager().hasSystemFeature(
+            "android.hardware.usb.host")
+        return ("Android API %s, %s, puede ser anfitrión USB: %s, proceso de %s"
+                % (api, modelo, "sí" if anfitrion else "NO",
+                   type(self._contexto).__name__))
+
 
 def _sistema_usb():
     if not ANDROID:
         raise ErrorUsb("la impresión por USB de este driver es la de Android")
     return _UsbDeAndroid()
+
+
+def _dato(objeto, metodo, si_falla="?"):
+    """Lo que contesta `objeto.metodo()`, o `si_falla`: para armar el log no
+    puede fallar nada (hay datos que Android no da sin el permiso)."""
+    try:
+        valor = getattr(objeto, metodo)()
+        return si_falla if valor is None else valor
+    except Exception:
+        return si_falla
 
 
 def _extremos(interfaz):
@@ -121,6 +157,47 @@ def _interfaces(dispositivo):
 def _es_impresora(dispositivo):
     return any(interfaz.getInterfaceClass() == _CLASE_IMPRESORA
                for interfaz in _interfaces(dispositivo))
+
+
+def _numeros(dispositivo):
+    return "%04x:%04x" % (dispositivo.getVendorId(), dispositivo.getProductId())
+
+
+def _describir_extremo(extremo):
+    return "extremo 0x%02x %s %s (paquete de %s bytes)" % (
+        extremo.getAddress(),
+        "salida" if extremo.getDirection() == _HACIA_EL_DISPOSITIVO else "entrada",
+        _TIPOS.get(extremo.getType(), "tipo %s" % extremo.getType()),
+        _dato(extremo, "getMaxPacketSize"))
+
+
+def _describir_interfaz(posicion, interfaz):
+    return "interfaz %s: clase %s, subclase %s, protocolo %s" % (
+        _dato(interfaz, "getId", posicion), interfaz.getInterfaceClass(),
+        _dato(interfaz, "getInterfaceSubclass"), _dato(interfaz, "getInterfaceProtocol"))
+
+
+def describir(dispositivo):
+    """El dispositivo entero, en renglones para el log."""
+    renglones = ["    %s: fabricante «%s», producto «%s», clase %s, subclase %s, protocolo %s" % (
+        _dato(dispositivo, "getDeviceName"), _dato(dispositivo, "getManufacturerName"),
+        _dato(dispositivo, "getProductName"), _dato(dispositivo, "getDeviceClass"),
+        _dato(dispositivo, "getDeviceSubclass"), _dato(dispositivo, "getDeviceProtocol"))]
+    for posicion, interfaz in enumerate(_interfaces(dispositivo)):
+        renglones.append("    " + _describir_interfaz(posicion, interfaz))
+        renglones.extend("        " + _describir_extremo(extremo)
+                         for extremo in _extremos(interfaz))
+    return renglones
+
+
+def _archivos_de_impresora():
+    """Los archivos de dispositivo que hay, y si este proceso puede escribirles."""
+    encontrados = []
+    for patron in _ARCHIVOS_DE_IMPRESORA:
+        for ruta in sorted(glob.glob(patron)):
+            encontrados.append("%s (%s)" % (
+                ruta, "se puede escribir" if os.access(ruta, os.W_OK) else "sin acceso"))
+    return encontrados
 
 
 def _salida_de(dispositivo, out_ep=None):
@@ -146,44 +223,56 @@ def _pedir_permiso(usb, dispositivo):
     """Abre el cartel de Android, una vez por dispositivo. Nunca lanza."""
     nombre = dispositivo.getDeviceName()
     if nombre in _ya_pedidos:
+        logger.info("USB %s: el permiso ya se pidió antes y no se vuelve a pedir",
+                    _numeros(dispositivo))
         return False
     _ya_pedidos.add(nombre)
     try:
         usb.pedir_permiso(dispositivo)
+        logger.info("USB %s: se le pidió el permiso a Android (tiene que aparecer un cartel)",
+                    _numeros(dispositivo))
         return True
     except Exception as e:
-        logger.warning(f"No se pudo pedir el permiso USB de {nombre}: {e}")
+        logger.warning("USB %s: no se pudo pedir el permiso a Android: %s",
+                       _numeros(dispositivo), e, exc_info=True)
         return False
 
 
 def impresoras_conectadas(usb=None):
     """Las impresoras enchufadas por USB, con los números que hay que cargar en
-    el servidor. Deja en el log esas y los demás dispositivos USB: es donde se
-    van a buscar los números, y hay térmicas que no se anuncian como impresora.
+    el servidor. Deja en el log esas y los demás dispositivos USB, con sus
+    interfaces y extremos: es donde se van a buscar los números, y hay térmicas
+    que no se anuncian como impresora.
     """
     usb = usb or _sistema_usb()
-    encontradas, lineas = [], []
+    encontradas, renglones = [], []
     for dispositivo in usb.dispositivos():
         vendedor = "%04x" % dispositivo.getVendorId()
         producto = "%04x" % dispositivo.getProductId()
-        if not _es_impresora(dispositivo):
+        if _es_impresora(dispositivo):
+            impresora = {
+                "idVendor": vendedor,
+                "idProduct": producto,
+                "permiso": usb.tiene_permiso(dispositivo),
+                "dispositivo": dispositivo.getDeviceName(),
+            }
+            encontradas.append(impresora)
+            renglones.append(
+                "Impresora USB conectada: idVendor %s, idProduct %s (permiso de Android: %s)"
+                % (vendedor, producto, "sí" if impresora["permiso"] else "falta"))
+        else:
             clases = sorted({interfaz.getInterfaceClass() for interfaz in _interfaces(dispositivo)})
-            lineas.append("Otro dispositivo USB conectado: idVendor %s, idProduct %s (clases %s)"
-                          % (vendedor, producto, ", ".join(map(str, clases)) or "sin interfaces"))
-            continue
-        impresora = {
-            "idVendor": vendedor,
-            "idProduct": producto,
-            "permiso": usb.tiene_permiso(dispositivo),
-            "dispositivo": dispositivo.getDeviceName(),
-        }
-        encontradas.append(impresora)
-        lineas.append("Impresora USB conectada: idVendor %s, idProduct %s (permiso de Android: %s)"
-                      % (vendedor, producto, "sí" if impresora["permiso"] else "falta"))
-    if lineas != _ultimo_informe[0]:
-        _ultimo_informe[0] = lineas
-        for linea in lineas or ["No hay dispositivos USB conectados a este equipo."]:
-            logger.info(linea)
+            renglones.append(
+                "Otro dispositivo USB conectado: idVendor %s, idProduct %s (clases %s)"
+                % (vendedor, producto, ", ".join(map(str, clases)) or "sin interfaces"))
+        renglones.extend(describir(dispositivo))
+    if renglones != _ultimo_informe[0]:
+        _ultimo_informe[0] = renglones
+        logger.info("USB: %s", _dato(usb, "entorno", "sin datos del equipo"))
+        for renglon in renglones or ["No hay dispositivos USB conectados a este equipo."]:
+            logger.info(renglon)
+        archivos = _archivos_de_impresora()
+        logger.info("USB: archivos de dispositivo: %s", ", ".join(archivos) or "ninguno")
     return encontradas
 
 
@@ -199,8 +288,11 @@ def pedir_permisos_pendientes():
             if _es_impresora(dispositivo) and not usb.tiene_permiso(dispositivo):
                 pedidos += _pedir_permiso(usb, dispositivo)
         return pedidos
+    except ErrorUsb as e:
+        logger.debug(f"No se revisan las impresoras USB: {e}")
+        return 0
     except Exception as e:
-        logger.debug(f"No se pudieron revisar las impresoras USB: {e}")
+        logger.warning(f"No se pudieron revisar las impresoras USB: {e}", exc_info=True)
         return 0
 
 
@@ -222,14 +314,23 @@ class ConexionUsb:
 
     def connect(self):
         usb = _sistema_usb()
+        conectados = usb.dispositivos()
         dispositivo = next(
-            (d for d in usb.dispositivos()
+            (d for d in conectados
              if d.getVendorId() == self.id_vendor and d.getProductId() == self.id_product),
             None)
         if dispositivo is None:
+            logger.info(
+                "USB %s: no está entre los %d dispositivos USB conectados (%s)",
+                self.nombre, len(conectados),
+                ", ".join(_numeros(d) for d in conectados) or "ninguno")
             raise PrinterProblem(
                 NO_RESPONDE, f"la impresora USB {self.nombre} no está conectada")
-        if not usb.tiene_permiso(dispositivo):
+        permiso = usb.tiene_permiso(dispositivo)
+        logger.info("USB %s: encontrada en %s (permiso de Android: %s)",
+                    self.nombre, _dato(dispositivo, "getDeviceName"),
+                    "sí" if permiso else "falta")
+        if not permiso:
             # El servicio también puede abrir el cartel: lo muestra el sistema.
             _ya_pedidos.discard(dispositivo.getDeviceName())
             _pedir_permiso(usb, dispositivo)
@@ -237,15 +338,23 @@ class ConexionUsb:
                 SIN_PERMISO_USB, f"falta el permiso de Android para la impresora USB {self.nombre}")
         salida = _salida_de(dispositivo, self.out_ep)
         if salida is None:
+            for renglon in describir(dispositivo):
+                logger.info("USB %s: %s", self.nombre, renglon.strip())
             raise ErrorUsb(f"la impresora USB {self.nombre} no tiene una salida de datos"
                            + ("" if self.out_ep is None else " 0x%02x" % self.out_ep))
+        interfaz, extremo = salida
+        logger.info("USB %s: se manda por la salida 0x%02x de la %s; %s",
+                    self.nombre, extremo.getAddress(),
+                    _describir_interfaz("?", interfaz), _describir_extremo(extremo))
         conexion = usb.abrir(dispositivo)
         if conexion is None:
+            logger.info("USB %s: openDevice devolvió null", self.nombre)
             raise ErrorUsb(f"Android no pudo abrir la impresora USB {self.nombre}")
-        interfaz, extremo = salida
         if not conexion.claimInterface(interfaz, True):
+            logger.info("USB %s: claimInterface devolvió false", self.nombre)
             conexion.close()
             raise ErrorUsb(f"la impresora USB {self.nombre} está en uso por otra aplicación")
+        logger.info("USB %s: abierta, interfaz reclamada", self.nombre)
         self._conexion, self._interfaz, self._salida = conexion, interfaz, extremo
 
     def write(self, data):
@@ -254,17 +363,30 @@ class ConexionUsb:
         # `bytes` y no una lista de números: pyjnius lo copia a Java de una vez.
         data = bytes(data)
         plazo_ms = int(self.plazo * 1000)
+        desde = time.monotonic()
+        enviados = envios = 0
         try:
-            enviados = 0
             while enviados < len(data):
                 tanda = data[enviados:enviados + TANDA]
                 aceptados = self._conexion.bulkTransfer(self._salida, tanda, len(tanda), plazo_ms)
                 if aceptados is None or aceptados <= 0:
+                    logger.info(
+                        "USB %s: bulkTransfer devolvió %s al mandar %d bytes con %d ms de plazo "
+                        "(iban %d de %d bytes, %d envíos, %.0f ms)", self.nombre, aceptados,
+                        len(tanda), plazo_ms, enviados, len(data), envios,
+                        (time.monotonic() - desde) * 1000)
                     raise ErrorUsb(
                         f"la impresora USB {self.nombre} no recibió datos en {self.plazo:g} s "
                         f"(iban {enviados} de {len(data)} bytes)")
                 enviados += aceptados
-        except Exception:
+                envios += 1
+            logger.info("USB %s: mandados %d bytes en %d envío%s y %.0f ms", self.nombre,
+                        enviados, envios, "" if envios == 1 else "s",
+                        (time.monotonic() - desde) * 1000)
+        except Exception as e:
+            if not isinstance(e, ErrorUsb):
+                logger.error("USB %s: el envío falló (iban %d de %d bytes): %s", self.nombre,
+                             enviados, len(data), e, exc_info=True)
             # Una conexión que falló no se reusa: el intento siguiente abre otra.
             self.close()
             raise
@@ -276,11 +398,12 @@ class ConexionUsb:
         try:
             conexion.releaseInterface(self._interfaz)
         except Exception as e:
-            logger.debug(f"No se pudo soltar la interfaz de {self.nombre}: {e}")
+            logger.info(f"USB {self.nombre}: no se pudo soltar la interfaz: {e}")
         try:
             conexion.close()
         except Exception as e:
-            logger.debug(f"No se pudo cerrar la impresora USB {self.nombre}: {e}")
+            logger.info(f"USB {self.nombre}: no se pudo cerrar: {e}")
+        logger.info("USB %s: cerrada", self.nombre)
 
 
 class UsbAndroidPrinter(Escpos):
@@ -318,8 +441,13 @@ class UsbAndroidPrinter(Escpos):
             conexion.connect()
         except Exception as e:
             self._device = None
+            if not isinstance(e, (PrinterProblem, ErrorUsb)):
+                # Lo que no se esperaba (una llamada a Android que falla):
+                # con la traza, que es lo que dice dónde.
+                logger.error("USB %s: no se pudo abrir: %s", conexion.nombre, e, exc_info=True)
+            else:
+                logger.info("USB %s: no se pudo abrir: %s", conexion.nombre, e)
             if not raise_not_found:
-                logger.error(f"Impresora USB {conexion.nombre} no disponible: {e}")
                 return
             raise
         self._device = conexion
