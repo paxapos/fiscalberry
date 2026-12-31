@@ -19,6 +19,11 @@
 # ícono, que vinculado arranca el servicio, que la pantalla vuelve a abrir con el
 # servicio ya corriendo, y que se conecta e imprime.
 #
+# Con las dos variantes, desde Android 10: que en un equipo con la pantalla fija
+# en horizontal (los de mostrador) la app abre y la ocupa entera. Lo que hace un
+# Android modificado por el fabricante con una app que pide pantalla vertical no
+# se puede reproducir en el emulador; se comprueba que la app no la pida.
+#
 # Con VARIANTE=play (lo de siempre, si no se dice nada) comprueba lo que ningún
 # test de escritorio puede comprobar:
 #
@@ -230,6 +235,82 @@ la_pantalla_abre() {
     bien "la pantalla abrió y sigue viva ($2)"
 }
 
+# ventana_de_la_app: "ancho alto" de la ventana que Android le dio a la app. Lo
+# anota SDL en logcat cada vez que cambia ("Window size: 1280x728").
+ventana_de_la_app() {
+    adb logcat -d 2>/dev/null | tr -d '\r' \
+        | sed -n 's/.* SDL *: Window size: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | tail -n 1
+}
+
+# Lo que anota SDL cuando la pantalla que le llega no es la que la app pidió
+# (pidió vertical y es horizontal, o al revés). Mientras siga así no deja correr
+# a Python: si pasa al abrir, la app queda en el ícono de carga para siempre.
+PANTALLA_DESCARTADA="Skip .. Surface is not ready"
+
+# pantalla_fija_en_horizontal: la app en un equipo de mostrador, que tiene la
+# pantalla horizontal y no la gira aunque una app se lo pida. Tiene que abrir,
+# usar la pantalla entera y no perderla nunca.
+#
+# Con `orientation = portrait` (hasta v3.7.2), Android le daba una franja
+# vertical en el medio, y cada vez que otra pantalla la tapaba (un diálogo de
+# permisos) SDL descartaba la suya. En un equipo con Android modificado por el
+# fabricante, que no arme esa franja, SDL la descarta desde el principio y Python
+# no arranca.
+pantalla_fija_en_horizontal() {
+    local ancho alto giro auto giro_de_antes ventana
+    read -r ancho alto <<< "$(adb shell wm size 2>/dev/null | tr -d '\r' \
+        | sed -n 's/^Physical size: \([0-9]*\)x\([0-9]*\).*/\1 \2/p')"
+    if [ -z "${ancho:-}" ] || [ -z "${alto:-}" ]; then
+        falla "no se pudo leer el tamaño de la pantalla del emulador (wm size)"
+        return
+    fi
+    # En un teléfono, horizontal es la pantalla girada; en una tablet, como viene.
+    giro=0
+    [ "$ancho" -lt "$alto" ] && giro=1
+    auto="$(adb shell settings get system accelerometer_rotation 2>/dev/null | tr -d '\r')"
+    giro_de_antes="$(adb shell settings get system user_rotation 2>/dev/null | tr -d '\r')"
+
+    # La pantalla, como estaba: el resto de la corrida va con el equipo normal.
+    soltar_la_pantalla() {
+        adb shell wm set-fix-to-user-rotation default >/dev/null 2>&1 || true
+        if [ "$auto" = 1 ]; then
+            adb shell wm set-user-rotation free >/dev/null 2>&1 || true
+        else
+            adb shell wm set-user-rotation lock "${giro_de_antes:-0}" >/dev/null 2>&1 || true
+        fi
+        sleep 5
+    }
+
+    adb shell am force-stop "$PKG" >/dev/null 2>&1
+    adb shell wm set-user-rotation lock "$giro" >/dev/null 2>&1
+    if ! adb shell wm set-fix-to-user-rotation enabled >/dev/null 2>&1; then
+        falla "no se pudo dejar fija la pantalla del emulador (wm set-fix-to-user-rotation)"
+        soltar_la_pantalla
+        return
+    fi
+    sleep 5
+    adb logcat -c || true
+    adb shell am start -n "$PKG/org.kivy.android.PythonActivity" >/dev/null 2>&1
+    if la_pantalla_abre 300 pantalla-fija; then
+        ventana="$(ventana_de_la_app)"
+        read -r ancho alto <<< "$ventana"
+        if [ -z "${ancho:-}" ] || [ -z "${alto:-}" ]; then
+            falla "con la pantalla fija en horizontal no se supo qué ventana le dio Android a la app"
+        elif [ "$ancho" -gt "$alto" ]; then
+            bien "con la pantalla fija en horizontal la app la ocupa entera (${ancho}x${alto})"
+        else
+            falla "con la pantalla fija en horizontal la app quedó en una franja vertical (${ancho}x${alto}): pide pantalla vertical"
+        fi
+    fi
+    guardar_logcat pantalla-fija
+    if con -F -- "$PANTALLA_DESCARTADA" "$SALIDA/logcat-pantalla-fija.txt"; then
+        falla "con la pantalla fija en horizontal SDL descartó la pantalla de la app ('$PANTALLA_DESCARTADA')"
+    fi
+
+    soltar_la_pantalla
+    sistema_estable pantalla-fija
+}
+
 # Reservada para documentación: ahí no hay nadie.
 DIRECCION_QUE_NO_CONTESTA="192.0.2.1"
 
@@ -385,7 +466,7 @@ terminar() {
     [ -n "$LOG_DE_LA_APP" ] && adb shell "cat '$LOG_DE_LA_APP' 2>/dev/null" > "$SALIDA/fiscalberry.log" 2>/dev/null
 
     paso "Errores en el registro"
-    local etapas="pantalla vinculado con-servicio sin-vincular reinicio actualizacion segundo-plano colgado abrir-al-actualizar abierta conexion"
+    local etapas="pantalla pantalla-fija vinculado con-servicio sin-vincular reinicio actualizacion segundo-plano colgado abrir-al-actualizar abierta conexion"
     local nombre archivo terminado trazas reinicios
     for nombre in $etapas; do
         archivo="$SALIDA/logcat-$nombre.txt"
@@ -544,7 +625,8 @@ adb shell am start -W -n "$PKG/org.kivy.android.PythonActivity" 2>&1 | sed 's/^/
 
 # La primera vez desempaqueta el código Python: en un emulador sin aceleración
 # gráfica puede tardar más de un minuto, y más si traduce de ARM.
-la_pantalla_abre 400 pantalla
+PANTALLA_ABRIO=0
+la_pantalla_abre 400 pantalla && PANTALLA_ABRIO=1
 guardar_logcat pantalla
 sistema_estable pantalla
 
@@ -557,6 +639,17 @@ if [ -n "$CONFIG" ]; then
     bien "configuración de la app en $CONFIG"
 else
     falla "la app no creó su config.ini (¿la pantalla llegó a arrancar?)"
+fi
+
+# ---------------------------------------------------------------------------
+etapa "Con la pantalla fija en horizontal, la app la ocupa entera"
+if [ "$PANTALLA_ABRIO" -ne 1 ]; then
+    # Ya está anotada la falla de arriba: repetirla acá no agrega nada.
+    echo "  aviso: la pantalla no abrió en la etapa anterior: no se prueba"
+elif [ "${API:-0}" -lt 29 ]; then
+    echo "  aviso: Android API $API no deja fijar la pantalla desde adb (wm set-fix-to-user-rotation): no se prueba"
+else
+    pantalla_fija_en_horizontal
 fi
 
 # ---------------------------------------------------------------------------
